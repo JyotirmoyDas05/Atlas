@@ -1,0 +1,284 @@
+//! Atlas file indexer: NTFS USN/MFT + parallel directory walk + Nucleo fuzzy search.
+
+mod engine;
+mod store;
+#[cfg(windows)]
+mod usn;
+mod walker;
+#[cfg(windows)]
+mod watch;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use engine::FileIndex;
+use store::Frecency;
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct IndexConfig {
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub skip_dirs: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct IndexStatus {
+    pub state: String,  // "starting" | "indexing" | "ready" | "error"
+    pub source: String, // "snapshot" | "usn" | "walker" | ""
+    pub watch: String,  // "usn-journal" | "rdcw" | "none" | ""
+    pub file_count: usize,
+    pub build_ms: u64,
+    pub generation: u64,
+    pub error: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SearchHit {
+    pub title: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub score: u32,
+}
+
+struct EngineState {
+    index: RwLock<Arc<FileIndex>>,
+    frecency: Mutex<Frecency>,
+    status: Mutex<IndexStatus>,
+    data_dir: PathBuf,
+}
+
+static ENGINE: OnceLock<Arc<EngineState>> = OnceLock::new();
+
+fn set_status(state: &EngineState, status: IndexStatus) {
+    let mut current = state.status.lock().unwrap();
+    let watch = std::mem::take(&mut current.watch);
+    let generation = current.generation;
+    *current = status;
+    current.watch = watch;
+    current.generation = generation;
+}
+
+fn default_roots() -> Vec<PathBuf> {
+    std::env::var("USERPROFILE")
+        .map(|home| vec![PathBuf::from(home)])
+        .unwrap_or_default()
+}
+
+fn rebuild(state: &EngineState, roots: Vec<PathBuf>, skip_dirs: Vec<String>, on_update: &Option<Arc<dyn Fn() + Send + Sync>>) {
+    let started = Instant::now();
+    set_status(
+        state,
+        IndexStatus {
+            state: "indexing".into(),
+            file_count: state.index.read().unwrap().len(),
+            ..Default::default()
+        },
+    );
+    if let Some(cb) = on_update {
+        cb();
+    }
+
+    #[cfg(windows)]
+    let usn_result = usn::build_all();
+    #[cfg(not(windows))]
+    let usn_result: Result<FileIndex, String> = Err("not windows".into());
+
+    let (index, source) = match usn_result {
+        Ok(index) if index.len() > 0 => (index, "usn"),
+        _ => {
+            let skip: Vec<String> = if skip_dirs.is_empty() {
+                walker::DEFAULT_SKIP_DIRS.iter().map(|s| s.to_string()).collect()
+            } else {
+                skip_dirs
+            };
+            (walker::build(&roots, &skip), "walker")
+        }
+    };
+
+    let build_ms = started.elapsed().as_millis() as u64;
+    let count = index.len();
+    let index = Arc::new(index);
+    *state.index.write().unwrap() = index.clone();
+    set_status(
+        state,
+        IndexStatus {
+            state: "ready".into(),
+            source: source.into(),
+            file_count: count,
+            build_ms,
+            ..Default::default()
+        },
+    );
+    state.status.lock().unwrap().generation += 1;
+    let _ = store::save_snapshot(&state.data_dir, &index);
+    if let Some(cb) = on_update {
+        cb();
+    }
+}
+
+/// Start the background indexer once. `on_update` is invoked when snapshot/rebuild finishes.
+pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let state = Arc::new(EngineState {
+        index: RwLock::new(Arc::new(FileIndex::empty())),
+        frecency: Mutex::new(Frecency::load(&config.data_dir)),
+        status: Mutex::new(IndexStatus {
+            state: "starting".into(),
+            ..Default::default()
+        }),
+        data_dir: config.data_dir,
+    });
+
+    if ENGINE.set(state.clone()).is_err() {
+        return;
+    }
+
+    let roots = if config.roots.is_empty() { default_roots() } else { config.roots };
+    let skip_dirs = config.skip_dirs;
+
+    std::thread::spawn(move || {
+        if let Ok(snapshot) = store::load_snapshot(&state.data_dir) {
+            let count = snapshot.len();
+            *state.index.write().unwrap() = Arc::new(snapshot);
+            set_status(
+                &state,
+                IndexStatus {
+                    state: "ready".into(),
+                    source: "snapshot".into(),
+                    file_count: count,
+                    ..Default::default()
+                },
+            );
+            if let Some(cb) = &on_update {
+                cb();
+            }
+        }
+        rebuild(&state, roots.clone(), skip_dirs.clone(), &on_update);
+
+        #[cfg(windows)]
+        {
+            use std::sync::mpsc::{channel, RecvTimeoutError};
+            use std::time::Duration;
+
+            let (tx, rx) = channel();
+            let mode = watch::spawn(tx, &roots);
+            state.status.lock().unwrap().watch = mode.into();
+            if mode == "none" {
+                return;
+            }
+            loop {
+                if rx.recv().is_err() {
+                    return;
+                }
+                let drain_started = Instant::now();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(15)) {
+                        Ok(()) if drain_started.elapsed() < Duration::from_secs(120) => continue,
+                        Ok(()) => break,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                rebuild(&state, roots.clone(), skip_dirs.clone(), &on_update);
+            }
+        }
+    });
+}
+
+pub fn search(query: &str, limit: usize) -> Vec<SearchHit> {
+    let Some(state) = ENGINE.get() else {
+        return Vec::new();
+    };
+    let limit = limit.clamp(1, 500);
+    let index = state.index.read().unwrap().clone();
+    let hits = engine::search(&index, query, limit);
+
+    let frecency = state.frecency.lock().unwrap();
+    let mut items: Vec<SearchHit> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let path = index.path(hit.idx)?;
+            let score = hit.score + frecency.bonus(&path);
+            Some(SearchHit {
+                title: index.name(hit.idx).to_string(),
+                path,
+                is_dir: index.is_dir(hit.idx),
+                score,
+            })
+        })
+        .collect();
+    drop(frecency);
+
+    items.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+    });
+    items.truncate(limit);
+    items
+}
+
+pub fn status() -> IndexStatus {
+    match ENGINE.get() {
+        Some(state) => state.status.lock().unwrap().clone(),
+        None => IndexStatus {
+            state: "stopped".into(),
+            ..Default::default()
+        },
+    }
+}
+
+pub fn record_open(path: &str) {
+    let Some(state) = ENGINE.get() else {
+        return;
+    };
+    let mut frecency = state.frecency.lock().unwrap();
+    frecency.record(path);
+    frecency.save(&state.data_dir);
+}
+
+/// Recent user files/folders sorted by modification time for empty-query File Search.
+pub fn recent_files(limit: usize) -> Vec<SearchHit> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let base = PathBuf::from(home);
+        for sub in ["Desktop", "Downloads", "Documents"] {
+            let p = base.join(sub);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut entries: Vec<(std::time::SystemTime, SearchHit)> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let path = entry.path().to_string_lossy().into_owned();
+            entries.push((
+                mtime,
+                SearchHit {
+                    title: name,
+                    path,
+                    is_dir: meta.is_dir(),
+                    score: 0,
+                },
+            ));
+        }
+    }
+    entries.sort_by_key(|b| std::cmp::Reverse(b.0));
+    entries.into_iter().take(limit).map(|(_, h)| h).collect()
+}
