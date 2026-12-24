@@ -1,0 +1,50 @@
+[package]
+name = "rust-glass"
+description = "GPU rendered Liquid Glass style UI framework with an immediate mode API"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MasterKPG/rust-glass"
+documentation = "https://docs.rs/rust-glass"
+keywords = ["gui", "ui", "glass", "wgpu", "immediate-mode"]
+categories = ["gui", "graphics"]
+
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+winit = "0.30.13"
+accesskit = "0.25.2"
+cosmic-text = "0.19"
+zeno = "0.3.3"
+bytemuck = { version = "1.25", features = ["derive"] }
+unicode-segmentation = "1"
+log = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["parking_lot", "dx12", "metal", "vulkan"] }
+accesskit_winit = "0.34.2"
+pollster = "1"
+arboard = { version = "3", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["webgpu"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-time = "1"
+web-sys = { version = "0.3", features = [
+    "Clipboard",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Navigator",
+    "Performance",
+    "Window",
+    "console",
+] }

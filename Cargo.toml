@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rust-glass",
+    "crates/atlas-indexer",
+    "crates/atlas-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
