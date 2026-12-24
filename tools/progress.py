@@ -889,17 +889,20 @@ def build_readme_block(data: dict) -> str:
     done, wip, planned, total = count_items(data["modules"])
     overall = pct(done + wip * 0.5, total)
     tiers_by_id = {t["id"]: t["label"] for t in data["tiers"]}
+    pages_url = data["pages_url"]
     lines = [
         MARKER_START,
         f"> **Overall Parity:** **{overall}** (`{done}` complete · `{wip}` in progress · `{planned}` planned — `{total}` tracked non-AI Raycast features across `{len(data['modules'])}` modules)*",
         ">",
-        "> Interactive map: [`docs/progress.html`](docs/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))",
+        f"> Interactive map: [Live Progress Map]({pages_url}) (source of truth: [`docs/progress.json`](docs/progress.json))",
         "",
+        f'<a href="{pages_url}">',
         '<picture>',
         '  <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />',
         '  <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />',
         f'  <img alt="Atlas Raycast Port Progress: {done}/{total} complete, {wip} in progress ({overall} parity)" src="docs/progress-dark.svg" width="100%" />',
         '</picture>',
+        '</a>',
         "",
         f"<sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>",
         "",

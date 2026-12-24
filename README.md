@@ -7,13 +7,15 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 <!-- PROGRESS_SUMMARY:START -->
 > **Overall Parity:** **36.8%** (`80` complete · `2` in progress · `138` planned — `220` tracked non-AI Raycast features across `28` modules)*
 >
-> Interactive map: [`docs/progress.html`](docs/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
+> Interactive map: [Live Progress Map](https://jyotirmoydas05.github.io/Atlas/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
 
+<a href="https://jyotirmoydas05.github.io/Atlas/progress.html">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />
   <img alt="Atlas Raycast Port Progress: 80/220 complete, 2 in progress (36.8% parity)" src="docs/progress-dark.svg" width="100%" />
 </picture>
+</a>
 
 <sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>
 
