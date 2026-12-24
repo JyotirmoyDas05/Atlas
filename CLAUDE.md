@@ -4,7 +4,7 @@ Follow all instructions in [AGENTS.md](AGENTS.md).
 
 ## Non-Negotiable Rule for Every Commit & PR
 
-On **every** commit and Pull Request, update `README.md`:
-- Update the **Raycast Port Progress** 10×5 square grid (`🟩` / `🟨` / `⬜`), the **Detailed Feature Breakdown** table, category totals, and the **Overall Parity** percentage.
+On **every** commit and Pull Request:
+- Update `docs/progress.json` whenever a Raycast feature changes status, then run `python tools/progress.py` to regenerate `docs/progress-dark.svg`, `docs/progress-light.svg`, `docs/progress.html`, and the `README.md` progress block.
 - Keep shortcuts, architecture notes, and `THIRD_PARTY_NOTICES.md` in sync with code changes.
-- Verify `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --lib` pass before committing.
+- Verify `python tools/progress.py --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --lib` pass before committing.

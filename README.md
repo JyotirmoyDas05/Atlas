@@ -4,92 +4,67 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 
 ## Raycast Port Progress
 
-> **Overall Parity:** **48%** (`23` complete · `2` in progress · `25` planned — 50 core Raycast features, excluding AI)
+<!-- PROGRESS_SUMMARY:START -->
+> **Overall Parity:** **36.8%** (`80` complete · `2` in progress · `138` planned — `220` tracked non-AI Raycast features across `28` modules)*
 >
-> `🟩` Complete (`1.0`) · `🟨` In Progress (`0.5`) · `⬜` Planned (`0.0`)
+> Interactive map: [`docs/progress.html`](docs/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
 
-```text
-🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟨   Core Launcher & Windowing   (9.5 / 10)
-🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟩 🟩   File Search & Previews      (10  / 10)
-🟩 🟩 🟨 ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜   Productivity & Utilities    (2.5 / 10)
-🟩 🟩 ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜   System & Windows Shell      (2   / 10)
-⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜ ⬜   Extensibility & Ecosystem   (0   / 10)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />
+  <img alt="Atlas Raycast Port Progress: 80/220 complete, 2 in progress (36.8% parity)" src="docs/progress-dark.svg" width="100%" />
+</picture>
+
+<sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>
 
 <details>
-<summary><strong>Detailed Feature Breakdown (50 Tracked Features)</strong></summary>
+<summary><strong>Detailed Feature Breakdown (220 Tracked Features across 28 Modules)</strong></summary>
 
-### 1. Core Launcher & Windowing (`9.5 / 10`)
-| # | Status | Feature | Notes |
-|---:|:---:|---|---|
-| 1 | 🟩 | Global Hotkey & Monitor Placement | `Alt+Space` (`WH_KEYBOARD_LL` + `RegisterHotKey` fallback) on cursor monitor |
-| 2 | 🟩 | Fuzzy App Search | Start Menu / `.lnk` / UWP discovery with native Windows shell icons |
-| 3 | 🟩 | Frecency Ranking | Usage-weighted ranking persisted locally |
-| 4 | 🟩 | GPU Liquid Glass UI | Vendored `rust-glass` (`wgpu` DX12 + WGSL refraction/blur + `cosmic-text`) |
-| 5 | 🟩 | Squircle & Rounded Window Modes | GPU-anti-aliased 24pt continuous squircle (`Windows.UI.Composition`) + native Windows 11 Rounded mode |
-| 6 | 🟩 | Light / Dark & Glass Tint | Live theme toggle + adjustable glass tint scrim |
-| 7 | 🟩 | Compact Bar & EdgeDissolve | Compact pill mode + tuned top/bottom dissolve fade bands |
-| 8 | 🟩 | Armed Hover Navigation | Keyboard/wheel disarms mouse hover until pointer moves (no double highlights) |
-| 9 | 🟩 | Searchable Actions Menu (`Ctrl+K`) | Scrollable Raycast-style actions menu with live filter, keycap chips, and active shortcut chords |
-| 10 | 🟨 | Settings Window | Basic settings implemented (`Ctrl+,`); full Raycast-style Settings revamp planned |
+### Large subsystems (`57/102` done · `55.9%`)
 
-### 2. File Search & Rich Previews (`10 / 10`)
-| # | Status | Feature | Notes |
-|---:|:---:|---|---|
-| 11 | 🟩 | Full-Drive NTFS File Indexer | `atlas-indexer` (NTFS USN/MFT enumeration + parallel walker + `nucleo-matcher`) |
-| 12 | 🟩 | Split-Pane File Search (`Tab`) | Recent files/folders on empty query + live search + All Types filter menu |
-| 13 | 🟩 | Metadata Information Panel | Hairline-separated Name, Where, Type, Size, Created, Modified table (`Ctrl+Shift+I`) |
-| 14 | 🟩 | Wrap-Safe Syntax Code Previews | Per-span wrapped syntax highlighting for code, JSON, Markdown, and text |
-| 15 | 🟩 | Native Image & Animated GIF Previews | Async decoding for PNG/JPG/WebP/BMP + timed animated GIF playback & alpha transparency |
-| 16 | 🟩 | Native SVG Visual Previews | Anti-aliased `resvg` vector rendering floating cleanly on glass |
-| 17 | 🟩 | Inline Video Player | `ffmpeg` + `rodio` inline playback with Liquid Glass Play/Pause, Scrubber, Volume/Mute, Speed, Fullscreen |
-| 18 | 🟩 | Picture-in-Picture (PiP) Window | Independent draggable always-on-top floating PiP video window (`atlas --pip`) |
-| 19 | 🟩 | Inline Audio Player | Frosted audio card with animated equalizer bars + Liquid Glass scrubber |
-| 20 | 🟩 | File Actions Suite | Open, Reveal, Quick Look, Open With, Properties, Copy File (`CF_HDROP`), Copy Name/Path, Duplicate, Delete, Exclude |
+| Module | Progress | Done | In Progress | Planned | Summary |
+|---|---:|---:|---:|---:|---|
+| `FileSearch` | 100% | 24 | 0 | 0 | Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions. |
+| `CoreLauncher` | 88.9% | 16 | 0 | 2 | Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics. |
+| `WindowMgmt` | 0% | 0 | 0 | 16 | Raycast-style keyboard window snapping, multi-display movement, and saved workspace layouts. |
+| `Extensions` | 0% | 0 | 0 | 16 | Sandboxed plugin runtime, declarative UI components, store browser, and developer tooling. |
+| `Actions` | 100% | 14 | 0 | 0 | Scrollable, searchable Ctrl+K context action menu with keycap chips and live chord dispatch. |
+| `SystemShell` | 21.4% | 3 | 0 | 11 | Windows power, audio, display, startup, and installed app lifecycle controls. |
 
-### 3. Productivity & Utilities (`2.5 / 10`)
-| # | Status | Feature | Notes |
-|---:|:---:|---|---|
-| 21 | 🟩 | Inline Calculator | Live math expression evaluation in the main search bar |
-| 22 | 🟩 | Clipboard History | Background clipboard capture, searchable history view, instant paste |
-| 23 | 🟨 | Quicklinks | `Save as Quicklink` (`Ctrl+S`) persisted in `settings.json`; full management UI & `{argument}` placeholders planned |
-| 24 | ⬜ | Snippets | Text expansion with dynamic placeholders |
-| 25 | ⬜ | Emoji & Symbols Picker | Searchable emoji/glyph grid with skin-tone & frecency |
-| 26 | ⬜ | Floating Notes | Persistent scratchpad notes window |
-| 27 | ⬜ | Color Picker | Screen eyedropper + HEX/RGB/HSL/OKLCH conversion |
-| 28 | ⬜ | Window Management | Snap halves, quarters, thirds, center, maximize, multi-monitor move |
-| 29 | ⬜ | Calendar / My Schedule | Upcoming events & quick meeting join |
-| 30 | ⬜ | Unit, Currency & Timezone Math | Natural-language conversions in the root bar |
+### Medium modules (`23/62` done · `38.7%`)
 
-### 4. System Controls & Windows Shell (`2 / 10`)
-| # | Status | Feature | Notes |
-|---:|:---:|---|---|
-| 31 | 🟩 | Core System Actions | Lock Screen, Empty Recycle Bin, Windows Settings |
-| 32 | 🟩 | Single-Instance & Tray Lifecycle | Single-instance guard + background hide/summon |
-| 33 | ⬜ | Power & Session Commands | Sleep, Hibernate, Restart, Shut Down, Sign Out |
-| 34 | ⬜ | Audio & Display Controls | Volume, Mute, Brightness, Audio Output switcher |
-| 35 | ⬜ | Process / Task Manager | Search running processes, CPU/RAM stats, end task |
-| 36 | ⬜ | App Lifecycle Actions | Quit / Force Quit / Restart / Uninstall installed apps |
-| 37 | ⬜ | Custom Hotkeys & Aliases | Per-command global hotkeys and short aliases |
-| 38 | ⬜ | Launch at Login | Windows startup registration toggle |
-| 39 | ⬜ | Rich Clipboard Types | Images, file drops, color swatches, and pinned items |
-| 40 | ⬜ | Fallback Commands & Web Search | Custom fallback search engines when no local match exists |
+| Module | Progress | Done | In Progress | Planned | Summary |
+|---|---:|---:|---:|---:|---|
+| `Clipboard` | 70% | 7 | 0 | 3 | Background clipboard history capture, pinning, filtering, and rich content support. |
+| `Settings` | 85% | 8 | 1 | 1 | Preferences UI, appearance controls, corner style modes, and per-command customization. |
+| `Quicklinks` | 31.2% | 2 | 1 | 5 | Saved URL/file shortcuts with dynamic placeholders and management UI. |
+| `Calculator` | 75% | 6 | 0 | 2 | Inline math evaluator with scientific functions, radix literals, and natural conversions. |
+| `Snippets` | 0% | 0 | 0 | 8 | Reusable text snippets with keyword auto-expansion and dynamic placeholders. |
+| `Scripts` | 0% | 0 | 0 | 6 | Local script commands in PowerShell, Python, Batch, and Bash/WSL. |
+| `Browser` | 0% | 0 | 0 | 6 | Search bookmarks, history, and open tabs across desktop browsers. |
+| `DevTools` | 0% | 0 | 0 | 6 | Everyday developer utilities built directly into the launcher. |
 
-### 5. Extensibility & Ecosystem (`0 / 10`)
-| # | Status | Feature | Notes |
-|---:|:---:|---|---|
-| 41 | ⬜ | Script Commands | Run local PowerShell, Python, Batch, and Bash scripts |
-| 42 | ⬜ | Extension Runtime | Sandboxed extension host & manifest loader |
-| 43 | ⬜ | Extension Store | Browse, install, and update community extensions |
-| 44 | ⬜ | Custom Themes | User-defined glass palettes and shareable presets |
-| 45 | ⬜ | Config Import / Export | Backup and restore settings, quicklinks, and snippets |
-| 46 | ⬜ | Deep Links (`atlas://`) | Custom Windows URI protocol for invoking commands |
-| 47 | ⬜ | Window Layouts / Workspaces | Save and restore multi-app window arrangements |
-| 48 | ⬜ | Browser Bookmarks & History | Search Edge, Chrome, Firefox, and Arc bookmarks/tabs |
-| 49 | ⬜ | Developer Integrations | GitHub PRs/issues, local ports, VS Code recent workspaces |
-| 50 | ⬜ | Auto-Updater & Installer | Signed MSIX / Winget package & automatic updates |
+### Small features (`0/56` done · `0%`)
+
+| Module | Progress | Done | In Progress | Planned | Summary |
+|---|---:|---:|---:|---:|---|
+| `Emoji` | 0% | 0 | 0 | 4 | Searchable emoji & symbol grid picker. |
+| `Notes` | 0% | 0 | 0 | 4 | Floating scratchpad notes window. |
+| `ColorPick` | 0% | 0 | 0 | 4 | Screen eyedropper and color format converter. |
+| `Schedule` | 0% | 0 | 0 | 4 | Calendar events and quick meeting join. |
+| `TaskMgr` | 0% | 0 | 0 | 4 | Process monitor and task control. |
+| `Fallbacks` | 0% | 0 | 0 | 4 | Custom fallback commands and web search. |
+| `Themes` | 0% | 0 | 0 | 4 | Custom glass palettes and presets. |
+| `Backup` | 0% | 0 | 0 | 4 | Configuration export and restore. |
+| `DeepLinks` | 0% | 0 | 0 | 4 | Custom atlas:// URI protocol handler. |
+| `Updater` | 0% | 0 | 0 | 4 | Packaging, distribution, and auto-updates. |
+| `Contacts` | 0% | 0 | 0 | 4 | Quick people lookup and contact actions. |
+| `Translate` | 0% | 0 | 0 | 4 | Inline translation without AI APIs. |
+| `Dictionary` | 0% | 0 | 0 | 4 | Offline/online word definitions. |
+| `Timers` | 0% | 0 | 0 | 4 | Quick countdown timers and stopwatch. |
 
 </details>
+<!-- PROGRESS_SUMMARY:END -->
 
 ---
 
@@ -132,7 +107,7 @@ cargo test --workspace --lib
 
 ## Contributing & Documentation Policy
 
-Every commit and Pull Request that adds, progresses, or changes a feature **must** update the [Raycast Port Progress](#raycast-port-progress) square grid, breakdown table, and overall percentage in this `README.md`. See [AGENTS.md](AGENTS.md) for the exact update rules.
+Every commit and Pull Request that adds, progresses, or changes a feature **must** update [`docs/progress.json`](docs/progress.json) and regenerate the [Raycast Port Progress](#raycast-port-progress) SVG maps, interactive HTML page, and `README.md` summary with `python tools/progress.py`. See [AGENTS.md](AGENTS.md) for details.
 
 ## License
 

@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Atlas — Raycast Port Progress</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --panel: #11161d;
+    --box: #1b2129;
+    --header: #2b313a;
+    --border: #30363d;
+    --line: #090c10;
+    --text: #f0f6fc;
+    --muted: #8b949e;
+    --done: #2ea043;
+    --wip: #d29922;
+    --planned: #505760;
+    --accent: #58a6ff;
+  }
+  [data-theme="light"] {
+    --bg: #ffffff;
+    --surface: #f6f8fa;
+    --panel: #f6f8fa;
+    --box: #eaeef2;
+    --header: #dfe5ec;
+    --border: #d0d7de;
+    --line: #ffffff;
+    --text: #1f2328;
+    --muted: #57606a;
+    --done: #1a7f37;
+    --wip: #bf8700;
+    --planned: #cfd7df;
+    --accent: #0969da;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 18px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline;
+    justify-content: space-between; margin-bottom: 14px;
+  }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+  .links { display: flex; gap: 10px; align-items: center; font-size: 13px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  button.ctrl {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    padding: 5px 10px; font-size: 12px; cursor: pointer;
+  }
+  button.ctrl.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .summary {
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 14px 16px; margin-bottom: 16px;
+  }
+  .summary-top {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+    align-items: baseline; margin-bottom: 10px;
+  }
+  .big-pct { font-size: 18px; font-weight: 700; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
+  .swatch { display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+  .bar { display: flex; height: 10px; width: 100%; background: var(--planned); border: 1px solid var(--line); }
+  .bar .seg-done { background: var(--done); }
+  .bar .seg-wip { background: var(--wip); }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    justify-content: space-between; margin: 14px 0;
+  }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; }
+  input[type="search"] {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    padding: 5px 10px; font-size: 13px; min-width: 240px;
+  }
+  .top-grid { display: grid; grid-template-columns: 1.05fr 1fr; gap: 14px; margin-bottom: 18px; }
+  @media (max-width: 820px) { .top-grid { grid-template-columns: 1fr; } }
+  .section-title { font-size: 14px; font-weight: 700; margin: 0 0 6px; }
+  .treemap {
+    position: relative; width: 100%; aspect-ratio: 508 / 330;
+    background: var(--panel); border: 1px solid var(--border); overflow: hidden;
+  }
+  .small-grid {
+    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px;
+    background: var(--panel); border: 1px solid var(--border); padding: 1px;
+  }
+  @media (max-width: 960px) { .small-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .small-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .mod {
+    position: absolute; background: var(--box); border: 1px solid var(--line);
+    display: flex; flex-direction: column; overflow: hidden; cursor: pointer;
+  }
+  .small-grid .mod { position: relative; height: 64px; }
+  .mod:hover { outline: 1px solid var(--accent); z-index: 2; }
+  .mod.selected { outline: 1px solid var(--muted); z-index: 1; }
+  .mod.selected:hover { outline: 1px solid var(--accent); z-index: 3; }
+  .mod.dim { opacity: 0.25; }
+  .mod-h {
+    background: var(--header); border-bottom: 1px solid var(--line);
+    font-size: 10.5px; font-weight: 600; padding: 1px 4px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; flex: 0 0 17px; line-height: 15px;
+  }
+  .mod-cells {
+    position: relative; flex: 1; margin: 2px;
+  }
+  .cell { position: absolute; transition: opacity 0.12s; }
+  .cell.done { background: var(--done); }
+  .cell.in_progress { background: var(--wip); }
+  .cell.planned { background: var(--planned); }
+  .cell.dim { opacity: 0.16; }
+  .detail {
+    margin-top: 22px; background: var(--surface); border: 1px solid var(--border);
+    padding: 14px 16px;
+  }
+  .detail h2 { margin: 0 0 4px; font-size: 16px; }
+  .detail p { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted); }
+  .badge {
+    display: inline-block; padding: 1px 6px; font-size: 11px; font-weight: 600;
+    color: #fff;
+  }
+  .badge.done { background: var(--done); }
+  .badge.in_progress { background: var(--wip); }
+  .badge.planned { background: var(--planned); }
+  .note { margin-top: 14px; font-size: 12px; color: var(--muted); }
+  #tooltip {
+    position: fixed; pointer-events: none; z-index: 99; display: none;
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    padding: 7px 9px; font-size: 12px; max-width: 280px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  }
+  #tooltip .tt-mod { font-size: 11px; color: var(--muted); }
+  #tooltip .tt-name { font-weight: 600; margin: 2px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Atlas — Raycast Port Progress</h1>
+    <div class="links">
+      <a id="repo-link" href="#">GitHub Repository</a>
+      <button class="ctrl" id="theme-toggle" type="button">Light theme</button>
+    </div>
+  </header>
+
+  <section class="summary">
+    <div class="summary-top">
+      <div class="big-pct" id="overall-text"></div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="bar"><div class="seg-done" id="bar-done"></div><div class="seg-wip" id="bar-wip"></div></div>
+    <div class="note" id="scope-note"></div>
+  </section>
+
+  <div class="toolbar">
+    <div class="filters" id="status-filters">
+      <button class="ctrl active" data-filter="all" type="button">All</button>
+      <button class="ctrl" data-filter="done" type="button">Complete</button>
+      <button class="ctrl" data-filter="in_progress" type="button">In Progress</button>
+      <button class="ctrl" data-filter="planned" type="button">Planned</button>
+    </div>
+    <input id="search" type="search" placeholder="Filter modules or features…" />
+  </div>
+
+  <div class="top-grid">
+    <div>
+      <div class="section-title" id="title-large"></div>
+      <div class="treemap" id="map-large"></div>
+    </div>
+    <div>
+      <div class="section-title" id="title-medium"></div>
+      <div class="treemap" id="map-medium"></div>
+    </div>
+  </div>
+
+  <div>
+    <div class="section-title" id="title-small"></div>
+    <div class="small-grid" id="map-small"></div>
+  </div>
+
+  <section class="detail" id="detail-panel"></section>
+</div>
+<div id="tooltip"></div>
+<script id="progress-data" type="application/json">{"title":"Raycast Port Progress","scope_note":"Tracked non-AI Raycast features declared in docs/progress.json. The denominator grows as new capabilities are added.","repo_url":"https://github.com/JyotirmoyDas05/Atlas","pages_url":"https://jyotirmoydas05.github.io/Atlas/progress.html","tiers":[{"id":"large","label":"Large subsystems"},{"id":"medium","label":"Medium modules"},{"id":"small","label":"Small features"}],"modules":[{"id":"file-search","label":"FileSearch","tier":"large","summary":"Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions.","items":[{"name":"NTFS USN/MFT enumeration","status":"done","path":"crates/atlas-indexer/src/usn.rs"},{"name":"Parallel directory walker fallback","status":"done","path":"crates/atlas-indexer/src/walker.rs"},{"name":"Live filesystem watcher","status":"done","path":"crates/atlas-indexer/src/watch.rs"},{"name":"Nucleo fuzzy matcher ranking","status":"done","path":"crates/atlas-indexer/src/engine.rs"},{"name":"Split-pane File Search view (Tab)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Recent files on empty query","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"All Types filter menu (7 kinds)","status":"done","path":"crates/atlas-app/src/services/file_search.rs"},{"name":"Toggle hidden files (Ctrl+Shift+.)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Metadata Information Panel (Ctrl+Shift+I)","status":"done","path":"crates/atlas-app/src/services/file_search.rs"},{"name":"Wrap-safe syntax-highlighted code preview","status":"done","path":"crates/atlas-app/src/services/syntax.rs"},{"name":"Static image preview (PNG/JPG/WebP/BMP)","status":"done","path":"crates/atlas-app/src/platform/preview_media.rs"},{"name":"Transparent alpha image floating preview","status":"done","path":"crates/atlas-app/src/platform/preview_media.rs"},{"name":"Animated GIF timed frame playback","status":"done","path":"crates/atlas-app/src/platform/preview_media.rs"},{"name":"Native SVG visual preview (resvg)","status":"done","path":"crates/atlas-app/src/platform/preview_media.rs"},{"name":"PDF & Office thumbnail extraction","status":"done","path":"crates/atlas-app/src/platform/preview_media.rs"},{"name":"Inline video player (ffmpeg + rodio)","status":"done","path":"crates/atlas-app/src/platform/media_player.rs"},{"name":"Liquid Glass scrubber, volume, mute & speed","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"In-window fullscreen video preview","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Floating Picture-in-Picture window (--pip)","status":"done","path":"crates/atlas-app/src/ui/pip.rs"},{"name":"Inline audio player & equalizer card","status":"done","path":"crates/atlas-app/src/platform/media_player.rs"},{"name":"Reveal in Explorer & Open With","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Windows Quick Look & Properties dialogs","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Copy File (CF_HDROP), Name & Path","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Duplicate, Delete & Exclude from index","status":"done","path":"crates/atlas-app/src/ui/palette.rs"}]},{"id":"core-launcher","label":"CoreLauncher","tier":"large","summary":"Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics.","items":[{"name":"Global hotkey Alt+Space (hook + fallback)","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Cursor-monitor palette placement","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Start Menu / .lnk / UWP app discovery","status":"done","path":"crates/atlas-app/src/services/apps.rs"},{"name":"Native Windows shell icon cache","status":"done","path":"crates/atlas-app/src/platform/shell_icons.rs"},{"name":"Fuzzy app search matching","status":"done","path":"crates/atlas-app/src/services/apps.rs"},{"name":"Persisted frecency ranking","status":"done","path":"crates/atlas-app/src/services/frecency.rs"},{"name":"Vendored rust-glass wgpu DX12 renderer","status":"done","path":"crates/rust-glass/src/app.rs"},{"name":"24pt continuous squircle backdrop (DComp)","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Native Windows 11 Rounded Acrylic mode","status":"done","path":"crates/atlas-app/src/platform/win32.rs"},{"name":"Light & Dark glass themes","status":"done","path":"crates/atlas-app/src/theme.rs"},{"name":"Consistent glass tint scrim across shapes","status":"done","path":"crates/atlas-app/src/theme.rs"},{"name":"Compact bar pill mode","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Tuned top & bottom EdgeDissolve bands","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Armed hover highlight (no double select)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Keyboard navigation & Esc dismiss stack","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Single-instance guard & tray lifecycle","status":"done","path":"crates/atlas-app/src/main.rs"},{"name":"Custom per-command global hotkeys","status":"planned"},{"name":"Short command aliases in root bar","status":"planned"}]},{"id":"window-mgmt","label":"WindowMgmt","tier":"large","summary":"Raycast-style keyboard window snapping, multi-display movement, and saved workspace layouts.","items":[{"name":"Left Half snap","status":"planned"},{"name":"Right Half snap","status":"planned"},{"name":"Top Half snap","status":"planned"},{"name":"Bottom Half snap","status":"planned"},{"name":"Top Left Quarter snap","status":"planned"},{"name":"Top Right Quarter snap","status":"planned"},{"name":"Bottom Left Quarter snap","status":"planned"},{"name":"Bottom Right Quarter snap","status":"planned"},{"name":"First / Center / Last Third","status":"planned"},{"name":"First / Last Two-Thirds","status":"planned"},{"name":"Center window","status":"planned"},{"name":"Maximize & Almost Maximize","status":"planned"},{"name":"Reasonable Size preset","status":"planned"},{"name":"Move to Next / Previous Display","status":"planned"},{"name":"Restore / Undo last resize","status":"planned"},{"name":"Saved multi-app Window Layouts","status":"planned"}]},{"id":"extensions","label":"Extensions","tier":"large","summary":"Sandboxed plugin runtime, declarative UI components, store browser, and developer tooling.","items":[{"name":"Extension manifest loader","status":"planned"},{"name":"Sandboxed worker runtime","status":"planned"},{"name":"Declarative List & Section view API","status":"planned"},{"name":"Declarative Detail & Markdown view API","status":"planned"},{"name":"Declarative Grid view API","status":"planned"},{"name":"Declarative Form view API","status":"planned"},{"name":"ActionPanel & Shortcut API","status":"planned"},{"name":"LocalStorage & Cache API","status":"planned"},{"name":"Toast & HUD feedback API","status":"planned"},{"name":"OAuth sign-in helper","status":"planned"},{"name":"Per-extension preferences schema","status":"planned"},{"name":"Tray / status bar extras API","status":"planned"},{"name":"Background scheduled refresh","status":"planned"},{"name":"Extension Store browser","status":"planned"},{"name":"Install, update & uninstall manager","status":"planned"},{"name":"CLI scaffolding & dev hot-reload","status":"planned"}]},{"id":"actions","label":"Actions","tier":"large","summary":"Scrollable, searchable Ctrl+K context action menu with keycap chips and live chord dispatch.","items":[{"name":"Actions popup shell (Ctrl+K)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Pinned live search filter","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Scrollable list with divider-aware clamp","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Section dividers & item header","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Rounded keycap shortcut chips","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Active shortcut chord dispatch","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Run primary action (Enter)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Show in File Explorer (Ctrl+Enter)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Quick Look (Ctrl+Y)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Open With & Show Properties","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Copy File / Copy Name / Copy Path","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Navigate Down into folder","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Duplicate, Delete & Exclude actions","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Clipboard pin / delete / clear actions","status":"done","path":"crates/atlas-app/src/ui/palette.rs"}]},{"id":"system-shell","label":"SystemShell","tier":"large","summary":"Windows power, audio, display, startup, and installed app lifecycle controls.","items":[{"name":"Lock Screen command","status":"done","path":"crates/atlas-app/src/services/commands.rs"},{"name":"Empty Recycle Bin command","status":"done","path":"crates/atlas-app/src/services/commands.rs"},{"name":"Open Windows Settings command","status":"done","path":"crates/atlas-app/src/services/commands.rs"},{"name":"Sleep command","status":"planned"},{"name":"Hibernate command","status":"planned"},{"name":"Restart command","status":"planned"},{"name":"Shut Down command","status":"planned"},{"name":"Sign Out command","status":"planned"},{"name":"System volume & mute controls","status":"planned"},{"name":"Display brightness control","status":"planned"},{"name":"Audio output device switcher","status":"planned"},{"name":"Quit / Force Quit running apps","status":"planned"},{"name":"Uninstall installed apps","status":"planned"},{"name":"Launch at Windows login toggle","status":"planned"}]},{"id":"clipboard","label":"Clipboard","tier":"medium","summary":"Background clipboard history capture, pinning, filtering, and rich content support.","items":[{"name":"GetClipboardSequenceNumber watcher","status":"done","path":"crates/atlas-app/src/services/clipboard.rs"},{"name":"In-memory history store (200 cap)","status":"done","path":"crates/atlas-app/src/services/clipboard.rs"},{"name":"Searchable Clipboard History view","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Copy selected entry to clipboard","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Pin / unpin entries to top","status":"done","path":"crates/atlas-app/src/services/clipboard.rs"},{"name":"Delete single entry","status":"done","path":"crates/atlas-app/src/services/clipboard.rs"},{"name":"Clear unpinned history","status":"done","path":"crates/atlas-app/src/services/clipboard.rs"},{"name":"Paste directly into active app","status":"planned"},{"name":"Image, file-drop & color swatch types","status":"planned"},{"name":"Persistent disk history storage","status":"planned"}]},{"id":"settings","label":"Settings","tier":"medium","summary":"Preferences UI, appearance controls, corner style modes, and per-command customization.","items":[{"name":"Atlas Settings view (Ctrl+,)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Dark / Light glass segmented toggle","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Squircle / Rounded segmented toggle","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Compact Bar Mode toggle","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Auto-dismiss on blur toggle","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Spring animations toggle","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Glass Tint live slider","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"File indexer live telemetry status","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Revamped multi-tab Settings window","status":"in_progress","note":"Planned Raycast-style Settings revamp","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Per-command hotkey & alias editor","status":"planned"}]},{"id":"quicklinks","label":"Quicklinks","tier":"medium","summary":"Saved URL/file shortcuts with dynamic placeholders and management UI.","items":[{"name":"Save as Quicklink action (Ctrl+S)","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Persist entries in settings.json","status":"done","path":"crates/atlas-app/src/services/settings.rs"},{"name":"Quicklinks management UI in Settings","status":"in_progress","note":"Waiting on Settings window revamp","path":"crates/atlas-app/src/services/settings.rs"},{"name":"Search & launch quicklinks in root bar","status":"planned"},{"name":"Create / Edit / Delete quicklink form","status":"planned"},{"name":"{argument} dynamic placeholders","status":"planned"},{"name":"{clipboard} & {selection} variables","status":"planned"},{"name":"Custom app & favicon picker","status":"planned"}]},{"id":"calculator","label":"Calculator","tier":"medium","summary":"Inline math evaluator with scientific functions, radix literals, and natural conversions.","items":[{"name":"Arithmetic & operator precedence","status":"done","path":"crates/atlas-app/src/services/calculator.rs"},{"name":"Powers, sqrt, trig, log & rounding","status":"done","path":"crates/atlas-app/src/services/calculator.rs"},{"name":"Percentages & X% of Y phrase","status":"done","path":"crates/atlas-app/src/services/calculator.rs"},{"name":"Constants (pi, e)","status":"done","path":"crates/atlas-app/src/services/calculator.rs"},{"name":"Hex (0x) & binary (0b) evaluation","status":"done","path":"crates/atlas-app/src/services/calculator.rs"},{"name":"Copy result & expression actions","status":"done","path":"crates/atlas-app/src/ui/palette.rs"},{"name":"Unit & currency conversion","status":"planned"},{"name":"Timezone & natural date math","status":"planned"}]},{"id":"snippets","label":"Snippets","tier":"medium","summary":"Reusable text snippets with keyword auto-expansion and dynamic placeholders.","items":[{"name":"Snippet storage & JSON persistence","status":"planned"},{"name":"Create / Edit / Delete snippet UI","status":"planned"},{"name":"Search & paste snippet view","status":"planned"},{"name":"Global keyword auto-expansion","status":"planned"},{"name":"{clipboard} placeholder","status":"planned"},{"name":"{date}, {time} & {cursor} placeholders","status":"planned"},{"name":"Collections & duplicate detection","status":"planned"},{"name":"Import & export snippet packs","status":"planned"}]},{"id":"scripts","label":"Scripts","tier":"medium","summary":"Local script commands in PowerShell, Python, Batch, and Bash/WSL.","items":[{"name":"Script metadata header parser","status":"planned"},{"name":"PowerShell script runner","status":"planned"},{"name":"Python script runner","status":"planned"},{"name":"Batch / CMD & Bash/WSL runners","status":"planned"},{"name":"Silent / inline / full output modes","status":"planned"},{"name":"Interactive argument prompts","status":"planned"}]},{"id":"browser","label":"Browser","tier":"medium","summary":"Search bookmarks, history, and open tabs across desktop browsers.","items":[{"name":"Edge bookmarks & history","status":"planned"},{"name":"Chrome bookmarks & history","status":"planned"},{"name":"Firefox bookmarks & history","status":"planned"},{"name":"Open tab search","status":"planned"},{"name":"Quick focus / switch tab","status":"planned"},{"name":"Favicon caching","status":"planned"}]},{"id":"devtools","label":"DevTools","tier":"medium","summary":"Everyday developer utilities built directly into the launcher.","items":[{"name":"VS Code recent workspaces","status":"planned"},{"name":"Localhost port inspect & kill","status":"planned"},{"name":"GitHub PRs & issues search","status":"planned"},{"name":"UUID & hash generator","status":"planned"},{"name":"JSON / Base64 / URL formatter","status":"planned"},{"name":"Inline regex tester","status":"planned"}]},{"id":"emoji","label":"Emoji","tier":"small","summary":"Searchable emoji & symbol grid picker.","items":[{"name":"Searchable emoji grid","status":"planned"},{"name":"Skin tone selector","status":"planned"},{"name":"Frequently used section","status":"planned"},{"name":"Unicode symbols & kaomoji","status":"planned"}]},{"id":"notes","label":"Notes","tier":"small","summary":"Floating scratchpad notes window.","items":[{"name":"Floating Liquid Glass window","status":"planned"},{"name":"Markdown formatting","status":"planned"},{"name":"Pin on top toggle","status":"planned"},{"name":"Multi-note switcher","status":"planned"}]},{"id":"color-pick","label":"ColorPick","tier":"small","summary":"Screen eyedropper and color format converter.","items":[{"name":"Screen eyedropper loupe","status":"planned"},{"name":"Copy HEX / RGB","status":"planned"},{"name":"Copy HSL / OKLCH","status":"planned"},{"name":"Recent color swatches","status":"planned"}]},{"id":"schedule","label":"Schedule","tier":"small","summary":"Calendar events and quick meeting join.","items":[{"name":"Today's upcoming events","status":"planned"},{"name":"One-click meeting join","status":"planned"},{"name":"Next event tray indicator","status":"planned"},{"name":"Multi-calendar sync","status":"planned"}]},{"id":"task-mgr","label":"TaskMgr","tier":"small","summary":"Process monitor and task control.","items":[{"name":"Search running processes","status":"planned"},{"name":"Live CPU & RAM stats","status":"planned"},{"name":"End / Force kill task","status":"planned"},{"name":"Open process file location","status":"planned"}]},{"id":"fallbacks","label":"Fallbacks","tier":"small","summary":"Custom fallback commands and web search.","items":[{"name":"Built-in web search fallbacks","status":"planned"},{"name":"Custom fallback ordering","status":"planned"},{"name":"Custom URL templates","status":"planned"},{"name":"Keyword / bang shortcuts","status":"planned"}]},{"id":"themes","label":"Themes","tier":"small","summary":"Custom glass palettes and presets.","items":[{"name":"Custom palette JSON loader","status":"planned"},{"name":"Accent color picker","status":"planned"},{"name":"Import / share presets","status":"planned"},{"name":"Live theme preview","status":"planned"}]},{"id":"backup","label":"Backup","tier":"small","summary":"Configuration export and restore.","items":[{"name":"Export settings JSON","status":"planned"},{"name":"Import settings JSON","status":"planned"},{"name":"Bundle quicklinks & snippets","status":"planned"},{"name":"Factory reset defaults","status":"planned"}]},{"id":"deep-links","label":"DeepLinks","tier":"small","summary":"Custom atlas:// URI protocol handler.","items":[{"name":"Register atlas:// URI scheme","status":"planned"},{"name":"Invoke command by URL","status":"planned"},{"name":"Pass query arguments","status":"planned"},{"name":"Confirmation prompt guard","status":"planned"}]},{"id":"updater","label":"Updater","tier":"small","summary":"Packaging, distribution, and auto-updates.","items":[{"name":"GitHub release check","status":"planned"},{"name":"Signed MSIX / installer","status":"planned"},{"name":"Winget package manifest","status":"planned"},{"name":"Auto-update toggle","status":"planned"}]},{"id":"contacts","label":"Contacts","tier":"small","summary":"Quick people lookup and contact actions.","items":[{"name":"Search local contacts","status":"planned"},{"name":"Copy email or phone","status":"planned"},{"name":"Quick mailto / call action","status":"planned"},{"name":"Windows People sync","status":"planned"}]},{"id":"translate","label":"Translate","tier":"small","summary":"Inline translation without AI APIs.","items":[{"name":"Inline text translation","status":"planned"},{"name":"Auto language detection","status":"planned"},{"name":"Copy translated text","status":"planned"},{"name":"Recent translations list","status":"planned"}]},{"id":"dictionary","label":"Dictionary","tier":"small","summary":"Offline/online word definitions.","items":[{"name":"Word definitions view","status":"planned"},{"name":"Synonyms & antonyms","status":"planned"},{"name":"Phonetic pronunciation","status":"planned"},{"name":"Quick copy / paste","status":"planned"}]},{"id":"timers","label":"Timers","tier":"small","summary":"Quick countdown timers and stopwatch.","items":[{"name":"Countdown timer","status":"planned"},{"name":"Stopwatch","status":"planned"},{"name":"Windows toast alarm","status":"planned"},{"name":"Saved timer presets","status":"planned"}]}]}</script>
+<script>
+(() => {
+  const data = JSON.parse(document.getElementById("progress-data").textContent);
+  document.getElementById("repo-link").href = data.repo_url;
+  document.getElementById("scope-note").textContent = "* " + data.scope_note;
+
+  const statusOrder = { done: 0, in_progress: 1, planned: 2 };
+  const statusLabel = { done: "Complete", in_progress: "In Progress", planned: "Planned" };
+
+  let activeFilter = "all";
+  let searchQuery = "";
+  let selectedModId = data.modules[0].id;
+
+  const root = document.documentElement;
+  const themeBtn = document.getElementById("theme-toggle");
+  const prefLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+  root.dataset.theme = prefLight ? "light" : "dark";
+  themeBtn.textContent = prefLight ? "Dark theme" : "Light theme";
+  themeBtn.addEventListener("click", () => {
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
+    root.dataset.theme = next;
+    themeBtn.textContent = next === "dark" ? "Light theme" : "Dark theme";
+  });
+
+  function counts(mods) {
+    let done = 0, wip = 0, planned = 0;
+    for (const m of mods) for (const it of m.items) {
+      if (it.status === "done") done++;
+      else if (it.status === "in_progress") wip++;
+      else planned++;
+    }
+    return { done, wip, planned, total: done + wip + planned };
+  }
+
+  function pct(num, den) {
+    if (!den) return "0%";
+    return ((num / den) * 100).toFixed(1).replace(/\.0$/, "") + "%";
+  }
+
+  function worst(row, side) {
+    if (!row.length || side <= 0) return Infinity;
+    const s = row.reduce((a, b) => a + b.a, 0);
+    const hi = Math.max(...row.map(r => r.a));
+    const lo = Math.min(...row.map(r => r.a));
+    return Math.max((side * side * hi) / (s * s), (s * s) / (side * side * lo));
+  }
+
+  function squarify(mods, x, y, w, h) {
+    const total = mods.reduce((a, m) => a + m.items.length, 0);
+    if (!total) return [];
+    const scale = (w * h) / total;
+    const rem = [...mods].sort((a, b) => b.items.length - a.items.length).map(m => ({ a: m.items.length * scale, m }));
+    const out = [];
+    let rx = x, ry = y, rw = w, rh = h, row = [];
+    const flush = () => {
+      const area = row.reduce((s, r) => s + r.a, 0);
+      if (rw >= rh) {
+        const bw = area / rh;
+        let cy = ry;
+        for (const r of row) {
+          const bh = r.a / bw;
+          out.push({ x: rx, y: cy, w: bw, h: bh, m: r.m });
+          cy += bh;
+        }
+        rx += bw; rw -= bw;
+      } else {
+        const bh = area / rw;
+        let cx = rx;
+        for (const r of row) {
+          const bw = r.a / bh;
+          out.push({ x: cx, y: ry, w: bw, h: bh, m: r.m });
+          cx += bw;
+        }
+        ry += bh; rh -= bh;
+      }
+      row = [];
+    };
+    while (rem.length) {
+      const side = Math.min(rw, rh);
+      if (!row.length || worst([...row, rem[0]], side) <= worst(row, side)) row.push(rem.shift());
+      else flush();
+    }
+    if (row.length) flush();
+    return out;
+  }
+
+  function layoutCells(container, mod) {
+    container.innerHTML = "";
+    const cw = Math.max(8, container.clientWidth);
+    const ch = Math.max(8, container.clientHeight);
+    const ordered = [...mod.items].sort((a, b) => statusOrder[a.status] - statusOrder[b.status]);
+    let bestCols = 1, bestSize = 0;
+    for (let cols = 1; cols <= ordered.length; cols++) {
+      const rows = Math.ceil(ordered.length / cols);
+      const size = Math.min(cw / cols, ch / rows);
+      if (size > bestSize) { bestSize = size; bestCols = cols; }
+    }
+    const rows = Math.ceil(ordered.length / bestCols);
+    const ox = (cw - bestCols * bestSize) * 0.5;
+    const oy = (ch - rows * bestSize) * 0.5;
+    const gap = bestSize >= 10 ? 1.2 : (bestSize >= 6 ? 1 : 0.7);
+    const draw = Math.max(1.2, bestSize - gap);
+    ordered.forEach((it, i) => {
+      const col = i % bestCols, row = Math.floor(i / bestCols);
+      const el = document.createElement("div");
+      el.className = "cell " + it.status;
+      if (!matchesItem(mod, it)) el.classList.add("dim");
+      el.style.left = (ox + col * bestSize + gap * 0.5) + "px";
+      el.style.top = (oy + row * bestSize + gap * 0.5) + "px";
+      el.style.width = draw + "px";
+      el.style.height = draw + "px";
+      el.addEventListener("mousemove", e => showTip(e, mod, it));
+      el.addEventListener("mouseleave", hideTip);
+      container.appendChild(el);
+    });
+  }
+
+  function matchesItem(mod, it) {
+    if (activeFilter !== "all" && it.status !== activeFilter) return false;
+    if (!searchQuery) return true;
+    const q = searchQuery;
+    return mod.label.toLowerCase().includes(q)
+      || it.name.toLowerCase().includes(q)
+      || (it.note && it.note.toLowerCase().includes(q))
+      || (it.path && it.path.toLowerCase().includes(q));
+  }
+
+  const tooltip = document.getElementById("tooltip");
+  function showTip(e, mod, it) {
+    tooltip.innerHTML = "";
+    const mc = counts([mod]);
+    const head = document.createElement("div");
+    head.className = "tt-mod";
+    head.textContent = `${mod.label} · ${mc.done}/${mc.total} done (${pct(mc.done + mc.wip * 0.5, mc.total)})`;
+    const name = document.createElement("div");
+    name.className = "tt-name";
+    name.textContent = it.name;
+    const st = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = "badge " + it.status;
+    badge.textContent = statusLabel[it.status];
+    st.appendChild(badge);
+    tooltip.append(head, name, st);
+    if (it.note) {
+      const n = document.createElement("div");
+      n.style.marginTop = "4px";
+      n.textContent = it.note;
+      tooltip.appendChild(n);
+    }
+    if (it.path) {
+      const p = document.createElement("div");
+      p.style.marginTop = "3px";
+      const c = document.createElement("code");
+      c.textContent = it.path;
+      p.appendChild(c);
+      tooltip.appendChild(p);
+    }
+    tooltip.style.display = "block";
+    tooltip.style.left = Math.min(window.innerWidth - 295, e.clientX + 14) + "px";
+    tooltip.style.top = Math.min(window.innerHeight - 130, e.clientY + 14) + "px";
+  }
+  function hideTip() { tooltip.style.display = "none"; }
+
+  function makeBox(mod, posStyle) {
+    const el = document.createElement("div");
+    el.className = "mod" + (mod.id === selectedModId ? " selected" : "");
+    if (!mod.items.some(it => matchesItem(mod, it))) el.classList.add("dim");
+    if (posStyle) Object.assign(el.style, posStyle);
+    const h = document.createElement("div");
+    h.className = "mod-h";
+    h.textContent = mod.label;
+    const body = document.createElement("div");
+    body.className = "mod-cells";
+    body.dataset.modId = mod.id;
+    el.append(h, body);
+    el.addEventListener("click", () => {
+      selectedModId = mod.id;
+      renderAll();
+      document.getElementById("detail-panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return el;
+  }
+
+  function reflowCells() {
+    for (const body of document.querySelectorAll(".mod-cells")) {
+      const mod = data.modules.find(m => m.id === body.dataset.modId);
+      if (mod) layoutCells(body, mod);
+    }
+  }
+
+  function renderDetail() {
+    const mod = data.modules.find(m => m.id === selectedModId) || data.modules[0];
+    const panel = document.getElementById("detail-panel");
+    const c = counts([mod]);
+    panel.innerHTML = "";
+    const h2 = document.createElement("h2");
+    h2.textContent = `${mod.label} — ${pct(c.done + c.wip * 0.5, c.total)} (${c.done}/${c.total} done${c.wip ? ", " + c.wip + " in progress" : ""})`;
+    const p = document.createElement("p");
+    p.textContent = mod.summary;
+    const tbl = document.createElement("table");
+    tbl.innerHTML = "<thead><tr><th>Status</th><th>Feature</th><th>Notes / Source</th></tr></thead>";
+    const tb = document.createElement("tbody");
+    for (const it of mod.items) {
+      if (!matchesItem(mod, it) && (activeFilter !== "all" || searchQuery)) continue;
+      const tr = document.createElement("tr");
+      const tdS = document.createElement("td");
+      const b = document.createElement("span");
+      b.className = "badge " + it.status;
+      b.textContent = statusLabel[it.status];
+      tdS.appendChild(b);
+      const tdN = document.createElement("td");
+      tdN.textContent = it.name;
+      const tdP = document.createElement("td");
+      if (it.note) tdP.append(it.note + (it.path ? " · " : ""));
+      if (it.path) {
+        const code = document.createElement("code");
+        code.textContent = it.path;
+        tdP.appendChild(code);
+      }
+      tr.append(tdS, tdN, tdP);
+      tb.appendChild(tr);
+    }
+    tbl.appendChild(tb);
+    panel.append(h2, p, tbl);
+  }
+
+  function renderAll() {
+    const all = counts(data.modules);
+    document.getElementById("overall-text").textContent =
+      `Raycast features*: ${pct(all.done + all.wip * 0.5, all.total)} (${all.done}/${all.total} done${all.wip ? ", " + all.wip + " in progress" : ""})`;
+    document.getElementById("legend").innerHTML =
+      `<span><i class="swatch" style="background:var(--done)"></i>Complete (${all.done})</span>` +
+      `<span><i class="swatch" style="background:var(--wip)"></i>In Progress (${all.wip})</span>` +
+      `<span><i class="swatch" style="background:var(--planned)"></i>Planned (${all.planned})</span>`;
+    document.getElementById("bar-done").style.width = (all.done / all.total * 100) + "%";
+    document.getElementById("bar-wip").style.width = (all.wip / all.total * 100) + "%";
+
+    const byTier = { large: [], medium: [], small: [] };
+    for (const m of data.modules) byTier[m.tier].push(m);
+
+    for (const tier of ["large", "medium"]) {
+      const tc = counts(byTier[tier]);
+      const label = data.tiers.find(t => t.id === tier).label;
+      document.getElementById("title-" + tier).textContent =
+        `${label}: ${pct(tc.done + tc.wip * 0.5, tc.total)} (${tc.done}/${tc.total})`;
+      const host = document.getElementById("map-" + tier);
+      host.innerHTML = "";
+      for (const r of squarify(byTier[tier], 0, 0, 508, 330)) {
+        host.appendChild(makeBox(r.m, {
+          left: (r.x / 508 * 100) + "%",
+          top: (r.y / 330 * 100) + "%",
+          width: (r.w / 508 * 100) + "%",
+          height: (r.h / 330 * 100) + "%",
+        }));
+      }
+    }
+
+    const sc = counts(byTier.small);
+    document.getElementById("title-small").textContent =
+      `Small features: ${pct(sc.done + sc.wip * 0.5, sc.total)} (${sc.done}/${sc.total})`;
+    const smallHost = document.getElementById("map-small");
+    smallHost.innerHTML = "";
+    for (const m of byTier.small) {
+      smallHost.appendChild(makeBox(m, null));
+    }
+
+    reflowCells();
+    renderDetail();
+  }
+
+  window.addEventListener("resize", reflowCells);
+
+  document.getElementById("status-filters").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-filter]");
+    if (!btn) return;
+    activeFilter = btn.dataset.filter;
+    for (const b of document.querySelectorAll("#status-filters button")) {
+      b.classList.toggle("active", b === btn);
+    }
+    renderAll();
+  });
+  document.getElementById("search").addEventListener("input", e => {
+    searchQuery = e.target.value.trim().toLowerCase();
+    renderAll();
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
