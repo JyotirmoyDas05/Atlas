@@ -19,6 +19,14 @@ pub struct QuicklinkEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnippetEntry {
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub keyword: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AtlasSettings {
     pub dark: bool,
@@ -31,6 +39,13 @@ pub struct AtlasSettings {
     pub show_info_panel: bool,
     pub excluded_paths: Vec<String>,
     pub quicklinks: Vec<QuicklinkEntry>,
+    pub snippets: Vec<SnippetEntry>,
+    /// Optional retention window in days for unpinned clipboard items (`None` = unlimited).
+    pub clipboard_retention_days: Option<u32>,
+    /// Automatically extract searchable text from copied images via native Windows OCR.
+    pub clipboard_ocr_enabled: bool,
+    /// Default emoji skin tone index: 0=Default, 1=Light, 2=Medium-Light, 3=Medium, 4=Medium-Dark, 5=Dark.
+    pub emoji_skin_tone: u8,
 }
 
 impl Default for AtlasSettings {
@@ -46,6 +61,10 @@ impl Default for AtlasSettings {
             show_info_panel: true,
             excluded_paths: Vec::new(),
             quicklinks: Vec::new(),
+            snippets: Vec::new(),
+            clipboard_retention_days: None,
+            clipboard_ocr_enabled: true,
+            emoji_skin_tone: 0,
         }
     }
 }

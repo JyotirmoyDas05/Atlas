@@ -87,8 +87,9 @@ fn main() -> Result<(), String> {
         Some(wake.clone()),
     );
 
-    // 3. Background clipboard history watcher
-    let clipboard = ClipboardStore::new();
+    // 3. Background clipboard history watcher (unlimited & disk-persisted by default)
+    let clipboard = ClipboardStore::load(&dir, settings.clipboard_retention_days);
+    clipboard.set_ocr_enabled(settings.clipboard_ocr_enabled);
     clipboard.start_watcher(Some(wake.clone()));
 
     // 4. Global Alt+Space hotkey

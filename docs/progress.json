@@ -38,7 +38,10 @@
         { "name": "Reveal in Explorer & Open With", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Windows Quick Look & Properties dialogs", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Copy File (CF_HDROP), Name & Path", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
-        { "name": "Duplicate, Delete & Exclude from index", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" }
+        { "name": "Duplicate, Delete & Exclude from index", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Disk path browsing (/ & C:\\ + Tab dive)", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Dot-extension filter (.png, .rs) & Ctrl+Down jump", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Open in Terminal (Ctrl+T) & searchable filter menu", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" }
       ]
     },
     {
@@ -63,6 +66,7 @@
         { "name": "Armed hover highlight (no double select)", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Keyboard navigation & Esc dismiss stack", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Single-instance guard & tray lifecycle", "status": "done", "path": "crates/atlas-app/src/main.rs" },
+        { "name": "Extension pill menu & Send Feedback (GitHub Issues)", "status": "done", "path": "crates/atlas-app/src/ui/feedback.rs" },
         { "name": "Custom per-command global hotkeys", "status": "planned" },
         { "name": "Short command aliases in root bar", "status": "planned" }
       ]
@@ -163,18 +167,25 @@
       "id": "clipboard",
       "label": "Clipboard",
       "tier": "medium",
-      "summary": "Background clipboard history capture, pinning, filtering, and rich content support.",
+      "summary": "Unlimited disk-persisted clipboard history with rich types, OpenGraph link previews, filters, and media playback.",
       "items": [
         { "name": "GetClipboardSequenceNumber watcher", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "In-memory history store (200 cap)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Unlimited history store (optional retention)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Persistent disk history & media cache", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
         { "name": "Searchable Clipboard History view", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Copy selected entry to clipboard", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Pin / unpin entries to top", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "Delete single entry", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "Clear unpinned history", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "Paste directly into active app", "status": "planned" },
-        { "name": "Image, file-drop & color swatch types", "status": "planned" },
-        { "name": "Persistent disk history storage", "status": "planned" }
+        { "name": "Type filter dropdown (7 Raycast filters)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Image, file-drop, link, email & color types", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Live OpenGraph cards & favicons for links", "status": "done", "path": "crates/atlas-app/src/services/opengraph.rs" },
+        { "name": "Shared File Search media/code preview & Information panel", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Source app detection with native icons", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
+        { "name": "Copy selected entry (text/image/files)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Paste directly into active app", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
+        { "name": "Dynamic Paste to <App> label & copy count metadata", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Pin / unpin, rename & edit entries", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Auto background OCR & searchable image text", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Paste Sequentially & Reset Paste Sequence", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Save image as file & Save as Snippet/Quicklink", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Delete single, recent & all with confirmations", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" }
       ]
     },
     {
@@ -204,7 +215,7 @@
         { "name": "Save as Quicklink action (Ctrl+S)", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Persist entries in settings.json", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
         { "name": "Quicklinks management UI in Settings", "status": "in_progress", "note": "Waiting on Settings window revamp", "path": "crates/atlas-app/src/services/settings.rs" },
-        { "name": "Search & launch quicklinks in root bar", "status": "planned" },
+        { "name": "Search & launch quicklinks in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Create / Edit / Delete quicklink form", "status": "planned" },
         { "name": "{argument} dynamic placeholders", "status": "planned" },
         { "name": "{clipboard} & {selection} variables", "status": "planned" },
@@ -289,12 +300,14 @@
       "id": "emoji",
       "label": "Emoji",
       "tier": "small",
-      "summary": "Searchable emoji & symbol grid picker.",
+      "summary": "Searchable 8-column Windows 11 Fluent color emoji & Unicode symbol grid picker with offline natural-language semantic search.",
       "items": [
-        { "name": "Searchable emoji grid", "status": "planned" },
-        { "name": "Skin tone selector", "status": "planned" },
-        { "name": "Frequently used section", "status": "planned" },
-        { "name": "Unicode symbols & kaomoji", "status": "planned" }
+        { "name": "Searchable emoji grid", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" },
+        { "name": "Skin tone selector", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" },
+        { "name": "Frequently used & pinned sections", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
+        { "name": "Unicode symbols & categories", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
+        { "name": "Offline natural-language semantic search & skeleton loader", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
+        { "name": "Custom keywords editor & shortcut tooltips", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" }
       ]
     },
     {

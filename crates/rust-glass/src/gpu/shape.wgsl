@@ -73,7 +73,10 @@ fn fs(in: VOut) -> @location(0) vec4f {
         return t * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
     if (s.kind == GLYPH) {
-        cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
+        let raw_cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
+        let lum = luma(s.color.rgb);
+        let gamma = mix(1.0, 0.80, smoothstep(0.35, 0.75, lum));
+        cov = pow(raw_cov, gamma);
     } else if (s.kind == SPRITE) {
         let t = textureSampleLevel(sprites, samp, in.t, 0.0);
         color = vec4f(t.rgb / max(t.a, 1e-4), t.a * s.color.a);
@@ -117,7 +120,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
         if (s.kind == IMAGE) {
             let texels = abs(s.uv.zw - s.uv.xy) * vec2f(textureDimensions(image));
             let ratio = texels / max(half * 2.0, vec2f(1.0));
-            let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
+            let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)) - 0.5, 0.0);
             let t = textureSampleLevel(image, samp, in.t, lod);
             color = vec4f(t.rgb * s.color.rgb, t.a * s.color.a);
         } else {

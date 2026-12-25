@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rust_glass::winit::dpi::PhysicalPosition;
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -24,7 +24,7 @@ use windows::UI::Composition::{
     CompositionBrush, CompositionEffectSourceParameter, CompositionPath, Compositor, SpriteVisual,
 };
 use windows::Win32::Foundation::{
-    BOOL, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, CloseHandle, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
@@ -45,12 +45,16 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::Threading::AttachThreadInput;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
@@ -61,24 +65,27 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetFocus,
-    UnregisterHotKey, VK_MENU, VK_SPACE,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput, SetFocus, UnregisterHotKey,
+    VK_CONTROL, VK_MENU, VK_SPACE, VK_V,
 };
 use windows::Win32::UI::Shell::{
-    DROPFILES, DefSubclassProc, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEOPSTRUCTW, SHFileOperationW, SetWindowSubclass,
-    ShellExecuteExW, ShellExecuteW,
+    DROPFILES, DefSubclassProc, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, FileSaveDialog, HDROP,
+    IFileOpenDialog, IFileSaveDialog, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
+    SHFileOperationW, SIGDN_FILESYSPATH, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HC_ACTION, HTCAPTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    GetWindowRect, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    LLKHF_ALTDOWN, MSG, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY,
+    WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result as WinResult, implement};
 
@@ -91,6 +98,19 @@ const CHROME_SUBCLASS_ID: usize = 101;
 // squircle state for WM_SIZE clip rebuilds
 static SQUIRCLE_ON: AtomicBool = AtomicBool::new(false);
 static SQUIRCLE_RADIUS_PX: AtomicU32 = AtomicU32::new(0);
+// main Atlas window handle so native dialogs can sit above it cleanly
+static ATLAS_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+// previously focused app window so Paste (Enter) pastes directly into it
+static PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
+static PREV_FOREGROUND_APP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn prev_app_slot() -> &'static Mutex<Option<String>> {
+    PREV_FOREGROUND_APP.get_or_init(|| Mutex::new(None))
+}
+
+pub fn previous_foreground_app_name() -> Option<String> {
+    prev_app_slot().lock().ok().and_then(|g| g.clone())
+}
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct GaussianBlurEffect {
@@ -339,6 +359,7 @@ pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool) {
     let Some(hwnd) = hwnd_from_window(window) else {
         return;
     };
+    ATLAS_MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
     unsafe {
         // squircle: borderless WS_POPUP + MARGINS(0) so DWM doesn't fill outer corners black;
         // rounded: WS_THICKFRAME + MARGINS(-1) for native DWM Acrylic + round corners + shadow.
@@ -468,9 +489,21 @@ pub fn force_foreground_focus(window: &Window) {
     let Some(hwnd) = hwnd_from_window(window) else {
         return;
     };
+    ATLAS_MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+    force_foreground_focus_hwnd(hwnd, true);
+}
+
+fn force_foreground_focus_hwnd(hwnd: HWND, record_previous: bool) {
     unsafe {
         let current_tid = windows::Win32::System::Threading::GetCurrentThreadId();
         let fg = GetForegroundWindow();
+        if record_previous && !fg.is_invalid() && fg != hwnd {
+            PREV_FOREGROUND_HWND.store(fg.0 as isize, Ordering::Release);
+            let app_name = process_name_for_hwnd(fg).map(|(n, _)| n);
+            if let Ok(mut g) = prev_app_slot().lock() {
+                *g = app_name;
+            }
+        }
         let fg_tid = if !fg.is_invalid() {
             GetWindowThreadProcessId(fg, None)
         } else {
@@ -488,6 +521,37 @@ pub fn force_foreground_focus(window: &Window) {
             let _ = SetFocus(hwnd);
         }
     }
+}
+
+/// Temporarily toggles Atlas's topmost state so native dialogs open cleanly above it while both stay visible.
+pub fn set_main_window_topmost(topmost: bool) {
+    let raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn restore_main_window_after_dialog() {
+    let raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    set_main_window_topmost(true);
+    force_foreground_focus_hwnd(hwnd, false);
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -671,8 +735,21 @@ pub fn show_file_properties(path: &str) {
 
 /// Put a real Windows `CF_HDROP` file handle on the clipboard so Ctrl+V pastes the file.
 pub fn copy_file_to_clipboard(path: &str) -> bool {
+    copy_files_to_clipboard(&[path.to_string()])
+}
+
+/// Put one or more file paths onto the Windows clipboard as `CF_HDROP`.
+pub fn copy_files_to_clipboard(paths: &[String]) -> bool {
     const CF_HDROP: u32 = 15;
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain([0, 0]).collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(OsStr::new(p).encode_wide());
+        wide.push(0);
+    }
+    wide.push(0); // double-NUL terminator
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide.len() * 2;
     unsafe {
@@ -709,6 +786,309 @@ pub fn copy_file_to_clipboard(path: &str) -> bool {
         let _ = CloseClipboard();
         ok
     }
+}
+
+/// Reads `CF_HDROP` file paths from the Windows clipboard, if present.
+pub fn clipboard_drop_files() -> Option<Vec<String>> {
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        if let Ok(handle) = GetClipboardData(CF_HDROP) {
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count.min(64) {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !s.is_empty() {
+                        paths.push(s);
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+}
+
+/// Detects the application that owns the current clipboard (falling back to foreground window).
+/// Returns `(friendly_app_name, exe_path)`.
+pub fn active_clipboard_source() -> Option<(String, Option<String>)> {
+    unsafe {
+        let hwnd = GetClipboardOwner()
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .unwrap_or_else(|| GetForegroundWindow());
+        if hwnd.is_invalid() {
+            return None;
+        }
+        process_name_for_hwnd(hwnd)
+    }
+}
+
+unsafe fn process_name_for_hwnd(hwnd: HWND) -> Option<(String, Option<String>)> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    let _ = unsafe { CloseHandle(proc) };
+    if !ok || len == 0 {
+        return None;
+    }
+    let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let stem = Path::new(&exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown");
+    let name = friendly_process_name(stem);
+    Some((name, Some(exe_path)))
+}
+
+/// Opens Windows Terminal (or PowerShell fallback) at the given directory (or file's parent).
+pub fn open_in_terminal(path: &str) {
+    let p = Path::new(path);
+    let dir = if p.is_dir() {
+        p.to_path_buf()
+    } else {
+        p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.to_path_buf())
+    };
+    let dir_str = dir.to_string_lossy().into_owned();
+    if std::process::Command::new("wt.exe")
+        .args(["-d", &dir_str])
+        .spawn()
+        .is_err()
+    {
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", dir_str.replace('\'', "''"))])
+            .spawn();
+    }
+}
+
+/// Opens a native Windows multi-file picker dialog on a background thread and passes chosen paths to `on_done`.
+pub fn pick_feedback_files_dialog(on_done: impl FnOnce(Vec<String>) + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        set_main_window_topmost(false);
+        let mut out = Vec::new();
+        let _: WinResult<()> = (|| {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST)?;
+            let spec_name = to_wide("Supported Files (Text, PDF, Images, Video)");
+            let spec_pat = to_wide("*.txt;*.log;*.md;*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.mov;*.webm");
+            let all_name = to_wide("All Files");
+            let all_pat = to_wide("*.*");
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(spec_name.as_ptr()),
+                    pszSpec: PCWSTR(spec_pat.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(all_name.as_ptr()),
+                    pszSpec: PCWSTR(all_pat.as_ptr()),
+                },
+            ];
+            let _ = dialog.SetFileTypes(&filters);
+            if dialog.Show(None).is_ok()
+                && let Ok(items) = dialog.GetResults()
+                && let Ok(count) = items.GetCount()
+            {
+                for i in 0..count.min(5) {
+                    if let Ok(item) = items.GetItemAt(i)
+                        && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+                    {
+                        if let Ok(path) = pwstr.to_string() {
+                            out.push(path);
+                        }
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        restore_main_window_after_dialog();
+        on_done(out);
+    });
+}
+
+fn friendly_process_name(stem: &str) -> String {
+    match stem.to_ascii_lowercase().as_str() {
+        "brave" => "Brave".into(),
+        "chrome" => "Google Chrome".into(),
+        "msedge" => "Microsoft Edge".into(),
+        "firefox" => "Firefox".into(),
+        "zen" => "Zen Browser".into(),
+        "arc" => "Arc".into(),
+        "snippingtool" | "screenclippinghost" => "Snipping Tool".into(),
+        "code" => "Visual Studio Code".into(),
+        "cursor" => "Cursor".into(),
+        "explorer" => "File Explorer".into(),
+        "windowsterminal" | "wt" => "Windows Terminal".into(),
+        "powershell" | "pwsh" => "PowerShell".into(),
+        "cmd" => "Command Prompt".into(),
+        "notepad" => "Notepad".into(),
+        "discord" => "Discord".into(),
+        "slack" => "Slack".into(),
+        "spotify" => "Spotify".into(),
+        "telegram" => "Telegram".into(),
+        "whatsapp" => "WhatsApp".into(),
+        "figma" => "Figma".into(),
+        "notion" => "Notion".into(),
+        "obsidian" => "Obsidian".into(),
+        "atlas" => "Atlas".into(),
+        "t3code" | "t3-code" | "t3 code" => "T3 Code".into(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Unknown".into(),
+            }
+        }
+    }
+}
+
+/// Restores the previously focused window and synthesizes Ctrl+V to paste directly into it.
+pub fn paste_into_previous_window() {
+    let prev = PREV_FOREGROUND_HWND.load(Ordering::Acquire);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        unsafe {
+            if prev != 0 {
+                let target = HWND(prev as *mut _);
+                let _ = SetForegroundWindow(target);
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_CONTROL,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_V,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_V,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_CONTROL,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    });
+}
+
+/// Opens a native Windows "Save As..." dialog on a background thread and copies `src_path` there.
+pub fn save_file_as_dialog(src_path: String, default_name: String) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        set_main_window_topmost(false);
+        let res: WinResult<()> = (|| {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let name_w = to_wide(&default_name);
+            let ext_w = to_wide("png");
+            let spec_name = to_wide("PNG Image");
+            let spec_pat = to_wide("*.png");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(spec_name.as_ptr()),
+                pszSpec: PCWSTR(spec_pat.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+            let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+            if dialog.Show(None).is_ok()
+                && let Ok(item) = dialog.GetResult()
+                && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+            {
+                if let Ok(dest) = pwstr.to_string() {
+                    let _ = std::fs::copy(&src_path, dest);
+                }
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+            }
+            Ok(())
+        })();
+        let _ = res;
+        CoUninitialize();
+        restore_main_window_after_dialog();
+    });
+}
+
+/// Extracts text from an image file using Windows native WinRT OCR (`Windows.Media.Ocr`).
+pub fn ocr_image_file(path: &str) -> Option<String> {
+    use windows::Graphics::Imaging::BitmapDecoder;
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::{FileAccessMode, StorageFile};
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().ok()?;
+    let hpath = HSTRING::from(path);
+    let file = StorageFile::GetFileFromPathAsync(&hpath).ok()?.get().ok()?;
+    let stream = file.OpenAsync(FileAccessMode::Read).ok()?.get().ok()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.get().ok()?;
+    let bitmap = decoder.GetSoftwareBitmapAsync().ok()?.get().ok()?;
+    let result = engine.RecognizeAsync(&bitmap).ok()?.get().ok()?;
+    let text = result.Text().ok()?.to_string();
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
 }
 
 /// Duplicate a file right beside it as `<stem> - Copy.<ext>`.

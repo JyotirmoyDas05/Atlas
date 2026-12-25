@@ -16,8 +16,10 @@ use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use rust_glass::Waker;
 
-const MAX_PREVIEW_W: u32 = 480;
-const MAX_PREVIEW_H: u32 = 300;
+const MAX_PREVIEW_W: u32 = 1920;
+const MAX_PREVIEW_H: u32 = 1200;
+const MAX_GIF_W: u32 = 960;
+const MAX_GIF_H: u32 = 600;
 const MAX_GIF_FRAMES: usize = 60;
 
 #[derive(Clone)]
@@ -167,14 +169,14 @@ fn decode_svg(path: &str) -> Option<PreviewFrame> {
     let sw = sz.width().max(1.0);
     let sh = sz.height().max(1.0);
     // Keep a small transparent breathing margin so strokes touching the viewBox never clip
-    let pad = 12.0_f32;
-    let max_inner_w = 420.0 - pad * 2.0;
-    let max_inner_h = 260.0 - pad * 2.0;
+    let pad = 24.0_f32;
+    let max_inner_w = 1280.0 - pad * 2.0;
+    let max_inner_h = 800.0 - pad * 2.0;
     let scale = (max_inner_w / sw).min(max_inner_h / sh);
-    let inner_w = (sw * scale).round().max(16.0);
-    let inner_h = (sh * scale).round().max(16.0);
-    let pw = ((inner_w + pad * 2.0) as u32).clamp(24, 480);
-    let ph = ((inner_h + pad * 2.0) as u32).clamp(24, 300);
+    let inner_w = (sw * scale).round().max(32.0);
+    let inner_h = (sh * scale).round().max(32.0);
+    let pw = ((inner_w + pad * 2.0) as u32).clamp(32, 1280);
+    let ph = ((inner_h + pad * 2.0) as u32).clamp(32, 800);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
     let sx = inner_w / sw;
     let sy = inner_h / sh;
@@ -203,7 +205,11 @@ fn decode_svg(path: &str) -> Option<PreviewFrame> {
 
 fn decode_static_image(path: &str) -> Option<PreviewFrame> {
     let img = image::open(path).ok()?;
-    let resized = img.resize(MAX_PREVIEW_W, MAX_PREVIEW_H, FilterType::Triangle);
+    let resized = if img.width() > MAX_PREVIEW_W || img.height() > MAX_PREVIEW_H {
+        img.resize(MAX_PREVIEW_W, MAX_PREVIEW_H, FilterType::Lanczos3)
+    } else {
+        img
+    };
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
@@ -228,7 +234,11 @@ fn decode_gif(path: &str) -> Option<Vec<PreviewFrame>> {
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = num.checked_div(den).map(|v| v.max(25)).unwrap_or(80);
         let dyn_img = image::DynamicImage::ImageRgba8(frame.into_buffer());
-        let resized = dyn_img.resize(MAX_PREVIEW_W, MAX_PREVIEW_H, FilterType::Triangle);
+        let resized = if dyn_img.width() > MAX_GIF_W || dyn_img.height() > MAX_GIF_H {
+            dyn_img.resize(MAX_GIF_W, MAX_GIF_H, FilterType::CatmullRom)
+        } else {
+            dyn_img
+        };
         let rgba = resized.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w > 0 && h > 0 {

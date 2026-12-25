@@ -55,8 +55,8 @@ impl InlineMediaPlayer {
     pub fn open(path: &str, is_video: bool, waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
         let meta = Arc::new(Mutex::new(MediaMeta {
             duration_secs: 0.0,
-            width: 480,
-            height: 270,
+            width: 1280,
+            height: 720,
         }));
         let player = Self {
             path: path.to_string(),
@@ -214,11 +214,11 @@ impl InlineMediaPlayer {
             });
         }
 
-        // Spawn video RGBA frame stream when playing a video
+        // Spawn video RGBA frame stream at crisp 720p HD (never downscaled to blurry 480x300)
         if self.is_video {
             let (vw, vh) = {
                 let m = self.meta.lock().unwrap();
-                fit_even_dims(m.width, m.height, 480, 300)
+                fit_even_dims(m.width, m.height, 1280, 720)
             };
             let gen_ref = self.generation.clone();
             let playing_ref = self.playing.clone();
@@ -257,7 +257,7 @@ impl Drop for InlineMediaPlayer {
 
 fn fit_even_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if w == 0 || h == 0 {
-        return (480, 270);
+        return (1280, 720);
     }
     let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32).min(1.0);
     let tw = ((w as f32 * scale) as u32).max(16) & !1;
@@ -306,8 +306,8 @@ fn probe_media(path: &str) -> Option<MediaMeta> {
     }
     Some(MediaMeta {
         duration_secs,
-        width: if width == 0 { 480 } else { width },
-        height: if height == 0 { 270 } else { height },
+        width: if width == 0 { 1280 } else { width },
+        height: if height == 0 { 720 } else { height },
     })
 }
 
@@ -337,7 +337,7 @@ fn run_video_stream(
         path,
         "-an",
         "-vf",
-        &format!("fps={VIDEO_FPS},scale={width}:{height}:flags=fast_bilinear"),
+        &format!("fps={VIDEO_FPS},scale={width}:{height}:flags=lanczos"),
         "-f",
         "rawvideo",
         "-pix_fmt",

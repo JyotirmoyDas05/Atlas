@@ -572,17 +572,17 @@ impl<'a> Ui<'a> {
     /// Adds text in the body size.
     pub fn label(&mut self, text: &str) -> Response {
         let c = self.surface.text_color();
-        self.styled_text(text, TextStyle::new(self.ctx.theme.body_size), c)
+        self.styled_text(text, TextStyle::new(self.ctx.theme.body_size).weight(Weight::Medium), c)
     }
     /// Adds less important text in the body size.
     pub fn secondary(&mut self, text: &str) -> Response {
         let c = self.surface.secondary_color();
-        self.styled_text(text, TextStyle::new(self.ctx.theme.body_size), c)
+        self.styled_text(text, TextStyle::new(self.ctx.theme.body_size).weight(Weight::Medium), c)
     }
     /// Adds small, less important text.
     pub fn caption(&mut self, text: &str) -> Response {
         let c = self.surface.secondary_color();
-        self.styled_text(text, TextStyle::new(self.ctx.theme.caption_size), c)
+        self.styled_text(text, TextStyle::new(self.ctx.theme.caption_size).weight(Weight::Medium), c)
     }
     /// Adds bold text in the body size.
     pub fn strong(&mut self, text: &str) -> Response {

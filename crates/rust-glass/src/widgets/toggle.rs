@@ -7,7 +7,7 @@ use crate::context::{Cursor, Response, Sense};
 use crate::geometry::{Rect, vec2};
 use crate::input::Key;
 use crate::material::Corner;
-use crate::text::TextStyle;
+use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
 use crate::widgets::thumb::{drag_target, load_thumb, store_thumb, thumb_glass, thumb_rect};
 
@@ -48,7 +48,7 @@ impl Widget for Toggle<'_> {
         let size = vec2(60.0, 27.0) * k;
         let rest = vec2(36.0, 23.0) * k;
         let lifted = vec2(52.0, 35.0) * k;
-        let st = TextStyle::new(ui.ctx.theme.body_size);
+        let st = TextStyle::new(ui.ctx.theme.body_size).weight(Weight::Medium);
         let text = (!self.label.is_empty()).then(|| ui.layout_text(self.label, &st));
         let fill_row = text.is_some() && !ui.is_horizontal();
         let tw = text.as_ref().map_or(0.0, |t| t.size.x + 12.0);
