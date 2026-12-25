@@ -50,6 +50,10 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    RegSetValueExW,
+};
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
     AttachThreadInput, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -67,24 +71,25 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
     MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput, SetFocus, UnregisterHotKey,
-    VK_CONTROL, VK_MENU, VK_SPACE, VK_V,
+    VK_CONTROL, VK_MENU, VK_SHIFT, VK_SPACE, VK_V,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, FileSaveDialog, HDROP,
-    IFileOpenDialog, IFileSaveDialog, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SIGDN_FILESYSPATH, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+    FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+    FileSaveDialog, HDROP, IFileOpenDialog, IFileSaveDialog, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHEmptyRecycleBinW, SHFILEOPSTRUCTW, SHFileOperationW, SIGDN_FILESYSPATH, SetWindowSubclass,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, MSG, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY,
-    WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN,
+    LLKHF_ALTDOWN, MSG, SW_MINIMIZE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WM_HOTKEY, WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result as WinResult, implement};
@@ -93,7 +98,29 @@ use super::SystemActionKind;
 use crate::theme::WINDOW_RADIUS;
 
 static HOTKEY_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x20); // VK_SPACE
+static HOTKEY_MODS: AtomicU32 = AtomicU32::new(1); // bit 0=Alt, bit 1=Ctrl, bit 2=Shift
+static HOTKEY_RECORDING: AtomicBool = AtomicBool::new(false);
+static COMMAND_HOTKEYS: OnceLock<Mutex<Vec<(u32, u32, String)>>> = OnceLock::new();
+static PENDING_HOTKEY_TARGET: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 const CHROME_SUBCLASS_ID: usize = 101;
+
+fn command_hotkeys_slot() -> &'static Mutex<Vec<(u32, u32, String)>> {
+    COMMAND_HOTKEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn pending_hotkey_slot() -> &'static Mutex<Option<String>> {
+    PENDING_HOTKEY_TARGET.get_or_init(|| Mutex::new(None))
+}
+
+/// Temporarily pauses global hotkey interception while the Settings Hotkey Recorder popover is open.
+pub fn set_hotkey_recording(recording: bool) {
+    HOTKEY_RECORDING.store(recording, Ordering::Release);
+}
+
+pub fn take_pending_hotkey_target() -> Option<String> {
+    pending_hotkey_slot().lock().ok().and_then(|mut g| g.take())
+}
 
 // squircle state for WM_SIZE clip rebuilds
 static SQUIRCLE_ON: AtomicBool = AtomicBool::new(false);
@@ -477,8 +504,9 @@ pub fn position_on_cursor_monitor(window: &Window, anchor_height_logical: f32) {
             let work: RECT = info.rcWork;
             let work_w = work.right - work.left;
             let work_h = work.bottom - work.top;
-            let x = work.left + (work_w - w) / 2;
-            let y = work.top + ((work_h - h) as f32 * 0.36) as i32;
+            let x = (work.left + (work_w - w) / 2).max(work.left);
+            let raw_y = work.top + ((work_h - h) as f32 * 0.36) as i32;
+            let y = raw_y.clamp(work.top + 8, (work.bottom - h - 8).max(work.top));
             window.set_outer_position(PhysicalPosition::new(x, y));
         }
     }
@@ -554,20 +582,150 @@ fn restore_main_window_after_dialog() {
     force_foreground_focus_hwnd(hwnd, false);
 }
 
+/// Parses a hotkey spec like `"Alt+Space"`, `"Ctrl+Shift+V"`, `"Alt+F2"` into `(vk, mods)`.
+pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    let mut mods: u32 = 0;
+    let mut vk: Option<u32> = None;
+    for part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "alt" | "option" => mods |= 1,
+            "ctrl" | "control" => mods |= 2,
+            "shift" => mods |= 4,
+            "space" => vk = Some(VK_SPACE.0 as u32),
+            "tab" => vk = Some(0x09),
+            "enter" | "return" => vk = Some(0x0D),
+            s if s.starts_with('f') && s.len() <= 3 => {
+                if let Ok(n) = s[1..].parse::<u32>()
+                    && (1..=12).contains(&n)
+                {
+                    vk = Some(0x6F + n); // VK_F1 = 0x70
+                }
+            }
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0].to_ascii_uppercase();
+                if b.is_ascii_alphanumeric() {
+                    vk = Some(b as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    let key = vk?;
+    if mods == 0 {
+        return None;
+    }
+    Some((key, mods))
+}
+
+/// Parses a hotkey string like `"Alt+Space"`, `"Ctrl+Shift+Space"`, `"Alt+Q"` and updates the live global hook.
+pub fn update_global_hotkey(spec: &str) {
+    let (vk, mods) = parse_hotkey_spec(spec).unwrap_or((VK_SPACE.0 as u32, 1));
+    HOTKEY_MODS.store(mods, Ordering::Release);
+    HOTKEY_VK.store(vk, Ordering::Release);
+}
+
+/// Updates all custom per-command and per-application global hotkeys in the low-level keyboard hook.
+pub fn update_command_hotkeys(map: &HashMap<String, String>) {
+    let mut entries = Vec::new();
+    for (target, spec) in map {
+        if let Some((vk, mods)) = parse_hotkey_spec(spec) {
+            entries.push((vk, mods, target.clone()));
+        }
+    }
+    if let Ok(mut g) = command_hotkeys_slot().lock() {
+        *g = entries;
+    }
+}
+
+/// Opens an application or minimizes it if `toggle_visibility` is enabled and it is currently foreground.
+pub fn open_or_toggle_app(target: &str, exe_hint: Option<&str>, toggle_visibility: bool) {
+    if toggle_visibility
+        && let Some(hint) = exe_hint
+    {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid()
+                && let Some((_, Some(fg_exe))) = process_name_for_hwnd(fg)
+                && fg_exe.eq_ignore_ascii_case(hint)
+            {
+                let _ = ShowWindow(fg, SW_MINIMIZE);
+                return;
+            }
+        }
+    }
+    open_path_or_app(target);
+}
+
+/// Registers or removes Atlas from Windows Startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+pub fn set_launch_at_login(enabled: bool) {
+    unsafe {
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = to_wide("Atlas");
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            if enabled {
+                if let Ok(exe) = std::env::current_exe() {
+                    let val = format!("\"{}\"", exe.display());
+                    let wide = to_wide(&val);
+                    let bytes = std::slice::from_raw_parts(
+                        wide.as_ptr() as *const u8,
+                        wide.len() * 2,
+                    );
+                    let _ = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes));
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if code == HC_ACTION as i32 && !HOTKEY_RECORDING.load(Ordering::Acquire) {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize;
+        let want_vk = HOTKEY_VK.load(Ordering::Acquire);
+        let want_mods = HOTKEY_MODS.load(Ordering::Acquire);
         let alt_down =
             (k.flags.0 & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
-        if k.vkCode == VK_SPACE.0 as u32 && alt_down {
+        let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+        let cur_mods = (if alt_down { 1 } else { 0 })
+            | (if ctrl_down { 2 } else { 0 })
+            | (if shift_down { 4 } else { 0 });
+
+        if k.vkCode == want_vk && cur_mods == want_mods {
             if down
                 && let Some(cb) = HOTKEY_CALLBACK.get()
             {
-                log::info!("Alt+Space hotkey fired (hook)");
+                log::info!("Global launcher hotkey fired (vk={want_vk:#X}, mods={want_mods})");
                 cb();
             }
-            return LRESULT(1); // Eat Alt+Space so Windows doesn't open window menu
+            return LRESULT(1);
+        }
+
+        if cur_mods != 0
+            && let Ok(list) = command_hotkeys_slot().try_lock()
+            && let Some((_, _, target)) = list.iter().find(|(vk, m, _)| *vk == k.vkCode && *m == cur_mods)
+        {
+            if down {
+                if let Ok(mut slot) = pending_hotkey_slot().try_lock() {
+                    *slot = Some(target.clone());
+                }
+                if let Some(cb) = HOTKEY_CALLBACK.get() {
+                    cb();
+                }
+            }
+            return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -932,6 +1090,121 @@ pub fn pick_feedback_files_dialog(on_done: impl FnOnce(Vec<String>) + Send + 'st
                         CoTaskMemFree(Some(pwstr.0 as *const _));
                     }
                 }
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        restore_main_window_after_dialog();
+        on_done(out);
+    });
+}
+
+/// Opens a native Windows folder picker dialog above Atlas and returns the chosen path (or `None`).
+pub fn pick_folder_dialog(on_done: impl FnOnce(Option<String>) + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        set_main_window_topmost(false);
+        let mut out = None;
+        let _: WinResult<()> = (|| {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FILEMUSTEXIST)?;
+            if dialog.Show(None).is_ok()
+                && let Ok(item) = dialog.GetResult()
+                && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+            {
+                if let Ok(path) = pwstr.to_string() {
+                    out = Some(path);
+                }
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        restore_main_window_after_dialog();
+        on_done(out);
+    });
+}
+
+/// Opens a native Windows JSON file picker dialog above Atlas.
+pub fn pick_json_open_dialog(on_done: impl FnOnce(Option<String>) + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        set_main_window_topmost(false);
+        let mut out = None;
+        let _: WinResult<()> = (|| {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FILEMUSTEXIST)?;
+            let spec_name = to_wide("Atlas Backup / JSON (*.json)");
+            let spec_pat = to_wide("*.json");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(spec_name.as_ptr()),
+                pszSpec: PCWSTR(spec_pat.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            if dialog.Show(None).is_ok()
+                && let Ok(item) = dialog.GetResult()
+                && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+            {
+                if let Ok(path) = pwstr.to_string() {
+                    out = Some(path);
+                }
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        restore_main_window_after_dialog();
+        on_done(out);
+    });
+}
+
+/// Opens a native Windows Save JSON dialog above Atlas.
+pub fn pick_json_save_dialog(
+    default_name: String,
+    on_done: impl FnOnce(Option<String>) + Send + 'static,
+) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        set_main_window_topmost(false);
+        let mut out = None;
+        let _: WinResult<()> = (|| {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let name_w = to_wide(&default_name);
+            let ext_w = to_wide("json");
+            let spec_name = to_wide("Atlas Backup (*.atlas.json)");
+            let spec_pat = to_wide("*.json");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(spec_name.as_ptr()),
+                pszSpec: PCWSTR(spec_pat.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+            let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+            if dialog.Show(None).is_ok()
+                && let Ok(item) = dialog.GetResult()
+                && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+            {
+                if let Ok(path) = pwstr.to_string() {
+                    out = Some(path);
+                }
+                CoTaskMemFree(Some(pwstr.0 as *const _));
             }
             Ok(())
         })();

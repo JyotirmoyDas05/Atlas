@@ -22,6 +22,12 @@ struct ParsedMeta {
     favicon: Option<String>,
 }
 
+/// Lightweight UTF-8 GET helper reusing Atlas's native WinHTTP client (Schannel TLS + system proxy).
+pub fn fetch_http_json_text(url: &str, max_bytes: usize) -> Option<String> {
+    let (bytes, _) = fetch_http_bytes(url, "application/json,text/plain,*/*;q=0.8", max_bytes)?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Fetches OpenGraph metadata, OG preview image, and favicon for `url`, caching PNGs under `cache_dir`.
 pub fn fetch_link_metadata(url: &str, cache_dir: &Path) -> OpenGraphResult {
     let _ = fs::create_dir_all(cache_dir);

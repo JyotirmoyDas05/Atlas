@@ -67,8 +67,8 @@
         { "name": "Keyboard navigation & Esc dismiss stack", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Single-instance guard & tray lifecycle", "status": "done", "path": "crates/atlas-app/src/main.rs" },
         { "name": "Extension pill menu & Send Feedback (GitHub Issues)", "status": "done", "path": "crates/atlas-app/src/ui/feedback.rs" },
-        { "name": "Custom per-command global hotkeys", "status": "planned" },
-        { "name": "Short command aliases in root bar", "status": "planned" }
+        { "name": "Custom per-command global hotkeys", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
+        { "name": "Short command aliases in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" }
       ]
     },
     {
@@ -160,7 +160,7 @@
         { "name": "Audio output device switcher", "status": "planned" },
         { "name": "Quit / Force Quit running apps", "status": "planned" },
         { "name": "Uninstall installed apps", "status": "planned" },
-        { "name": "Launch at Windows login toggle", "status": "planned" }
+        { "name": "Launch at Windows login toggle", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" }
       ]
     },
     {
@@ -192,18 +192,20 @@
       "id": "settings",
       "label": "Settings",
       "tier": "medium",
-      "summary": "Preferences UI, appearance controls, corner style modes, and per-command customization.",
+      "summary": "Tinycast-ratio multi-tab Liquid Glass Settings window with global search, aliases, hotkeys, appearance, and per-extension panes.",
       "items": [
-        { "name": "Atlas Settings view (Ctrl+,)", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Dark / Light glass segmented toggle", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Squircle / Rounded segmented toggle", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Compact Bar Mode toggle", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Auto-dismiss on blur toggle", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Spring animations toggle", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Glass Tint live slider", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "File indexer live telemetry status", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Revamped multi-tab Settings window", "status": "in_progress", "note": "Planned Raycast-style Settings revamp", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Per-command hotkey & alias editor", "status": "planned" }
+        { "name": "Atlas Settings view (Ctrl+, & Ctrl+Alt+,)", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Dark / Light glass appearance selector", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Squircle / Rounded corner style toggle", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Visual Compact / Expanded Window Mode cards", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Auto-dismiss on blur & Pop to Root timeout", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Spring animations & Escape key behavior", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Glass Tint live slider", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "File indexer live telemetry & Rebuild Index", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Tinycast-ratio 10-pane sidebar with < | > history", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Global Settings search (Ctrl+F) with animated reveal", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Global ShortcutRecorder & per-item alias/visibility editor", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Per-extension panes (Clipboard, File Search, Emoji)", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" }
       ]
     },
     {
@@ -214,9 +216,9 @@
       "items": [
         { "name": "Save as Quicklink action (Ctrl+S)", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Persist entries in settings.json", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
-        { "name": "Quicklinks management UI in Settings", "status": "in_progress", "note": "Waiting on Settings window revamp", "path": "crates/atlas-app/src/services/settings.rs" },
+        { "name": "Quicklinks management UI in Settings", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
         { "name": "Search & launch quicklinks in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Create / Edit / Delete quicklink form", "status": "planned" },
+        { "name": "Create / Edit / Delete quicklink form", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
         { "name": "{argument} dynamic placeholders", "status": "planned" },
         { "name": "{clipboard} & {selection} variables", "status": "planned" },
         { "name": "Custom app & favicon picker", "status": "planned" }
@@ -226,16 +228,19 @@
       "id": "calculator",
       "label": "Calculator",
       "tier": "medium",
-      "summary": "Inline math evaluator with scientific functions, radix literals, and natural conversions.",
+      "summary": "Natural-language math, typed units, live fiat/crypto currencies, timezones & date math, colors, weather, stocks, history, and Settings.",
       "items": [
-        { "name": "Arithmetic & operator precedence", "status": "done", "path": "crates/atlas-app/src/services/calculator.rs" },
-        { "name": "Powers, sqrt, trig, log & rounding", "status": "done", "path": "crates/atlas-app/src/services/calculator.rs" },
-        { "name": "Percentages & X% of Y phrase", "status": "done", "path": "crates/atlas-app/src/services/calculator.rs" },
-        { "name": "Constants (pi, e)", "status": "done", "path": "crates/atlas-app/src/services/calculator.rs" },
-        { "name": "Hex (0x) & binary (0b) evaluation", "status": "done", "path": "crates/atlas-app/src/services/calculator.rs" },
+        { "name": "Arithmetic & operator precedence", "status": "done", "path": "crates/atlas-app/src/services/calculator/math.rs" },
+        { "name": "Powers, sqrt, trig, log & rounding", "status": "done", "path": "crates/atlas-app/src/services/calculator/math.rs" },
+        { "name": "Percentages & X% of Y phrase", "status": "done", "path": "crates/atlas-app/src/services/calculator/math.rs" },
+        { "name": "Constants (pi, e)", "status": "done", "path": "crates/atlas-app/src/services/calculator/math.rs" },
+        { "name": "Hex (0x) & binary (0b) evaluation", "status": "done", "path": "crates/atlas-app/src/services/calculator/math.rs" },
         { "name": "Copy result & expression actions", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
-        { "name": "Unit & currency conversion", "status": "planned" },
-        { "name": "Timezone & natural date math", "status": "planned" }
+        { "name": "Unit & currency conversion", "status": "done", "path": "crates/atlas-app/src/services/calculator/units.rs" },
+        { "name": "Timezone & natural date math", "status": "done", "path": "crates/atlas-app/src/services/calculator/datetime.rs" },
+        { "name": "Color swatch & format conversion (HEX/RGB/HSL/OKLCH)", "status": "done", "path": "crates/atlas-app/src/services/calculator/colors.rs" },
+        { "name": "Live Weather & Stock quotes in Root Search", "status": "done", "path": "crates/atlas-app/src/services/calculator/live_data.rs" },
+        { "name": "Syntax highlighting, Calculator History & Settings", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" }
       ]
     },
     {
@@ -244,9 +249,9 @@
       "tier": "medium",
       "summary": "Reusable text snippets with keyword auto-expansion and dynamic placeholders.",
       "items": [
-        { "name": "Snippet storage & JSON persistence", "status": "planned" },
-        { "name": "Create / Edit / Delete snippet UI", "status": "planned" },
-        { "name": "Search & paste snippet view", "status": "planned" },
+        { "name": "Snippet storage & JSON persistence", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
+        { "name": "Create / Edit / Delete snippet UI", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Search & paste snippet view", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Global keyword auto-expansion", "status": "planned" },
         { "name": "{clipboard} placeholder", "status": "planned" },
         { "name": "{date}, {time} & {cursor} placeholders", "status": "planned" },
@@ -386,12 +391,12 @@
       "id": "backup",
       "label": "Backup",
       "tier": "small",
-      "summary": "Configuration export and restore.",
+      "summary": "Configuration export, selective .atlas.json archive restore, settings.json reveal/reload, and factory reset.",
       "items": [
-        { "name": "Export settings JSON", "status": "planned" },
-        { "name": "Import settings JSON", "status": "planned" },
-        { "name": "Bundle quicklinks & snippets", "status": "planned" },
-        { "name": "Factory reset defaults", "status": "planned" }
+        { "name": "Export settings JSON", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
+        { "name": "Import settings JSON", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
+        { "name": "Bundle quicklinks & snippets", "status": "done", "path": "crates/atlas-app/src/services/settings.rs" },
+        { "name": "Factory reset defaults", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" }
       ]
     },
     {

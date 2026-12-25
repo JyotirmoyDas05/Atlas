@@ -52,7 +52,7 @@ fn is_reparse_point(entry: &fs::DirEntry) -> bool {
 }
 
 /// Iterative walk of one subtree into local (name, parent) records.
-fn walk_subtree(root: &Path, skip: &HashSet<String>) -> Vec<LocalEntry> {
+fn walk_subtree(root: &Path, skip: &HashSet<String>, use_ignore_files: bool) -> Vec<LocalEntry> {
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -63,13 +63,35 @@ fn walk_subtree(root: &Path, skip: &HashSet<String>) -> Vec<LocalEntry> {
         is_dir: true,
     }];
 
-    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, parent_idx)) = stack.pop() {
+    let mut stack: Vec<(PathBuf, u32, Vec<String>)> = vec![(root.to_path_buf(), 0, Vec::new())];
+    while let Some((dir, parent_idx, inherited_ignores)) = stack.pop() {
+        let mut local_ignores = inherited_ignores;
+        if use_ignore_files {
+            for ig_name in [".gitignore", ".ignore"] {
+                let p = dir.join(ig_name);
+                if let Ok(text) = fs::read_to_string(p) {
+                    for line in text.lines() {
+                        let t = line.trim();
+                        if t.is_empty() || t.starts_with('#') || t.starts_with('!') || t.contains('*') {
+                            continue;
+                        }
+                        let clean = t.trim_matches('/').to_ascii_lowercase();
+                        if !clean.is_empty() && !clean.contains('/') && !local_ignores.contains(&clean) {
+                            local_ignores.push(clean);
+                        }
+                    }
+                }
+            }
+        }
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            if use_ignore_files && local_ignores.contains(&low) {
+                continue;
+            }
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let idx = out.len() as u32;
             out.push(LocalEntry {
@@ -81,7 +103,7 @@ fn walk_subtree(root: &Path, skip: &HashSet<String>) -> Vec<LocalEntry> {
                 && !should_skip(&out[idx as usize].name, skip)
                 && !is_reparse_point(&entry)
             {
-                stack.push((entry.path(), idx));
+                stack.push((entry.path(), idx, local_ignores.clone()));
             }
         }
     }
@@ -102,7 +124,7 @@ fn merge_subtree(builder: &mut IndexBuilder, subtree: Vec<LocalEntry>, root_pare
 
 /// Index the given roots. Each root becomes a top-level entry whose name is the
 /// full root path, so resolved paths come out absolute.
-pub fn build(roots: &[PathBuf], skip_dirs: &[String]) -> FileIndex {
+pub fn build(roots: &[PathBuf], skip_dirs: &[String], use_ignore_files: bool) -> FileIndex {
     let skip: HashSet<String> = skip_dirs.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut builder = IndexBuilder::new();
 
@@ -132,7 +154,7 @@ pub fn build(roots: &[PathBuf], skip_dirs: &[String]) -> FileIndex {
 
         let subtrees: Vec<Vec<LocalEntry>> = subdirs
             .par_iter()
-            .map(|dir| walk_subtree(dir, &skip))
+            .map(|dir| walk_subtree(dir, &skip, use_ignore_files))
             .collect();
         for subtree in subtrees {
             merge_subtree(&mut builder, subtree, root_idx);

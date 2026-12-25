@@ -1,0 +1,3995 @@
+//! Raycast + Tinycast Liquid Glass Settings UI (`900×700`, `232pt` sidebar / `668pt` detail).
+//! Features 100% Duotone Frosted-Glass Nucleo icons, top-toolbar master extension toggles,
+//! centered 56×56 Duotone extension heroes, expandable `>` / `v` Commands accordions,
+//! Raycast's inline anchored Hotkey Recorder popover (emerald success / crimson conflict gradients),
+//! `< | >` history navigation, `Ctrl+F` global search with animated arrival flash, and live Backup I/O.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rust_glass::context::Cursor;
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
+use rust_glass::Waker;
+
+#[cfg(windows)]
+use crate::platform::emoji_render::EmojiRasterCache;
+use crate::services::apps::{AppEntry, fuzzy_score};
+use crate::services::commands::BuiltinCommand;
+use crate::services::emoji::SkinTone;
+use crate::services::file_search::format_byte_count;
+use crate::services::settings::{
+    AppHotkeyAction, AtlasSettings, BackupSelection, ClipboardDefaultAction, CornerStyle,
+    EmojiPrimaryAction, QuicklinkEntry, SearchSensitivity, SnippetEntry, export_backup_to_file,
+    import_backup_from_file,
+};
+use crate::theme::PaletteTokens;
+
+pub const SETTINGS_WIDTH: f32 = 900.0;
+pub const SETTINGS_HEIGHT: f32 = 700.0;
+const SIDEBAR_WIDTH: f32 = 232.0;
+const TOOLBAR_HEIGHT: f32 = 52.0;
+const CARD_RADIUS: f32 = 10.0;
+const ROW_H: f32 = 45.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Applications,
+    Calculator,
+    Clipboard,
+    FileSearch,
+    Emoji,
+    Commands,
+    Quicklinks,
+    Snippets,
+    Backup,
+    About,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 11] = [
+        Self::General,
+        Self::Applications,
+        Self::Calculator,
+        Self::Clipboard,
+        Self::FileSearch,
+        Self::Emoji,
+        Self::Commands,
+        Self::Quicklinks,
+        Self::Snippets,
+        Self::Backup,
+        Self::About,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Applications => "Applications",
+            Self::Calculator => "Calculator",
+            Self::Clipboard => "Clipboard History",
+            Self::FileSearch => "File Search",
+            Self::Emoji => "Emoji & Symbols",
+            Self::Commands => "Commands",
+            Self::Quicklinks => "Quicklinks",
+            Self::Snippets => "Snippets",
+            Self::Backup => "Backup",
+            Self::About => "About",
+        }
+    }
+
+    pub fn section_header(self) -> Option<&'static str> {
+        match self {
+            Self::Applications => Some("Extensions"),
+            Self::Backup => Some("Advanced"),
+            _ => None,
+        }
+    }
+
+    pub fn duotone_icon_key(self) -> &'static str {
+        match self {
+            Self::General => "nucleo:AtlasSettings",
+            Self::Applications => "set_icon:Applications",
+            Self::Calculator => "set_icon:Calculator",
+            Self::Clipboard => "nucleo:ClipboardHistory",
+            Self::FileSearch => "nucleo:SearchFiles",
+            Self::Emoji => "nucleo:SearchEmoji",
+            Self::Commands => "set_icon:Commands",
+            Self::Quicklinks => "set_icon:Quicklinks",
+            Self::Snippets => "set_icon:Snippets",
+            Self::Backup => "set_icon:Backup",
+            Self::About => "set_icon:About",
+        }
+    }
+
+    pub fn fallback_icon(self) -> Icon {
+        match self {
+            Self::General => Icon::Sliders,
+            Self::Applications => Icon::Grid,
+            Self::Calculator => Icon::Sliders,
+            Self::Clipboard => Icon::Copy,
+            Self::FileSearch => Icon::Folder,
+            Self::Emoji => Icon::Star,
+            Self::Commands => Icon::Keyboard,
+            Self::Quicklinks => Icon::Link,
+            Self::Snippets => Icon::Pencil,
+            Self::Backup => Icon::Layers,
+            Self::About => Icon::Info,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotkeyFeedback {
+    Idle,
+    Success(String),
+    Conflict { attempted: String, owner: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct HotkeyRecorderState {
+    pub target_key: String,
+    pub target_label: String,
+    pub icon_key: Option<String>,
+    pub anchor: Rect,
+    pub feedback: HotkeyFeedback,
+    pub opened_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsFocus {
+    None,
+    SidebarSearch,
+    ListFilter,
+    Alias(String),
+    CalcRemBase,
+    ExcludeInput,
+    ClipExcludeAppInput,
+    NewQuicklinkName,
+    NewQuicklinkTarget,
+    NewSnippetName,
+    NewSnippetKeyword,
+    NewSnippetContent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsDropdown {
+    PopToRoot,
+    EscapeBehavior,
+    Appearance,
+    SearchSensitivity,
+    AppHotkeyAction,
+    ClipboardRetention,
+    ClipboardPrimaryAction,
+    ClipboardSeqTimeout,
+    EmojiPrimaryAction,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchCatalogEntry {
+    tab: SettingsTab,
+    title: &'static str,
+    section: &'static str,
+    anchor: &'static str,
+    keywords: &'static str,
+    is_pane: bool,
+}
+
+const SEARCH_CATALOG: &[SearchCatalogEntry] = &[
+    SearchCatalogEntry { tab: SettingsTab::General, title: "General", section: "General", anchor: "", keywords: "general launcher appearance theme hotkey startup window", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Applications, title: "Applications", section: "Applications", anchor: "", keywords: "apps programs exe installed alias hotkey scopes visibility", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Calculator", section: "Calculator", anchor: "", keywords: "calculator calc math currency crypto units color weather stocks rem em history", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Commands, title: "Commands", section: "Commands", anchor: "", keywords: "commands actions aliases hotkeys shortcuts system", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Quicklinks, title: "Quicklinks", section: "Quicklinks", anchor: "", keywords: "quicklinks bookmarks urls links shortcuts", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Clipboard History", section: "Clipboard History", anchor: "", keywords: "clipboard history copy paste ocr retention disabled sequential plain text opengraph", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "File Search", section: "File Search", anchor: "", keywords: "files folders ntfs index hidden ignore scopes stats", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Emoji & Symbols", section: "Emoji & Symbols", anchor: "", keywords: "emoji symbols skin tone columns grid smart search primary action", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Snippets, title: "Snippets", section: "Snippets", anchor: "", keywords: "snippets templates text expansion keywords", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::Backup, title: "Backup", section: "Backup", anchor: "", keywords: "backup export import settings json file reset", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::About, title: "About", section: "About", anchor: "", keywords: "about version github feedback license", is_pane: true },
+    // Individual rows
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Show Launcher", section: "Global Shortcuts", anchor: "hotkey", keywords: "hotkey shortcut alt space toggle open", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Launch at login", section: "General", anchor: "launch_login", keywords: "startup boot autostart login windows", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Pop to Root Search", section: "General", anchor: "pop_root", keywords: "reset root timeout immediately seconds", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Escape Key Behavior", section: "General", anchor: "esc_behavior", keywords: "escape esc close back dismiss", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Auto-dismiss when clicking outside", section: "General", anchor: "dismiss_blur", keywords: "blur focus outside hide close", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Appearance", section: "Appearance", anchor: "appearance", keywords: "dark light theme glass mode", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Corner Style", section: "Appearance", anchor: "corner_style", keywords: "squircle rounded corners window acrylic", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Show animations", section: "Appearance", anchor: "animations", keywords: "motion spring reduce animation", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Glass Tint", section: "Appearance", anchor: "glass_tint", keywords: "opacity blur transparency slider tint", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Window Mode", section: "Appearance", anchor: "window_mode", keywords: "compact expanded pill bar mode", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Show suggestions", section: "Search", anchor: "suggestions", keywords: "frecency recent empty root", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Include Files in Root Search", section: "Search", anchor: "files_root", keywords: "files root search index", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Root Search Sensitivity", section: "Search", anchor: "sensitivity", keywords: "fuzzy strict low medium high", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Learned ranking", section: "Search", anchor: "reset_ranking", keywords: "frecency reset clear ranking", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Applications, title: "Hotkey Action", section: "Applications", anchor: "app_hotkey_act", keywords: "toggle visibility focus open hotkey", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Applications, title: "Search Scopes", section: "Applications", anchor: "app_scopes", keywords: "directories folders apps scan scopes", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Syntax highlighting", section: "Calculator", anchor: "calc_syntax", keywords: "syntax highlight colors math expression operator", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Enable Color Conversion", section: "Calculator", anchor: "calc_color", keywords: "color hex rgb hsl oklch swatch convert preview", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Enable Weather", section: "Calculator", anchor: "calc_weather", keywords: "weather forecast temperature city wind", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Enable Stock Quotes", section: "Calculator", anchor: "calc_stocks", keywords: "stocks ticker quotes aapl price market", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "REM/EM to Pixel Conversion", section: "Calculator", anchor: "calc_rem", keywords: "rem em px pixel css conversion base", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Exchange Rates", section: "Calculator", anchor: "calc_rates", keywords: "currency crypto forex exchange rates refresh", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Calculator History", section: "Commands", anchor: "calc_cmds", keywords: "calculator history command alias hotkey", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Calculator, title: "Clear Calculator History", section: "Calculator", anchor: "calc_clear", keywords: "clear delete calculator history wipe", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Keep history for", section: "Clipboard History", anchor: "clip_retention", keywords: "retention days unlimited week month", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Text Recognition", section: "Clipboard History", anchor: "clip_ocr", keywords: "ocr image text recognition extract", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Disabled Applications", section: "Clipboard History", anchor: "clip_excluded", keywords: "disabled apps ignore password 1password bitwarden", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Primary Action", section: "Commands", anchor: "clip_cmds", keywords: "paste copy plain text visual links update history sequence timeout newline", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Clipboard, title: "Clear History", section: "Clipboard History", anchor: "clip_clear", keywords: "delete clear unpinned wipe", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "Search Scopes", section: "File Search", anchor: "fs_scopes", keywords: "directories folders scopes roots", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "Ignore Patterns", section: "File Search", anchor: "fs_excluded", keywords: "ignore patterns skip folders exclude", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "Include Hidden Files", section: "File Search", anchor: "fs_hidden", keywords: "dotfiles hidden show", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "Use Ignore Files", section: "File Search", anchor: "fs_gitignore", keywords: "gitignore ignore indexing", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "Index Stats", section: "File Search", anchor: "fs_index", keywords: "stats disk usage files directories rebuild ntfs mft usn", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Column Count", section: "Emoji & Symbols", anchor: "emoji_cols", keywords: "grid columns density 6 7 8 9 10", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Primary Action", section: "Emoji & Symbols", anchor: "emoji_primary", keywords: "paste copy emoji active app", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Emoji Skin Tone", section: "Emoji & Symbols", anchor: "emoji_skin", keywords: "skin tone light medium dark fitzpatrick", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Save Smart Search custom keywords", section: "Emoji & Symbols", anchor: "emoji_smart", keywords: "ai smart semantic natural language keywords", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Backup, title: "Export Backup", section: "Export", anchor: "backup_export", keywords: "export save json archive", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Backup, title: "Import Backup", section: "Import", anchor: "backup_import", keywords: "import restore load json", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::Backup, title: "Settings File", section: "Settings File", anchor: "settings_file", keywords: "settings.json explorer open reload factory reset", is_pane: false },
+];
+
+#[derive(Clone, Debug)]
+pub enum SettingsAction {
+    None,
+    Close,
+    Changed {
+        chrome_changed: bool,
+        hotkey_changed: bool,
+        launch_login_changed: bool,
+        clipboard_changed: bool,
+        indexer_changed: bool,
+        apps_changed: bool,
+    },
+    ResetFrecency,
+    ClearClipboardHistory,
+    ClearCalculatorHistory,
+    RefreshExchangeRates,
+    ResetEmojiUsage,
+    RebuildFileIndex,
+    ReloadAllFromDisk,
+    ResetDefaults,
+    OpenFeedback,
+    Toast(String),
+    ErrorToast(String),
+}
+
+impl SettingsAction {
+    fn simple_changed() -> Self {
+        Self::Changed {
+            chrome_changed: false,
+            hotkey_changed: false,
+            launch_login_changed: false,
+            clipboard_changed: false,
+            indexer_changed: false,
+            apps_changed: false,
+        }
+    }
+}
+
+pub enum PendingDialogResult {
+    FileSearchScope(String),
+    AppSearchScope(String),
+    ExportBackup(PathBuf),
+    ImportBackup(PathBuf),
+}
+
+pub struct SettingsUiState {
+    pub tab: SettingsTab,
+    pub back_stack: Vec<SettingsTab>,
+    pub forward_stack: Vec<SettingsTab>,
+    pub sidebar_search: String,
+    pub list_filter: String,
+    pub focus: SettingsFocus,
+    pub hotkey_recorder: Option<HotkeyRecorderState>,
+    pub expanded_commands: HashSet<String>,
+    pub show_add_disabled_app: bool,
+    pub alias_draft: String,
+    pub calc_rem_draft: String,
+    pub exclude_draft: String,
+    pub clip_exclude_draft: String,
+    pub new_ql_name: String,
+    pub new_ql_target: String,
+    pub new_sn_name: String,
+    pub new_sn_kw: String,
+    pub new_sn_content: String,
+    pub open_dropdown: Option<SettingsDropdown>,
+    pub detail_scroll: f32,
+    pub detail_scroll_target: f32,
+    pub backup_sel: BackupSelection,
+    pub backup_status: Option<(bool, String)>,
+    pub confirm_clear_clip: bool,
+    pub confirm_clear_calc: bool,
+    pub confirm_reset_frecency: bool,
+    pub confirm_reset_emoji: bool,
+    pub confirm_reset_defaults: bool,
+    pub pending_anchor: Option<&'static str>,
+    pub flash_anchor: Option<(&'static str, Instant)>,
+    pub dialog_open: Arc<AtomicBool>,
+    pub pending_dialog_results: Arc<Mutex<Vec<PendingDialogResult>>>,
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        let mut expanded_commands = HashSet::new();
+        expanded_commands.insert("cmd:ClipboardHistory".to_string());
+        Self {
+            tab: SettingsTab::General,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            sidebar_search: String::new(),
+            list_filter: String::new(),
+            focus: SettingsFocus::None,
+            hotkey_recorder: None,
+            expanded_commands,
+            show_add_disabled_app: false,
+            alias_draft: String::new(),
+            calc_rem_draft: "16".into(),
+            exclude_draft: String::new(),
+            clip_exclude_draft: String::new(),
+            new_ql_name: String::new(),
+            new_ql_target: String::new(),
+            new_sn_name: String::new(),
+            new_sn_kw: String::new(),
+            new_sn_content: String::new(),
+            open_dropdown: None,
+            detail_scroll: 0.0,
+            detail_scroll_target: 0.0,
+            backup_sel: BackupSelection::default(),
+            backup_status: None,
+            confirm_clear_clip: false,
+            confirm_clear_calc: false,
+            confirm_reset_frecency: false,
+            confirm_reset_emoji: false,
+            confirm_reset_defaults: false,
+            pending_anchor: None,
+            flash_anchor: None,
+            dialog_open: Arc::new(AtomicBool::new(false)),
+            pending_dialog_results: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl SettingsUiState {
+    pub fn is_dialog_open(&self) -> bool {
+        self.dialog_open.load(Ordering::Acquire)
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.hotkey_recorder.is_some()
+    }
+
+    pub fn open_hotkey_recorder(
+        &mut self,
+        target_key: String,
+        target_label: String,
+        icon_key: Option<String>,
+        anchor: Rect,
+    ) {
+        self.open_dropdown = None;
+        self.focus = SettingsFocus::None;
+        self.hotkey_recorder = Some(HotkeyRecorderState {
+            target_key,
+            target_label,
+            icon_key,
+            anchor,
+            feedback: HotkeyFeedback::Idle,
+            opened_at: Instant::now(),
+        });
+        #[cfg(windows)]
+        crate::platform::win32::set_hotkey_recording(true);
+    }
+
+    pub fn close_hotkey_recorder(&mut self) {
+        self.hotkey_recorder = None;
+        #[cfg(windows)]
+        crate::platform::win32::set_hotkey_recording(false);
+    }
+
+    pub fn select_tab(&mut self, next: SettingsTab, anchor: Option<&'static str>) {
+        if next != self.tab {
+            self.back_stack.push(self.tab);
+            self.forward_stack.clear();
+            self.tab = next;
+            self.detail_scroll = 0.0;
+            self.detail_scroll_target = 0.0;
+            self.list_filter.clear();
+        }
+        self.open_dropdown = None;
+        self.focus = SettingsFocus::None;
+        self.close_hotkey_recorder();
+        self.confirm_clear_clip = false;
+        self.confirm_clear_calc = false;
+        self.confirm_reset_frecency = false;
+        self.confirm_reset_emoji = false;
+        self.confirm_reset_defaults = false;
+        if let Some(a) = anchor
+            && !a.is_empty()
+        {
+            self.pending_anchor = Some(a);
+            self.flash_anchor = Some((a, Instant::now()));
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(prev) = self.back_stack.pop() {
+            self.forward_stack.push(self.tab);
+            self.tab = prev;
+            self.detail_scroll = 0.0;
+            self.detail_scroll_target = 0.0;
+            self.open_dropdown = None;
+            self.focus = SettingsFocus::None;
+            self.close_hotkey_recorder();
+            self.list_filter.clear();
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if let Some(next) = self.forward_stack.pop() {
+            self.back_stack.push(self.tab);
+            self.tab = next;
+            self.detail_scroll = 0.0;
+            self.detail_scroll_target = 0.0;
+            self.open_dropdown = None;
+            self.focus = SettingsFocus::None;
+            self.close_hotkey_recorder();
+            self.list_filter.clear();
+        }
+    }
+
+    fn flash_alpha(&mut self, anchor: &str) -> f32 {
+        let Some((a, started)) = self.flash_anchor else {
+            return 0.0;
+        };
+        if a != anchor {
+            return 0.0;
+        }
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed < 2.0 {
+            1.0
+        } else if elapsed < 2.6 {
+            1.0 - (elapsed - 2.0) / 0.6
+        } else {
+            self.flash_anchor = None;
+            0.0
+        }
+    }
+}
+
+/// Handles keyboard input inside the Settings window (`Ctrl+F`, `Esc`, inline Hotkey Recorder, `AliasField`, text inputs).
+pub fn handle_settings_keyboard(
+    ctx: &mut Context,
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    caret_anchor: &mut f64,
+) -> SettingsAction {
+    let mods = ctx.input.modifiers;
+
+    // 1. Raycast-style Anchored Hotkey Recorder Popover keyboard capture
+    if let Some(rec) = ui_state.hotkey_recorder.clone() {
+        if ctx.input.take_key(Key::Escape) {
+            ui_state.close_hotkey_recorder();
+            return SettingsAction::None;
+        }
+        if ctx.input.take_key(Key::Enter) && !matches!(rec.feedback, HotkeyFeedback::Conflict { .. })
+        {
+            ui_state.close_hotkey_recorder();
+            return SettingsAction::None;
+        }
+        if ctx.input.take_key(Key::Backspace) {
+            if rec.target_key == "__launcher__" {
+                settings.hotkey = "Alt+Space".into();
+                if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.feedback = HotkeyFeedback::Success("Alt+Space".into());
+                }
+            } else {
+                settings.set_hotkey(&rec.target_key, "");
+                if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.feedback = HotkeyFeedback::Idle;
+                }
+            }
+            ctx.input.text.clear();
+            return SettingsAction::Changed {
+                chrome_changed: false,
+                hotkey_changed: true,
+                launch_login_changed: false,
+                clipboard_changed: false,
+                indexer_changed: false,
+                apps_changed: false,
+            };
+        }
+
+        let keys_copy = ctx.input.keys.clone();
+        for (k, km) in keys_copy {
+            let key_label = match k {
+                Key::Space => Some("Space".to_string()),
+                Key::Tab => Some("Tab".to_string()),
+                Key::Char(c) if c.is_ascii_alphanumeric() => {
+                    Some(c.to_ascii_uppercase().to_string())
+                }
+                _ => None,
+            };
+            if let Some(kl) = key_label {
+                let _ = ctx.input.take_key(k);
+                ctx.input.text.clear();
+                if !(km.alt || km.ctrl || km.command) {
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.feedback = HotkeyFeedback::Conflict {
+                            attempted: kl,
+                            owner: "Modifier key required (Ctrl / Alt)".into(),
+                        };
+                    }
+                    return SettingsAction::None;
+                }
+                let mut parts = Vec::new();
+                if km.ctrl || km.command {
+                    parts.push("Ctrl");
+                }
+                if km.alt {
+                    parts.push("Alt");
+                }
+                if km.shift {
+                    parts.push("Shift");
+                }
+                parts.push(&kl);
+                let spec = parts.join("+");
+
+                if let Some(owner) = settings.find_hotkey_conflict(&spec, Some(&rec.target_key)) {
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.feedback = HotkeyFeedback::Conflict {
+                            attempted: spec,
+                            owner,
+                        };
+                    }
+                    return SettingsAction::None;
+                }
+
+                if rec.target_key == "__launcher__" {
+                    settings.hotkey = spec.clone();
+                } else {
+                    settings.set_hotkey(&rec.target_key, &spec);
+                }
+                if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.feedback = HotkeyFeedback::Success(spec);
+                }
+                return SettingsAction::Changed {
+                    chrome_changed: false,
+                    hotkey_changed: true,
+                    launch_login_changed: false,
+                    clipboard_changed: false,
+                    indexer_changed: false,
+                    apps_changed: false,
+                };
+            }
+        }
+        ctx.input.text.clear();
+        return SettingsAction::None;
+    }
+
+    // 2. Ctrl+F focuses Global Settings Search
+    if mods.command && ctx.input.take_key(Key::Char('f')) {
+        ui_state.focus = SettingsFocus::SidebarSearch;
+        ui_state.open_dropdown = None;
+        *caret_anchor = ctx.time;
+        return SettingsAction::None;
+    }
+
+    // 3. Escape closes dropdown -> clears focus/search -> closes Settings back to Launcher
+    if ctx.input.take_key(Key::Escape) {
+        if ui_state.open_dropdown.is_some() {
+            ui_state.open_dropdown = None;
+            return SettingsAction::None;
+        }
+        if !ui_state.sidebar_search.is_empty() {
+            ui_state.sidebar_search.clear();
+            ui_state.focus = SettingsFocus::None;
+            return SettingsAction::None;
+        }
+        if ui_state.focus != SettingsFocus::None {
+            ui_state.focus = SettingsFocus::None;
+            return SettingsAction::None;
+        }
+        return SettingsAction::Close;
+    }
+
+    // 4. Active text input field editing
+    match ui_state.focus.clone() {
+        SettingsFocus::None => {}
+        SettingsFocus::SidebarSearch => {
+            edit_single_line(ctx, &mut ui_state.sidebar_search, caret_anchor);
+            if ctx.input.take_key(Key::Enter) {
+                let hits = search_catalog(&ui_state.sidebar_search);
+                if let Some(first) = hits.first() {
+                    let anchor = (!first.anchor.is_empty()).then_some(first.anchor);
+                    ui_state.select_tab(first.tab, anchor);
+                }
+            }
+        }
+        SettingsFocus::ListFilter => {
+            edit_single_line(ctx, &mut ui_state.list_filter, caret_anchor);
+        }
+        SettingsFocus::Alias(key) => {
+            let prev = ui_state.alias_draft.clone();
+            edit_single_line(ctx, &mut ui_state.alias_draft, caret_anchor);
+            if ctx.input.take_key(Key::Enter) {
+                settings.set_alias(&key, &ui_state.alias_draft);
+                ui_state.focus = SettingsFocus::None;
+                return SettingsAction::simple_changed();
+            }
+            if ui_state.alias_draft != prev {
+                settings.set_alias(&key, &ui_state.alias_draft);
+                return SettingsAction::simple_changed();
+            }
+        }
+        SettingsFocus::CalcRemBase => {
+            let prev = ui_state.calc_rem_draft.clone();
+            if ctx.input.take_key(Key::Backspace) {
+                if mods.command {
+                    ui_state.calc_rem_draft.clear();
+                } else {
+                    ui_state.calc_rem_draft.pop();
+                }
+                *caret_anchor = ctx.time;
+            }
+            if !ctx.input.text.is_empty() {
+                let typed = std::mem::take(&mut ctx.input.text);
+                for ch in typed.chars() {
+                    if ui_state.calc_rem_draft.len() < 7
+                        && (ch.is_ascii_digit()
+                            || (ch == '.' && !ui_state.calc_rem_draft.contains('.')))
+                    {
+                        ui_state.calc_rem_draft.push(ch);
+                        *caret_anchor = ctx.time;
+                    }
+                }
+            }
+            if ctx.input.take_key(Key::Enter) {
+                if let Ok(v) = ui_state.calc_rem_draft.trim().parse::<f32>()
+                    && (4.0..=128.0).contains(&v)
+                {
+                    settings.calc_rem_base_px = v;
+                    ui_state.calc_rem_draft = format_rem_px(v);
+                    ui_state.focus = SettingsFocus::None;
+                    return SettingsAction::simple_changed();
+                }
+                ui_state.calc_rem_draft = format_rem_px(settings.calc_rem_base_px);
+                ui_state.focus = SettingsFocus::None;
+            } else if ui_state.calc_rem_draft != prev
+                && let Ok(v) = ui_state.calc_rem_draft.trim().parse::<f32>()
+                && (4.0..=128.0).contains(&v)
+                && (v - settings.calc_rem_base_px).abs() > f32::EPSILON
+            {
+                settings.calc_rem_base_px = v;
+                return SettingsAction::simple_changed();
+            }
+        }
+        SettingsFocus::ExcludeInput => {
+            edit_single_line(ctx, &mut ui_state.exclude_draft, caret_anchor);
+            if ctx.input.take_key(Key::Enter) {
+                let val = ui_state.exclude_draft.trim().to_string();
+                if !val.is_empty() && !settings.excluded_paths.contains(&val) {
+                    settings.excluded_paths.push(val);
+                    ui_state.exclude_draft.clear();
+                    return SettingsAction::Changed {
+                        chrome_changed: false,
+                        hotkey_changed: false,
+                        launch_login_changed: false,
+                        clipboard_changed: false,
+                        indexer_changed: true,
+                        apps_changed: false,
+                    };
+                }
+            }
+        }
+        SettingsFocus::ClipExcludeAppInput => {
+            edit_single_line(ctx, &mut ui_state.clip_exclude_draft, caret_anchor);
+            if ctx.input.take_key(Key::Enter) {
+                let val = ui_state.clip_exclude_draft.trim().to_string();
+                if !val.is_empty()
+                    && !settings
+                        .clipboard_excluded_apps
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&val))
+                {
+                    settings.clipboard_excluded_apps.push(val);
+                    ui_state.clip_exclude_draft.clear();
+                    return SettingsAction::Changed {
+                        chrome_changed: false,
+                        hotkey_changed: false,
+                        launch_login_changed: false,
+                        clipboard_changed: true,
+                        indexer_changed: false,
+                        apps_changed: false,
+                    };
+                }
+            }
+        }
+        SettingsFocus::NewQuicklinkName => {
+            edit_single_line(ctx, &mut ui_state.new_ql_name, caret_anchor);
+            if ctx.input.take_key(Key::Tab) {
+                ui_state.focus = SettingsFocus::NewQuicklinkTarget;
+            }
+        }
+        SettingsFocus::NewQuicklinkTarget => {
+            edit_single_line(ctx, &mut ui_state.new_ql_target, caret_anchor);
+        }
+        SettingsFocus::NewSnippetName => {
+            edit_single_line(ctx, &mut ui_state.new_sn_name, caret_anchor);
+            if ctx.input.take_key(Key::Tab) {
+                ui_state.focus = SettingsFocus::NewSnippetKeyword;
+            }
+        }
+        SettingsFocus::NewSnippetKeyword => {
+            edit_single_line(ctx, &mut ui_state.new_sn_kw, caret_anchor);
+            if ctx.input.take_key(Key::Tab) {
+                ui_state.focus = SettingsFocus::NewSnippetContent;
+            }
+        }
+        SettingsFocus::NewSnippetContent => {
+            edit_single_line(ctx, &mut ui_state.new_sn_content, caret_anchor);
+        }
+    }
+
+    SettingsAction::None
+}
+
+fn edit_single_line(ctx: &mut Context, buf: &mut String, caret_anchor: &mut f64) {
+    let mods = ctx.input.modifiers;
+    if ctx.input.take_key(Key::Backspace) {
+        if mods.command {
+            buf.clear();
+        } else {
+            buf.pop();
+        }
+        *caret_anchor = ctx.time;
+    }
+    if !ctx.input.text.is_empty() {
+        let typed = std::mem::take(&mut ctx.input.text);
+        let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty() {
+            buf.push_str(&clean);
+            *caret_anchor = ctx.time;
+        }
+    }
+}
+
+fn search_catalog(query: &str) -> Vec<&'static SearchCatalogEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(i32, usize, &'static SearchCatalogEntry)> = Vec::new();
+    for (idx, entry) in SEARCH_CATALOG.iter().enumerate() {
+        let t_low = entry.title.to_ascii_lowercase();
+        let s_low = entry.section.to_ascii_lowercase();
+        let mut all_hit = true;
+        let mut title_hits = 0usize;
+        let mut total_score = 0i32;
+        for term in &terms {
+            if let Some(sc) = fuzzy_score(term, &t_low) {
+                title_hits += 1;
+                total_score += sc + 200;
+            } else if let Some(sc) = fuzzy_score(term, entry.keywords) {
+                total_score += sc;
+            } else if let Some(sc) = fuzzy_score(term, &s_low) {
+                total_score += sc;
+            } else {
+                all_hit = false;
+                break;
+            }
+        }
+        if all_hit {
+            let band = if title_hits == terms.len() {
+                2_000_000
+            } else if title_hits > 0 {
+                1_000_000
+            } else {
+                0
+            };
+            let pane_bonus = if entry.is_pane { 500_000 } else { 0 };
+            scored.push((band + pane_bonus + total_score, idx, entry));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(24).map(|(_, _, e)| e).collect()
+}
+
+/// Main Settings window renderer (`900×700`, `232pt` sidebar / `668pt` detail).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_settings_window(
+    ctx: &mut Context,
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    data_dir: &Path,
+    apps: &[AppEntry],
+    commands: &[BuiltinCommand],
+    gpu_icons: &HashMap<String, ImageId>,
+    #[cfg(windows)] emoji_raster: &EmojiRasterCache,
+    gpu_emojis: &mut HashMap<String, ImageId>,
+    frecency_empty: bool,
+    calc_rates_status: &str,
+    tokens: PaletteTokens,
+    dark: bool,
+    caret_anchor: f64,
+    waker_slot: &Arc<Mutex<Option<Waker>>>,
+) -> SettingsAction {
+    // 0. Drain completed native Windows file/folder dialog results
+    let pending: Vec<PendingDialogResult> = ui_state
+        .pending_dialog_results
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
+    for res in pending {
+        match res {
+            PendingDialogResult::FileSearchScope(path) => {
+                if !settings
+                    .file_search_scopes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&path))
+                {
+                    settings.file_search_scopes.push(path);
+                    return SettingsAction::Changed {
+                        chrome_changed: false,
+                        hotkey_changed: false,
+                        launch_login_changed: false,
+                        clipboard_changed: false,
+                        indexer_changed: true,
+                        apps_changed: false,
+                    };
+                }
+            }
+            PendingDialogResult::AppSearchScope(path) => {
+                if !settings
+                    .app_search_scopes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&path))
+                {
+                    settings.app_search_scopes.push(path);
+                    return SettingsAction::Changed {
+                        chrome_changed: false,
+                        hotkey_changed: false,
+                        launch_login_changed: false,
+                        clipboard_changed: false,
+                        indexer_changed: false,
+                        apps_changed: true,
+                    };
+                }
+            }
+            PendingDialogResult::ExportBackup(dest) => {
+                match export_backup_to_file(&dest, data_dir, settings, ui_state.backup_sel) {
+                    Ok(n) => {
+                        let fname = dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("backup.atlas.json");
+                        ui_state.backup_status =
+                            Some((true, format!("Exported {n} sections to {fname}")));
+                        return SettingsAction::Toast(format!("Exported backup ({fname})"));
+                    }
+                    Err(e) => {
+                        ui_state.backup_status = Some((false, format!("Export failed: {e}")));
+                        return SettingsAction::ErrorToast("Backup export failed".into());
+                    }
+                }
+            }
+            PendingDialogResult::ImportBackup(src) => {
+                match import_backup_from_file(&src, data_dir, settings) {
+                    Ok(n) => {
+                        ui_state.backup_status =
+                            Some((true, format!("Imported {n} sections from backup")));
+                        return SettingsAction::ReloadAllFromDisk;
+                    }
+                    Err(e) => {
+                        ui_state.backup_status = Some((false, format!("Import failed: {e}")));
+                        return SettingsAction::ErrorToast("Invalid backup file".into());
+                    }
+                }
+            }
+        }
+    }
+
+    let screen = ctx.screen;
+    let sidebar_rect = rect(0.0, 0.0, SIDEBAR_WIDTH, screen.height());
+    let detail_rect = rect(SIDEBAR_WIDTH, 0.0, screen.width() - SIDEBAR_WIDTH, screen.height());
+    let toolbar_rect = rect(SIDEBAR_WIDTH, 0.0, detail_rect.width(), TOOLBAR_HEIGHT);
+    let body_rect = rect(
+        SIDEBAR_WIDTH,
+        TOOLBAR_HEIGHT,
+        detail_rect.width(),
+        screen.height() - TOOLBAR_HEIGHT,
+    );
+
+    let bg_layer = ctx.layer(Id::new("settings_chrome"), Order::Content);
+    let bar_layer = ctx.layer(Id::new("settings_toolbar"), Order::Bar);
+    let popup_open_start = ui_state.open_dropdown;
+    let rec_open_start = ui_state.hotkey_recorder.is_some();
+    let interactive = popup_open_start.is_none() && !rec_open_start;
+    let blink = ((ctx.time - caret_anchor) % 1.06) < 0.56;
+
+    // Two-column surface wash + divider
+    {
+        let mut p = ctx.painter(bg_layer, screen);
+        let sidebar_wash = if dark {
+            Color::rgba(0.06, 0.065, 0.075, 0.34)
+        } else {
+            Color::rgba(0.0, 0.0, 0.0, 0.035)
+        };
+        p.fill(sidebar_rect, Corner::Radius(0.0), sidebar_wash);
+        p.line(
+            vec2(SIDEBAR_WIDTH, 0.0),
+            vec2(SIDEBAR_WIDTH, screen.height()),
+            1.0,
+            tokens.separator(),
+        );
+    }
+
+    // ==================== 1. LEFT SIDEBAR (232 pt, 100% Duotone Nucleo Icons) ====================
+    let sb_pad = 12.0;
+    let search_r = rect(sb_pad, 14.0, SIDEBAR_WIDTH - sb_pad * 2.0, 30.0);
+    let search_resp =
+        ctx.interact(Id::new("set_sb_search"), search_r, sidebar_rect, bar_layer, Sense::Click);
+    if search_resp.hovered && interactive {
+        ctx.cursor = Cursor::Text;
+    }
+    if search_resp.clicked && interactive {
+        ui_state.focus = SettingsFocus::SidebarSearch;
+    }
+    let clear_r = rect(search_r.max.x - 24.0, search_r.center().y - 9.0, 18.0, 18.0);
+    let clear_resp = (!ui_state.sidebar_search.is_empty()).then(|| {
+        ctx.interact(Id::new("set_sb_search_clr"), clear_r, sidebar_rect, bar_layer, Sense::Click)
+    });
+    if let Some(cr) = &clear_resp {
+        if cr.hovered {
+            ctx.cursor = Cursor::Pointer;
+        }
+        if cr.clicked {
+            ui_state.sidebar_search.clear();
+            ui_state.focus = SettingsFocus::None;
+        }
+    }
+    {
+        let ph = if ui_state.sidebar_search.is_empty() {
+            "Search settings..."
+        } else {
+            &ui_state.sidebar_search
+        };
+        let sl = ctx.text.layout(ph, &TextStyle::new(13.0).weight(Weight::Medium));
+        let mut p = ctx.painter(bar_layer, sidebar_rect);
+        let focused = ui_state.focus == SettingsFocus::SidebarSearch;
+        p.fill(search_r, Corner::Radius(8.0), tokens.card_fill());
+        p.stroke(
+            search_r,
+            Corner::Radius(8.0),
+            1.0,
+            if focused { Color::hex(0x0A84FF).fade(0.85) } else { tokens.border() },
+        );
+        p.icon(
+            vec2(search_r.min.x + 14.0, search_r.center().y),
+            13.5,
+            Icon::Search,
+            tokens.text_tertiary(),
+        );
+        let tx = search_r.min.x + 28.0;
+        let ty = search_r.center().y - sl.size.y * 0.5;
+        p.text(
+            vec2(tx, ty),
+            &sl,
+            if ui_state.sidebar_search.is_empty() {
+                tokens.text_tertiary()
+            } else {
+                tokens.text_primary()
+            },
+        );
+        if focused && blink {
+            let cx = if ui_state.sidebar_search.is_empty() {
+                tx
+            } else {
+                tx + sl.size.x + 1.0
+            };
+            p.fill(
+                rect(cx, ty + 1.0, 1.5, sl.size.y - 2.0),
+                Corner::Radius(0.75),
+                tokens.text_primary(),
+            );
+        }
+        if !ui_state.sidebar_search.is_empty() {
+            p.icon(clear_r.center(), 10.5, Icon::Close, tokens.text_secondary());
+        }
+    }
+
+    let sb_list_r = rect(0.0, 54.0, SIDEBAR_WIDTH, screen.height() - 58.0);
+    if !ui_state.sidebar_search.trim().is_empty() {
+        let hits = search_catalog(&ui_state.sidebar_search);
+        let mut sy = sb_list_r.min.y + 4.0;
+        let hdr_l = ctx.text.layout("Results", &TextStyle::new(11.5).weight(Weight::Semibold));
+        ctx.painter(bg_layer, sb_list_r)
+            .text(vec2(18.0, sy), &hdr_l, tokens.text_tertiary());
+        sy += 22.0;
+
+        if hits.is_empty() {
+            let no_l = ctx
+                .text
+                .layout("No matching settings", &TextStyle::new(12.5).weight(Weight::Medium));
+            ctx.painter(bg_layer, sb_list_r)
+                .text(vec2(18.0, sy + 8.0), &no_l, tokens.text_tertiary());
+        } else {
+            for (i, entry) in hits.iter().enumerate() {
+                let row_r = rect(10.0, sy, SIDEBAR_WIDTH - 20.0, 42.0);
+                if row_r.max.y > sb_list_r.max.y {
+                    break;
+                }
+                let resp = ctx.interact(
+                    Id::new(("set_srch_row", i)),
+                    row_r,
+                    sb_list_r,
+                    bg_layer,
+                    Sense::Click,
+                );
+                if resp.hovered && interactive {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked && interactive {
+                    let anchor = (!entry.anchor.is_empty()).then_some(entry.anchor);
+                    ui_state.select_tab(entry.tab, anchor);
+                }
+                let tl = ctx
+                    .text
+                    .layout(entry.title, &TextStyle::new(13.0).weight(Weight::Medium));
+                let crumb = if entry.is_pane {
+                    entry.tab.title().to_string()
+                } else {
+                    format!("{} › {}", entry.tab.title(), entry.section)
+                };
+                let bl = ctx
+                    .text
+                    .layout(&crumb, &TextStyle::new(11.0).weight(Weight::Regular));
+                let mut p = ctx.painter(bg_layer, sb_list_r);
+                if resp.hovered && interactive {
+                    p.fill(row_r, Corner::Radius(8.0), tokens.row_hover());
+                }
+                let icon_r =
+                    Rect::from_center_size(vec2(row_r.min.x + 18.0, row_r.center().y), vec2(20.0, 20.0));
+                draw_duotone_icon(
+                    &mut p,
+                    icon_r,
+                    gpu_icons.get(entry.tab.duotone_icon_key()).copied(),
+                    entry.tab.fallback_icon(),
+                    tokens,
+                );
+                p.text(vec2(row_r.min.x + 36.0, row_r.min.y + 6.0), &tl, tokens.text_primary());
+                p.text(
+                    vec2(row_r.min.x + 36.0, row_r.min.y + 23.0),
+                    &bl,
+                    tokens.text_tertiary(),
+                );
+                sy += 44.0;
+            }
+        }
+    } else {
+        let mut sy = sb_list_r.min.y + 4.0;
+        let sec_style = TextStyle::new(11.5).weight(Weight::Semibold);
+        let tab_style = TextStyle::new(13.0).weight(Weight::Medium);
+        let tab_sel_style = TextStyle::new(13.0).weight(Weight::Semibold);
+
+        for tab in SettingsTab::ALL {
+            if let Some(sec) = tab.section_header() {
+                sy += 10.0;
+                let sl = ctx.text.layout(sec, &sec_style);
+                ctx.painter(bg_layer, sb_list_r)
+                    .text(vec2(18.0, sy), &sl, tokens.text_tertiary());
+                sy += 20.0;
+            }
+            let row_r = rect(10.0, sy, SIDEBAR_WIDTH - 20.0, 32.0);
+            let resp =
+                ctx.interact(Id::new(("set_tab", tab)), row_r, sb_list_r, bg_layer, Sense::Click);
+            if resp.hovered && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if resp.clicked && interactive {
+                ui_state.select_tab(tab, None);
+            }
+            let selected = ui_state.tab == tab;
+            let tl = ctx
+                .text
+                .layout(tab.title(), if selected { &tab_sel_style } else { &tab_style });
+            let mut p = ctx.painter(bg_layer, sb_list_r);
+            if selected {
+                // Refined Raycast-style glass selection pill so the crisp Duotone icon pops cleanly
+                let sel_fill = if dark {
+                    Color::rgba(0.24, 0.30, 0.42, 0.62)
+                } else {
+                    Color::rgba(0.11, 0.45, 0.96, 0.16)
+                };
+                p.fill(row_r, Corner::Radius(8.0), sel_fill);
+                p.stroke(
+                    row_r,
+                    Corner::Radius(8.0),
+                    0.8,
+                    if dark { Color::white(0.10) } else { Color::hex(0x0A84FF).fade(0.26) },
+                );
+            } else if resp.hovered && interactive {
+                p.fill(row_r, Corner::Radius(8.0), tokens.row_hover());
+            }
+            let icon_r =
+                Rect::from_center_size(vec2(row_r.min.x + 17.0, row_r.center().y), vec2(20.0, 20.0));
+            draw_duotone_icon(
+                &mut p,
+                icon_r,
+                gpu_icons.get(tab.duotone_icon_key()).copied(),
+                tab.fallback_icon(),
+                tokens,
+            );
+            p.text(
+                vec2(row_r.min.x + 34.0, row_r.center().y - tl.size.y * 0.5),
+                &tl,
+                tokens.text_primary(),
+            );
+            sy += 35.0;
+        }
+    }
+
+    // ==================== 2. RIGHT UNIFIED TOOLBAR (52 pt + Extension Master Toggle!) ====================
+    let mut action = SettingsAction::None;
+    let nav_pill_r = rect(SIDEBAR_WIDTH + 18.0, 12.0, 62.0, 28.0);
+    let back_r = rect(nav_pill_r.min.x, nav_pill_r.min.y, 31.0, 28.0);
+    let fwd_r = rect(nav_pill_r.min.x + 31.0, nav_pill_r.min.y, 31.0, 28.0);
+    let close_r = rect(screen.max.x - 42.0, 12.0, 28.0, 28.0);
+
+    let can_back = !ui_state.back_stack.is_empty();
+    let can_fwd = !ui_state.forward_stack.is_empty();
+    let back_resp =
+        ctx.interact(Id::new("set_nav_back"), back_r, toolbar_rect, bar_layer, Sense::Click);
+    let fwd_resp =
+        ctx.interact(Id::new("set_nav_fwd"), fwd_r, toolbar_rect, bar_layer, Sense::Click);
+    let close_resp =
+        ctx.interact(Id::new("set_close_btn"), close_r, toolbar_rect, bar_layer, Sense::Click);
+    if ((back_resp.hovered && can_back) || (fwd_resp.hovered && can_fwd) || close_resp.hovered)
+        && interactive
+    {
+        ctx.cursor = Cursor::Pointer;
+    }
+    if back_resp.clicked && can_back && interactive {
+        ui_state.go_back();
+    }
+    if fwd_resp.clicked && can_fwd && interactive {
+        ui_state.go_forward();
+    }
+    if close_resp.clicked && interactive {
+        ui_state.close_hotkey_recorder();
+        return SettingsAction::Close;
+    }
+
+    {
+        let title_l = ctx
+            .text
+            .layout(ui_state.tab.title(), &TextStyle::new(15.5).weight(Weight::Semibold));
+        let mut p = ctx.painter(bar_layer, toolbar_rect);
+        p.fill(nav_pill_r, Corner::Capsule, tokens.card_fill());
+        p.stroke(nav_pill_r, Corner::Capsule, 0.9, tokens.border());
+        if back_resp.hovered && can_back && interactive {
+            p.fill(back_r, Corner::Capsule, tokens.row_hover());
+        }
+        if fwd_resp.hovered && can_fwd && interactive {
+            p.fill(fwd_r, Corner::Capsule, tokens.row_hover());
+        }
+        p.line(
+            vec2(nav_pill_r.center().x, nav_pill_r.min.y + 6.0),
+            vec2(nav_pill_r.center().x, nav_pill_r.max.y - 6.0),
+            1.0,
+            tokens.separator(),
+        );
+        p.icon(
+            back_r.center(),
+            13.0,
+            Icon::ChevronLeft,
+            if can_back { tokens.text_primary() } else { tokens.text_tertiary().fade(0.45) },
+        );
+        p.icon(
+            fwd_r.center(),
+            13.0,
+            Icon::ChevronRight,
+            if can_fwd { tokens.text_primary() } else { tokens.text_tertiary().fade(0.45) },
+        );
+        p.text(
+            vec2(nav_pill_r.max.x + 14.0, toolbar_rect.center().y - title_l.size.y * 0.5),
+            &title_l,
+            tokens.text_primary(),
+        );
+        if close_resp.hovered && interactive {
+            p.fill(close_r, Corner::Radius(7.0), tokens.row_hover());
+        }
+        p.icon(close_r.center(), 14.0, Icon::Close, tokens.text_secondary());
+        p.line(
+            vec2(SIDEBAR_WIDTH, TOOLBAR_HEIGHT),
+            vec2(screen.width(), TOOLBAR_HEIGHT),
+            1.0,
+            tokens.separator(),
+        );
+    }
+
+    // Raycast-style Master Enable Toggle directly inside the Top Toolbar for every Extension tab!
+    let master_toggle_target = match ui_state.tab {
+        SettingsTab::Applications => Some(("tb_en_apps", &mut settings.enabled_apps, false)),
+        SettingsTab::Calculator => Some(("tb_en_calc", &mut settings.enabled_calculator, false)),
+        SettingsTab::Commands => Some(("tb_en_cmds", &mut settings.enabled_commands, false)),
+        SettingsTab::Quicklinks => Some(("tb_en_ql", &mut settings.enabled_quicklinks, false)),
+        SettingsTab::Clipboard => Some(("tb_en_clip", &mut settings.enabled_clipboard, true)),
+        SettingsTab::FileSearch => Some(("tb_en_fs", &mut settings.enabled_file_search, false)),
+        SettingsTab::Emoji => Some(("tb_en_emoji", &mut settings.enabled_emoji, false)),
+        SettingsTab::Snippets => Some(("tb_en_sn", &mut settings.enabled_snippets, false)),
+        _ => None,
+    };
+    if let Some((tid, flag, is_clip)) = master_toggle_target {
+        let tb_row = rect(close_r.min.x - 86.0, 0.0, 74.0, TOOLBAR_HEIGHT);
+        if draw_glass_toggle(ctx, bar_layer, toolbar_rect, tb_row, tid, flag, interactive) {
+            action = SettingsAction::Changed {
+                chrome_changed: false,
+                hotkey_changed: false,
+                launch_login_changed: false,
+                clipboard_changed: is_clip,
+                indexer_changed: false,
+                apps_changed: false,
+            };
+        }
+    }
+
+    // ==================== 3. SCROLLABLE RIGHT DETAIL PANE (668 pt) ====================
+    let mut dropdown_anchor = Rect::default();
+    let pad_x = 24.0;
+    let content_x = body_rect.min.x + pad_x;
+    let content_w = body_rect.width() - pad_x * 2.0;
+    let scroll = ui_state.detail_scroll;
+    let mut y = body_rect.min.y + 18.0 - scroll;
+
+    let mut anchor_y_found: Option<f32> = None;
+    let mut mark_anchor = |id: &str, cur_y: f32, ui_st: &mut SettingsUiState| -> f32 {
+        if ui_st.pending_anchor == Some(id) {
+            anchor_y_found = Some(cur_y + scroll - body_rect.min.y);
+        }
+        ui_st.flash_alpha(id)
+    };
+
+    let detail_layer = ctx.layer(Id::new("settings_detail"), Order::Content);
+
+    match ui_state.tab {
+        SettingsTab::General => {
+            // --- Global Shortcuts ---
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Global Shortcuts", tokens);
+            let row_r = rect(content_x, y, content_w, ROW_H);
+            let flash = mark_anchor("hotkey", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, row_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, row_r, "Show Launcher", None, flash, tokens);
+
+            let rec_r = rect(row_r.max.x - 134.0, row_r.center().y - 12.0, 120.0, 24.0);
+            let is_rec = ui_state
+                .hotkey_recorder
+                .as_ref()
+                .is_some_and(|r| r.target_key == "__launcher__");
+            let rec_resp =
+                ctx.interact(Id::new("set_hk_rec"), rec_r, body_rect, detail_layer, Sense::Click);
+            if rec_resp.hovered && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if rec_resp.clicked && interactive {
+                ui_state.open_hotkey_recorder(
+                    "__launcher__".into(),
+                    "Show Launcher".into(),
+                    Some("nucleo:AtlasSettings".into()),
+                    rec_r,
+                );
+            }
+            draw_shortcut_well(ctx, detail_layer, body_rect, rec_r, &settings.hotkey, is_rec, tokens);
+            y = row_r.max.y + 20.0;
+
+            // --- General ---
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "General", tokens);
+            let g_rows = [ROW_H, 54.0, 54.0, ROW_H];
+            let g_card = rect(content_x, y, content_w, g_rows.iter().sum());
+            draw_card_bg(ctx, detail_layer, body_rect, g_card, tokens);
+
+            let r1 = rect(content_x, y, content_w, g_rows[0]);
+            let f1 = mark_anchor("launch_login", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, r1, "Launch at login", None, f1, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, r1, "tog_login", &mut settings.launch_at_login, interactive) {
+                action = SettingsAction::Changed {
+                    chrome_changed: false,
+                    hotkey_changed: false,
+                    launch_login_changed: true,
+                    clipboard_changed: false,
+                    indexer_changed: false,
+                    apps_changed: false,
+                };
+            }
+            y += g_rows[0];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let r2 = rect(content_x, y, content_w, g_rows[1]);
+            let f2 = mark_anchor("pop_root", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, r2, "Pop to Root Search", Some("Reset back to Root Search after hiding the launcher."), f2, tokens);
+            let pop_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, r2, "dd_pop_root", pop_to_root_label(settings.pop_to_root_secs), ui_state.open_dropdown == Some(SettingsDropdown::PopToRoot), interactive, tokens);
+            if pop_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::PopToRoot) { None } else { Some(SettingsDropdown::PopToRoot) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::PopToRoot) {
+                dropdown_anchor = pop_btn.0;
+            }
+            y += g_rows[1];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let r3 = rect(content_x, y, content_w, g_rows[2]);
+            let f3 = mark_anchor("esc_behavior", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, r3, "Escape Key Behavior", Some("When the search field is empty."), f3, tokens);
+            let esc_lbl = if settings.escape_closes_window { "Close and pop to root" } else { "Navigate back or close" };
+            let esc_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, r3, "dd_esc_beh", esc_lbl, ui_state.open_dropdown == Some(SettingsDropdown::EscapeBehavior), interactive, tokens);
+            if esc_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::EscapeBehavior) { None } else { Some(SettingsDropdown::EscapeBehavior) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::EscapeBehavior) {
+                dropdown_anchor = esc_btn.0;
+            }
+            y += g_rows[2];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let r4 = rect(content_x, y, content_w, g_rows[3]);
+            let f4 = mark_anchor("dismiss_blur", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, r4, "Auto-dismiss when clicking outside", None, f4, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, r4, "tog_blur", &mut settings.dismiss_on_blur, interactive) {
+                action = SettingsAction::simple_changed();
+            }
+            y = g_card.max.y + 20.0;
+
+            // --- Appearance ---
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Appearance", tokens);
+            let a_rows = [ROW_H, ROW_H, ROW_H, 50.0, 126.0];
+            let a_card = rect(content_x, y, content_w, a_rows.iter().sum());
+            draw_card_bg(ctx, detail_layer, body_rect, a_card, tokens);
+
+            let ar1 = rect(content_x, y, content_w, a_rows[0]);
+            let af1 = mark_anchor("appearance", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ar1, "Appearance", None, af1, tokens);
+            let app_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, ar1, "dd_appear", if settings.dark { "Dark Glass" } else { "Light Glass" }, ui_state.open_dropdown == Some(SettingsDropdown::Appearance), interactive, tokens);
+            if app_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::Appearance) { None } else { Some(SettingsDropdown::Appearance) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::Appearance) {
+                dropdown_anchor = app_btn.0;
+            }
+            y += a_rows[0];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let ar2 = rect(content_x, y, content_w, a_rows[1]);
+            let af2 = mark_anchor("corner_style", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ar2, "Corner Style", None, af2, tokens);
+            let mut c_idx = match settings.corner_style { CornerStyle::Squircle => 0, CornerStyle::Rounded => 1 };
+            let seg_r = rect(ar2.max.x - 178.0, ar2.center().y - 14.0, 164.0, 28.0);
+            if draw_inline_segment(ctx, detail_layer, body_rect, seg_r, "seg_corner", &mut c_idx, &["Squircle", "Rounded"], interactive, tokens) {
+                settings.corner_style = if c_idx == 0 { CornerStyle::Squircle } else { CornerStyle::Rounded };
+                action = SettingsAction::Changed {
+                    chrome_changed: true,
+                    hotkey_changed: false,
+                    launch_login_changed: false,
+                    clipboard_changed: false,
+                    indexer_changed: false,
+                    apps_changed: false,
+                };
+            }
+            y += a_rows[1];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let ar3 = rect(content_x, y, content_w, a_rows[2]);
+            let af3 = mark_anchor("animations", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ar3, "Show animations", None, af3, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, ar3, "tog_anim", &mut settings.animations_enabled, interactive) {
+                action = SettingsAction::simple_changed();
+            }
+            y += a_rows[2];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let ar4 = rect(content_x, y, content_w, a_rows[3]);
+            let af4 = mark_anchor("glass_tint", y, ui_state);
+            let tint_sub = format!("{:.0}% frost density", settings.glass_tint * 100.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ar4, "Glass Tint", Some(&tint_sub), af4, tokens);
+            {
+                let sl_box = rect(ar4.max.x - 204.0, ar4.center().y - 15.0, 190.0, 30.0);
+                let mut t = settings.glass_tint;
+                let mut ui = Ui::new(ctx, detail_layer, Id::new("set_tint_sl"), sl_box);
+                ui.clip = body_rect;
+                if ui.add(Slider::new(&mut t, 0.0..=1.0).width(186.0)).changed() && interactive {
+                    settings.glass_tint = t;
+                    action = SettingsAction::simple_changed();
+                }
+            }
+            y += a_rows[3];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let ar5 = rect(content_x, y, content_w, a_rows[4]);
+            let af5 = mark_anchor("window_mode", y, ui_state);
+            draw_row_title_sub_top(ctx, detail_layer, body_rect, ar5, "Window Mode", Some("Choose your preferred mode when opening Atlas."), af5, tokens);
+            let exp_r = rect(ar5.max.x - 14.0 - 135.0, ar5.min.y + 14.0, 135.0, 80.0);
+            let cmp_r = rect(exp_r.min.x - 10.0 - 135.0, ar5.min.y + 14.0, 135.0, 80.0);
+            if draw_window_mode_card(ctx, detail_layer, body_rect, cmp_r, "Compact", true, settings.compact_mode, interactive, tokens, dark) {
+                settings.compact_mode = true;
+                action = SettingsAction::simple_changed();
+            }
+            if draw_window_mode_card(ctx, detail_layer, body_rect, exp_r, "Expanded", false, !settings.compact_mode, interactive, tokens, dark) {
+                settings.compact_mode = false;
+                action = SettingsAction::simple_changed();
+            }
+            y = a_card.max.y + 20.0;
+
+            // --- Search ---
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Search", tokens);
+            let s_rows = [54.0, 54.0, 54.0, 54.0];
+            let s_card = rect(content_x, y, content_w, s_rows.iter().sum());
+            draw_card_bg(ctx, detail_layer, body_rect, s_card, tokens);
+
+            let sr1 = rect(content_x, y, content_w, s_rows[0]);
+            let sf1 = mark_anchor("suggestions", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sr1, "Show suggestions", Some("Shows your most-used apps and commands when search is empty."), sf1, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, sr1, "tog_sugg", &mut settings.show_suggestions, interactive) {
+                action = SettingsAction::simple_changed();
+            }
+            y += s_rows[0];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let sr2 = rect(content_x, y, content_w, s_rows[1]);
+            let sf2 = mark_anchor("files_root", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sr2, "Include Files in Root Search", Some("Surface matching NTFS files directly in the root search bar."), sf2, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, sr2, "tog_files_root", &mut settings.include_files_in_root, interactive) {
+                action = SettingsAction::simple_changed();
+            }
+            y += s_rows[1];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let sr3 = rect(content_x, y, content_w, s_rows[2]);
+            let sf3 = mark_anchor("sensitivity", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sr3, "Root Search Sensitivity", Some("A lower value allows less exact fuzzy matches."), sf3, tokens);
+            let sens_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, sr3, "dd_sens", settings.search_sensitivity.label(), ui_state.open_dropdown == Some(SettingsDropdown::SearchSensitivity), interactive, tokens);
+            if sens_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::SearchSensitivity) { None } else { Some(SettingsDropdown::SearchSensitivity) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::SearchSensitivity) {
+                dropdown_anchor = sens_btn.0;
+            }
+            y += s_rows[2];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let sr4 = rect(content_x, y, content_w, s_rows[3]);
+            let sf4 = mark_anchor("reset_ranking", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sr4, "Learned ranking", Some("Learned privately from the apps and commands you launch."), sf4, tokens);
+            if ui_state.confirm_reset_frecency {
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(sr4.max.x - 196.0, sr4.center().y - 13.0, 74.0, 26.0), "btn_rf_no", "Cancel", false, true, interactive, tokens) {
+                    ui_state.confirm_reset_frecency = false;
+                }
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(sr4.max.x - 114.0, sr4.center().y - 13.0, 100.0, 26.0), "btn_rf_yes", "Confirm Reset", true, true, interactive, tokens) {
+                    ui_state.confirm_reset_frecency = false;
+                    action = SettingsAction::ResetFrecency;
+                }
+            } else if draw_pill_button(ctx, detail_layer, body_rect, rect(sr4.max.x - 94.0, sr4.center().y - 13.0, 80.0, 26.0), "btn_rf", "Reset...", true, !frecency_empty, interactive, tokens) {
+                ui_state.confirm_reset_frecency = true;
+            }
+            y = s_card.max.y + 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: APPLICATIONS ====================
+        SettingsTab::Applications => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("set_icon:Applications").copied(), Icon::Grid,
+                "Applications", "Quickly launch your installed applications.",
+                tokens,
+            );
+
+            // Card 1: Hotkey Action
+            let hk_row = rect(content_x, y, content_w, 54.0);
+            let af = mark_anchor("app_hotkey_act", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, hk_row, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, hk_row, "Hotkey Action", Some("Behavior when triggering an application hotkey."), af, tokens);
+            let act_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, hk_row, "dd_app_hk", settings.app_hotkey_action.label(), ui_state.open_dropdown == Some(SettingsDropdown::AppHotkeyAction), interactive && settings.enabled_apps, tokens);
+            if act_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::AppHotkeyAction) { None } else { Some(SettingsDropdown::AppHotkeyAction) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::AppHotkeyAction) {
+                dropdown_anchor = act_btn.0;
+            }
+            y = hk_row.max.y + 16.0;
+
+            // Card 2: Search Scopes (with `+` folder picker button)
+            let _ = mark_anchor("app_scopes", y, ui_state);
+            let default_scopes = default_app_scopes_display();
+            let extra_n = settings.app_search_scopes.len();
+            let scope_card_h = 54.0 + (default_scopes.len() + extra_n) as f32 * 34.0 + 6.0;
+            let scope_card = rect(content_x, y, content_w, scope_card_h);
+            draw_card_bg(ctx, detail_layer, body_rect, scope_card, tokens);
+            let sh_r = rect(content_x, y, content_w, 54.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sh_r, "Search Scopes", Some("Pick additional directories to be included when searching for Applications."), 0.0, tokens);
+            if draw_plus_icon_btn(ctx, detail_layer, body_rect, rect(sh_r.max.x - 40.0, sh_r.center().y - 13.0, 26.0, 26.0), "app_sc_plus", interactive && settings.enabled_apps, tokens) {
+                spawn_folder_picker(ui_state, waker_slot, PendingDialogResult::AppSearchScope);
+            }
+            y += 54.0;
+            for sc in &default_scopes {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 34.0);
+                let tl = ctx.text.layout(&truncate_str(sc, 64), &TextStyle::new(12.5).weight(Weight::Medium));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.icon(vec2(rr.min.x + 20.0, rr.center().y), 13.5, Icon::Folder, tokens.text_tertiary());
+                p.text(vec2(rr.min.x + 36.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_secondary());
+                y += 34.0;
+            }
+            let mut rm_sc = None;
+            for (i, sc) in settings.app_search_scopes.iter().enumerate() {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 34.0);
+                if draw_removable_scope_row(ctx, detail_layer, body_rect, rr, ("app_sc_rm", i), sc, interactive && settings.enabled_apps, tokens) {
+                    rm_sc = Some(i);
+                }
+                y += 34.0;
+            }
+            if let Some(i) = rm_sc {
+                settings.app_search_scopes.remove(i);
+                action = SettingsAction::Changed {
+                    chrome_changed: false,
+                    hotkey_changed: false,
+                    launch_login_changed: false,
+                    clipboard_changed: false,
+                    indexer_changed: false,
+                    apps_changed: true,
+                };
+            }
+            y = scope_card.max.y + 18.0;
+
+            // Section: Applications table with Alias + Add Hotkey + Enabled
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Applications", tokens);
+            let q = ui_state.list_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<&AppEntry> = apps
+                .iter()
+                .filter(|a| q.is_empty() || fuzzy_score(&q, &a.name.to_ascii_lowercase()).is_some())
+                .collect();
+            let filter_h = 38.0;
+            let list_h = (filtered.len().max(1) as f32) * ROW_H;
+            let card_r = rect(content_x, y, content_w, filter_h + list_h);
+            draw_card_bg(ctx, detail_layer, body_rect, card_r, tokens);
+            draw_inline_filter_bar(ctx, detail_layer, body_rect, rect(content_x, y, content_w, filter_h), "Search applications...", ui_state, interactive, blink, tokens);
+            y += filter_h;
+
+            if filtered.is_empty() {
+                let empty_l = ctx.text.layout("No matching applications", &TextStyle::new(13.0).weight(Weight::Medium));
+                ctx.painter(detail_layer, body_rect).text(vec2(content_x + 14.0, y + 14.0), &empty_l, tokens.text_tertiary());
+                y += ROW_H;
+            } else {
+                for (i, app) in filtered.iter().enumerate() {
+                    let row_r = rect(content_x, y, content_w, ROW_H);
+                    if row_r.max.y >= body_rect.min.y - 40.0 && row_r.min.y <= body_rect.max.y + 40.0 {
+                        draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                        let icon_img = gpu_icons.get(&app.icon_key).copied();
+                        let res = draw_raycast_command_row(
+                            ctx, detail_layer, body_rect, row_r,
+                            &app.icon_key, &app.name, Some(&app.icon_key),
+                            icon_img, Icon::Grid, None,
+                            settings, ui_state, interactive && settings.enabled_apps, blink, tokens, i,
+                        );
+                        if res.hotkey_changed {
+                            action = SettingsAction::Changed {
+                                chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                                clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                            };
+                        } else if res.changed {
+                            action = SettingsAction::simple_changed();
+                        }
+                    }
+                    y += ROW_H;
+                }
+            }
+            y += 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: CALCULATOR ====================
+        SettingsTab::Calculator => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("set_icon:Calculator").copied(), Icon::Sliders,
+                "Calculator", "Calculate numbers and expressions.",
+                tokens,
+            );
+            let en = settings.enabled_calculator;
+
+            // Main 5-row settings card
+            let c_card = rect(content_x, y, content_w, 54.0 * 5.0);
+            draw_card_bg(ctx, detail_layer, body_rect, c_card, tokens);
+
+            let cr1 = rect(content_x, y, content_w, 54.0);
+            let cf1 = mark_anchor("calc_syntax", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, cr1, "Syntax highlighting", None, cf1, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, cr1, "tog_calc_syn", &mut settings.calc_syntax_highlighting, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += 54.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let cr2 = rect(content_x, y, content_w, 54.0);
+            let cf2 = mark_anchor("calc_color", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, cr2, "Enable Color Conversion", Some("Preview and convert color values from Root Search."), cf2, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, cr2, "tog_calc_col", &mut settings.calc_color_conversion, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += 54.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let cr3 = rect(content_x, y, content_w, 54.0);
+            let cf3 = mark_anchor("calc_weather", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, cr3, "Enable Weather", Some("Show weather forecasts and calculations in Root Search."), cf3, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, cr3, "tog_calc_wx", &mut settings.calc_weather_enabled, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += 54.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let cr4 = rect(content_x, y, content_w, 54.0);
+            let cf4 = mark_anchor("calc_stocks", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, cr4, "Enable Stock Quotes", Some("Show stock prices for references such as $AAPL in Root Search."), cf4, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, cr4, "tog_calc_stk", &mut settings.calc_stocks_enabled, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += 54.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let cr5 = rect(content_x, y, content_w, 54.0);
+            let cf5 = mark_anchor("calc_rem", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, cr5, "REM/EM to Pixel Conversion", Some("Input the desired number of pixels equivalent to 1 rem/em."), cf5, tokens);
+            let rem_focused = ui_state.focus == SettingsFocus::CalcRemBase;
+            let rem_disp = if rem_focused {
+                ui_state.calc_rem_draft.clone()
+            } else {
+                format_rem_px(settings.calc_rem_base_px)
+            };
+            let rem_r = rect(cr5.max.x - 14.0 - 68.0, cr5.center().y - 14.0, 68.0, 28.0);
+            draw_text_input_box(
+                ctx, detail_layer, body_rect, rem_r, "calc_rem_in", "16", &rem_disp,
+                rem_focused, blink, interactive && en, tokens,
+                || {
+                    ui_state.calc_rem_draft = format_rem_px(settings.calc_rem_base_px);
+                    ui_state.focus = SettingsFocus::CalcRemBase;
+                },
+            );
+            y = c_card.max.y + 16.0;
+
+            // Exchange Rates card
+            let er = rect(content_x, y, content_w, 54.0);
+            let erf = mark_anchor("calc_rates", y, ui_state);
+            let rates_sub = if calc_rates_status.is_empty() {
+                "Refresh fiat and crypto quotes from online feeds."
+            } else {
+                calc_rates_status
+            };
+            draw_card_bg(ctx, detail_layer, body_rect, er, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, er, "Live Currency & Crypto Rates", Some(rates_sub), erf, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(er.max.x - 122.0, er.center().y - 13.0, 108.0, 26.0), "calc_rates_btn", "Refresh Rates", false, en, interactive, tokens) {
+                action = SettingsAction::RefreshExchangeRates;
+            }
+            y = er.max.y + 18.0;
+
+            // Commands section
+            let _ = mark_anchor("calc_cmds", y, ui_state);
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Commands", tokens);
+            let cmd_r = rect(content_x, y, content_w, ROW_H);
+            draw_card_bg(ctx, detail_layer, body_rect, cmd_r, tokens);
+            let res = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, cmd_r,
+                "cmd:CalculatorHistory", "Calculator History", Some("nucleo:CalculatorHistory"),
+                gpu_icons.get("nucleo:CalculatorHistory").copied(), Icon::Sliders,
+                None, settings, ui_state, interactive && en, blink, tokens, 0,
+            );
+            if res.hotkey_changed {
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                };
+            } else if res.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y = cmd_r.max.y + 18.0;
+
+            // Clear History card
+            let clr_r = rect(content_x, y, content_w, 54.0);
+            let cf = mark_anchor("calc_clear", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, clr_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, clr_r, "Clear Calculator History", Some("Removes every saved calculation from history."), cf, tokens);
+            if ui_state.confirm_clear_calc {
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 196.0, clr_r.center().y - 13.0, 74.0, 26.0), "calc_clr_no", "Cancel", false, true, interactive, tokens) {
+                    ui_state.confirm_clear_calc = false;
+                }
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 114.0, clr_r.center().y - 13.0, 100.0, 26.0), "calc_clr_yes", "Clear History", true, true, interactive, tokens) {
+                    ui_state.confirm_clear_calc = false;
+                    action = SettingsAction::ClearCalculatorHistory;
+                }
+            } else if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 94.0, clr_r.center().y - 13.0, 80.0, 26.0), "calc_clr_btn", "Clear...", true, true, interactive, tokens) {
+                ui_state.confirm_clear_calc = true;
+            }
+            y = clr_r.max.y + 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: COMMANDS ====================
+        SettingsTab::Commands => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("set_icon:Commands").copied(), Icon::Keyboard,
+                "Commands", "Assign global hotkeys, short aliases, and visibility to built-in commands.",
+                tokens,
+            );
+
+            let q = ui_state.list_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<&BuiltinCommand> = commands
+                .iter()
+                .filter(|c| q.is_empty() || fuzzy_score(&q, &c.title.to_ascii_lowercase()).is_some())
+                .collect();
+            let filter_h = 38.0;
+            let list_h = (filtered.len().max(1) as f32) * ROW_H;
+            let card_r = rect(content_x, y, content_w, filter_h + list_h);
+            draw_card_bg(ctx, detail_layer, body_rect, card_r, tokens);
+            draw_inline_filter_bar(ctx, detail_layer, body_rect, rect(content_x, y, content_w, filter_h), "Search commands...", ui_state, interactive, blink, tokens);
+            y += filter_h;
+
+            for (i, cmd) in filtered.iter().enumerate() {
+                let row_r = rect(content_x, y, content_w, ROW_H);
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let item_key = format!("cmd:{:?}", cmd.id);
+                let icon_k = format!("nucleo:{:?}", cmd.id);
+                let res = draw_raycast_command_row(
+                    ctx, detail_layer, body_rect, row_r,
+                    &item_key, cmd.title, Some(&icon_k),
+                    gpu_icons.get(&icon_k).copied(), cmd.icon, None,
+                    settings, ui_state, interactive && settings.enabled_commands, blink, tokens, i,
+                );
+                if res.hotkey_changed {
+                    action = SettingsAction::Changed {
+                        chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                        clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                    };
+                } else if res.changed {
+                    action = SettingsAction::simple_changed();
+                }
+                y += ROW_H;
+            }
+            y += 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: QUICKLINKS ====================
+        SettingsTab::Quicklinks => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("set_icon:Quicklinks").copied(), Icon::Link,
+                "Quicklinks", "Open saved websites, folders, and shortcuts directly from Root Search.",
+                tokens,
+            );
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "New Quicklink", tokens);
+            let add_card = rect(content_x, y, content_w, 54.0);
+            draw_card_bg(ctx, detail_layer, body_rect, add_card, tokens);
+            let name_r = rect(content_x + 12.0, y + 12.0, 175.0, 30.0);
+            let url_r = rect(name_r.max.x + 8.0, y + 12.0, content_w - 175.0 - 94.0, 30.0);
+            let add_btn_r = rect(url_r.max.x + 8.0, y + 12.0, 62.0, 30.0);
+            draw_text_input_box(ctx, detail_layer, body_rect, name_r, "ql_new_name", "Name (e.g. Docs)", &ui_state.new_ql_name, ui_state.focus == SettingsFocus::NewQuicklinkName, blink, interactive, tokens, || ui_state.focus = SettingsFocus::NewQuicklinkName);
+            draw_text_input_box(ctx, detail_layer, body_rect, url_r, "ql_new_url", "https://... or C:\\Path", &ui_state.new_ql_target, ui_state.focus == SettingsFocus::NewQuicklinkTarget, blink, interactive, tokens, || ui_state.focus = SettingsFocus::NewQuicklinkTarget);
+            let can_add = !ui_state.new_ql_name.trim().is_empty() && !ui_state.new_ql_target.trim().is_empty();
+            if draw_pill_button(ctx, detail_layer, body_rect, add_btn_r, "ql_add_btn", "Add", false, can_add, interactive, tokens) {
+                settings.quicklinks.push(QuicklinkEntry {
+                    name: ui_state.new_ql_name.trim().to_string(),
+                    target: ui_state.new_ql_target.trim().to_string(),
+                    alias: String::new(),
+                });
+                ui_state.new_ql_name.clear();
+                ui_state.new_ql_target.clear();
+                action = SettingsAction::simple_changed();
+            }
+            y = add_card.max.y + 18.0;
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Library", tokens);
+            let n = settings.quicklinks.len();
+            let lib_card = rect(content_x, y, content_w, (n.max(1) as f32) * 52.0);
+            draw_card_bg(ctx, detail_layer, body_rect, lib_card, tokens);
+            if n == 0 {
+                let el = ctx.text.layout("No quicklinks yet. Add one above or save links from Clipboard History.", &TextStyle::new(13.0).weight(Weight::Medium));
+                ctx.painter(detail_layer, body_rect).text(vec2(content_x + 14.0, y + 18.0), &el, tokens.text_tertiary());
+                y += 52.0;
+            } else {
+                let mut rm_idx = None;
+                for (i, ql) in settings.quicklinks.iter().enumerate() {
+                    let rr = rect(content_x, y, content_w, 52.0);
+                    if i > 0 {
+                        draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                    }
+                    let sub = truncate_str(&ql.target, 54);
+                    draw_row_title_sub(ctx, detail_layer, body_rect, rr, &ql.name, Some(&sub), 0.0, tokens);
+                    let del_r = rect(rr.max.x - 38.0, rr.center().y - 12.0, 24.0, 24.0);
+                    let d_resp = ctx.interact(Id::new(("ql_del", i)), del_r, body_rect, detail_layer, Sense::Click);
+                    if d_resp.hovered && interactive {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    if d_resp.clicked && interactive {
+                        rm_idx = Some(i);
+                    }
+                    let mut p = ctx.painter(detail_layer, body_rect);
+                    if d_resp.hovered && interactive {
+                        p.fill(del_r, Corner::Radius(6.0), tokens.row_hover());
+                    }
+                    p.icon(del_r.center(), 14.0, Icon::Trash, if d_resp.hovered { Color::hex(0xF87171) } else { tokens.text_secondary() });
+                    y += 52.0;
+                }
+                if let Some(i) = rm_idx {
+                    settings.quicklinks.remove(i);
+                    action = SettingsAction::simple_changed();
+                }
+            }
+            y += 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: CLIPBOARD HISTORY ====================
+        SettingsTab::Clipboard => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("nucleo:ClipboardHistory").copied(), Icon::Copy,
+                "Clipboard History", "Search for text, images, links and colors you copied earlier and paste it again.",
+                tokens,
+            );
+            let en = settings.enabled_clipboard;
+
+            // Card 1: Keep history for
+            let ret_r = rect(content_x, y, content_w, ROW_H);
+            let hf1 = mark_anchor("clip_retention", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, ret_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ret_r, "Keep history for", None, hf1, tokens);
+            let ret_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, ret_r, "dd_clip_ret", retention_label(settings.clipboard_retention_days), ui_state.open_dropdown == Some(SettingsDropdown::ClipboardRetention), interactive && en, tokens);
+            if ret_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::ClipboardRetention) { None } else { Some(SettingsDropdown::ClipboardRetention) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::ClipboardRetention) {
+                dropdown_anchor = ret_btn.0;
+            }
+            y = ret_r.max.y + 14.0;
+
+            // Card 2: Text Recognition (OCR)
+            let ocr_r = rect(content_x, y, content_w, 54.0);
+            let hf2 = mark_anchor("clip_ocr", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, ocr_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ocr_r, "Text Recognition", Some("Text content in images will be automatically extracted and can be searched."), hf2, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, ocr_r, "tog_clip_ocr", &mut settings.clipboard_ocr_enabled, interactive && en) {
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: true, indexer_changed: false, apps_changed: false,
+                };
+            }
+            y = ocr_r.max.y + 14.0;
+
+            // Card 3: Disabled Applications (Raycast exact card with `+` button on top-right)
+            let _ = mark_anchor("clip_excluded", y, ui_state);
+            let ex_n = settings.clipboard_excluded_apps.len();
+            let add_h = if ui_state.show_add_disabled_app { 46.0 } else { 0.0 };
+            let ex_card = rect(content_x, y, content_w, 54.0 + (ex_n as f32) * 36.0 + add_h);
+            draw_card_bg(ctx, detail_layer, body_rect, ex_card, tokens);
+            let ex_hdr = rect(content_x, y, content_w, 54.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ex_hdr, "Disabled Applications", Some("Clipboard changes from these applications will not be recorded."), 0.0, tokens);
+            if draw_plus_icon_btn(ctx, detail_layer, body_rect, rect(ex_hdr.max.x - 40.0, ex_hdr.center().y - 13.0, 26.0, 26.0), "clip_ex_plus", interactive && en, tokens) {
+                ui_state.show_add_disabled_app = !ui_state.show_add_disabled_app;
+                if ui_state.show_add_disabled_app {
+                    ui_state.focus = SettingsFocus::ClipExcludeAppInput;
+                }
+            }
+            y += 54.0;
+            let mut rm_app = None;
+            for (i, app) in settings.clipboard_excluded_apps.iter().enumerate() {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 36.0);
+                if draw_removable_scope_row(ctx, detail_layer, body_rect, rr, ("clip_ex_rm", i), app, interactive && en, tokens) {
+                    rm_app = Some(i);
+                }
+                y += 36.0;
+            }
+            if let Some(i) = rm_app {
+                settings.clipboard_excluded_apps.remove(i);
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: true, indexer_changed: false, apps_changed: false,
+                };
+            }
+            if ui_state.show_add_disabled_app {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let inp_r = rect(content_x + 12.0, y + 8.0, content_w - 94.0, 30.0);
+                let add_r = rect(inp_r.max.x + 8.0, y + 8.0, 62.0, 30.0);
+                draw_text_input_box(ctx, detail_layer, body_rect, inp_r, "clip_ex_in", "App name (e.g. 1Password, KeePass)...", &ui_state.clip_exclude_draft, ui_state.focus == SettingsFocus::ClipExcludeAppInput, blink, interactive && en, tokens, || ui_state.focus = SettingsFocus::ClipExcludeAppInput);
+                if draw_pill_button(ctx, detail_layer, body_rect, add_r, "clip_ex_add", "Add", false, !ui_state.clip_exclude_draft.trim().is_empty(), interactive && en, tokens) {
+                    let v = ui_state.clip_exclude_draft.trim().to_string();
+                    if !settings.clipboard_excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&v)) {
+                        settings.clipboard_excluded_apps.push(v);
+                    }
+                    ui_state.clip_exclude_draft.clear();
+                    action = SettingsAction::Changed {
+                        chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                        clipboard_changed: true, indexer_changed: false, apps_changed: false,
+                    };
+                }
+            }
+            y = ex_card.max.y + 18.0;
+
+            // --- Expandable `Commands` Section (EXACT Raycast Screenshots 4 & 5!) ---
+            let _ = mark_anchor("clip_cmds", y, ui_state);
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Commands", tokens);
+
+            let exp_hist = ui_state.expanded_commands.contains("cmd:ClipboardHistory");
+            let exp_seq = ui_state.expanded_commands.contains("cmd:PasteSequentially");
+            let hist_sub_h = if exp_hist { ROW_H + 54.0 + 54.0 + 54.0 } else { 0.0 };
+            let seq_sub_h = if exp_seq { ROW_H + ROW_H } else { 0.0 };
+            let cmds_h = ROW_H + hist_sub_h + ROW_H + seq_sub_h + ROW_H;
+            let cmds_card = rect(content_x, y, content_w, cmds_h);
+            draw_card_bg(ctx, detail_layer, body_rect, cmds_card, tokens);
+
+            // Command 1: Clipboard History (expandable)
+            let cr1 = rect(content_x, y, content_w, ROW_H);
+            let r1 = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, cr1,
+                "cmd:ClipboardHistory", "Clipboard History", Some("nucleo:ClipboardHistory"),
+                gpu_icons.get("nucleo:ClipboardHistory").copied(), Icon::Copy,
+                Some(exp_hist), settings, ui_state, interactive && en, blink, tokens, 0,
+            );
+            if r1.toggled_expand {
+                toggle_set(&mut ui_state.expanded_commands, "cmd:ClipboardHistory");
+            }
+            if r1.hotkey_changed {
+                action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: true, launch_login_changed: false, clipboard_changed: false, indexer_changed: false, apps_changed: false };
+            } else if r1.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y += ROW_H;
+
+            if exp_hist {
+                let indent_x = content_x + 28.0;
+                let indent_w = content_w - 28.0;
+                // Sub 1: Primary Action
+                let s1 = rect(indent_x, y, indent_w, ROW_H);
+                draw_row_title_sub(ctx, detail_layer, body_rect, s1, "Primary Action", None, 0.0, tokens);
+                let pa_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, s1, "dd_clip_pa", settings.clipboard_default_action.label(), ui_state.open_dropdown == Some(SettingsDropdown::ClipboardPrimaryAction), interactive && en, tokens);
+                if pa_btn.1 {
+                    ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::ClipboardPrimaryAction) { None } else { Some(SettingsDropdown::ClipboardPrimaryAction) };
+                }
+                if ui_state.open_dropdown == Some(SettingsDropdown::ClipboardPrimaryAction) {
+                    dropdown_anchor = pa_btn.0;
+                }
+                y += ROW_H;
+
+                // Sub 2: Prefer pasting as plain text
+                let s2 = rect(indent_x, y, indent_w, 54.0);
+                draw_row_title_sub(ctx, detail_layer, body_rect, s2, "Prefer pasting as plain text", Some("When enabled, pasting will prioritise plain text over restoring original formats."), 0.0, tokens);
+                if draw_glass_toggle(ctx, detail_layer, body_rect, s2, "tog_clip_plain", &mut settings.clipboard_prefer_plain_text, interactive && en) {
+                    action = SettingsAction::simple_changed();
+                }
+                y += 54.0;
+
+                // Sub 3: Show visual information for links
+                let s3 = rect(indent_x, y, indent_w, 54.0);
+                draw_row_title_sub(ctx, detail_layer, body_rect, s3, "Show visual information for links", Some("When enabled, social card images and favicons are fetched and displayed for links."), 0.0, tokens);
+                if draw_glass_toggle(ctx, detail_layer, body_rect, s3, "tog_clip_og", &mut settings.clipboard_show_link_previews, interactive && en) {
+                    action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: false, launch_login_changed: false, clipboard_changed: true, indexer_changed: false, apps_changed: false };
+                }
+                y += 54.0;
+
+                // Sub 4: Update history after action
+                let s4 = rect(indent_x, y, indent_w, 54.0);
+                draw_row_title_sub(ctx, detail_layer, body_rect, s4, "Update history after action", Some("When enabled, clipboard items are moved to the top of the history after a copy or paste action."), 0.0, tokens);
+                if draw_glass_toggle(ctx, detail_layer, body_rect, s4, "tog_clip_upd", &mut settings.clipboard_update_history_after_action, interactive && en) {
+                    action = SettingsAction::simple_changed();
+                }
+                y += 54.0;
+            }
+
+            // Command 2: Paste Sequentially (expandable)
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+            let cr2 = rect(content_x, y, content_w, ROW_H);
+            let r2 = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, cr2,
+                "cmd:PasteSequentially", "Paste Sequentially", Some("nucleo:PasteSequentially"),
+                gpu_icons.get("nucleo:PasteSequentially").copied(), Icon::Copy,
+                Some(exp_seq), settings, ui_state, interactive && en, blink, tokens, 1,
+            );
+            if r2.toggled_expand {
+                toggle_set(&mut ui_state.expanded_commands, "cmd:PasteSequentially");
+            }
+            if r2.hotkey_changed {
+                action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: true, launch_login_changed: false, clipboard_changed: false, indexer_changed: false, apps_changed: false };
+            } else if r2.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y += ROW_H;
+
+            if exp_seq {
+                let indent_x = content_x + 28.0;
+                let indent_w = content_w - 28.0;
+                let sq1 = rect(indent_x, y, indent_w, ROW_H);
+                draw_row_title_sub(ctx, detail_layer, body_rect, sq1, "Sequence Timeout", None, 0.0, tokens);
+                let st_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, sq1, "dd_clip_seq", seq_timeout_label(settings.clipboard_seq_timeout_secs), ui_state.open_dropdown == Some(SettingsDropdown::ClipboardSeqTimeout), interactive && en, tokens);
+                if st_btn.1 {
+                    ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::ClipboardSeqTimeout) { None } else { Some(SettingsDropdown::ClipboardSeqTimeout) };
+                }
+                if ui_state.open_dropdown == Some(SettingsDropdown::ClipboardSeqTimeout) {
+                    dropdown_anchor = st_btn.0;
+                }
+                y += ROW_H;
+
+                let sq2 = rect(indent_x, y, indent_w, ROW_H);
+                draw_row_title_sub(ctx, detail_layer, body_rect, sq2, "Add a new line after pasting text", None, 0.0, tokens);
+                if draw_glass_toggle(ctx, detail_layer, body_rect, sq2, "tog_clip_nl", &mut settings.clipboard_seq_add_newline, interactive && en) {
+                    action = SettingsAction::simple_changed();
+                }
+                y += ROW_H;
+            }
+
+            // Command 3: Reset Paste Sequence
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+            let cr3 = rect(content_x, y, content_w, ROW_H);
+            let r3 = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, cr3,
+                "cmd:ResetPasteSequence", "Reset Paste Sequence", Some("nucleo:ResetPasteSequence"),
+                gpu_icons.get("nucleo:ResetPasteSequence").copied(), Icon::Sliders,
+                None, settings, ui_state, interactive && en, blink, tokens, 2,
+            );
+            if r3.hotkey_changed {
+                action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: true, launch_login_changed: false, clipboard_changed: false, indexer_changed: false, apps_changed: false };
+            } else if r3.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y = cmds_card.max.y + 18.0;
+
+            // Clear History card
+            let clr_r = rect(content_x, y, content_w, 54.0);
+            let cf = mark_anchor("clip_clear", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, clr_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, clr_r, "Clear History", Some("Removes every entry except pinned ones."), cf, tokens);
+            if ui_state.confirm_clear_clip {
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 196.0, clr_r.center().y - 13.0, 74.0, 26.0), "clip_clr_no", "Cancel", false, true, interactive, tokens) {
+                    ui_state.confirm_clear_clip = false;
+                }
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 114.0, clr_r.center().y - 13.0, 100.0, 26.0), "clip_clr_yes", "Clear History", true, true, interactive, tokens) {
+                    ui_state.confirm_clear_clip = false;
+                    action = SettingsAction::ClearClipboardHistory;
+                }
+            } else if draw_pill_button(ctx, detail_layer, body_rect, rect(clr_r.max.x - 94.0, clr_r.center().y - 13.0, 80.0, 26.0), "clip_clr_btn", "Clear...", true, true, interactive, tokens) {
+                ui_state.confirm_clear_clip = true;
+            }
+            y = clr_r.max.y + 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: FILE SEARCH ====================
+        SettingsTab::FileSearch => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("nucleo:SearchFiles").copied(), Icon::Folder,
+                "File Search", "Search for files and folders on your computer.",
+                tokens,
+            );
+            let en = settings.enabled_file_search;
+
+            // Card 1: Search Scopes (Raycast 06:24)
+            let _ = mark_anchor("fs_scopes", y, ui_state);
+            let home_dir = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".into());
+            let sc_n = settings.file_search_scopes.len();
+            let sc_card = rect(content_x, y, content_w, 54.0 + (1 + sc_n) as f32 * 36.0);
+            draw_card_bg(ctx, detail_layer, body_rect, sc_card, tokens);
+            let sc_hdr = rect(content_x, y, content_w, 54.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sc_hdr, "Search Scopes", Some("Pick additional directories to be included when searching for files."), 0.0, tokens);
+            if draw_plus_icon_btn(ctx, detail_layer, body_rect, rect(sc_hdr.max.x - 40.0, sc_hdr.center().y - 13.0, 26.0, 26.0), "fs_sc_plus", interactive && en, tokens) {
+                spawn_folder_picker(ui_state, waker_slot, PendingDialogResult::FileSearchScope);
+            }
+            y += 54.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+            {
+                let rr = rect(content_x, y, content_w, 36.0);
+                let tl = ctx.text.layout(&home_dir, &TextStyle::new(12.5).weight(Weight::Medium));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.icon(vec2(rr.min.x + 20.0, rr.center().y), 14.0, Icon::Folder, tokens.text_secondary());
+                p.text(vec2(rr.min.x + 38.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+            }
+            y += 36.0;
+            let mut rm_sc = None;
+            for (i, sc) in settings.file_search_scopes.iter().enumerate() {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 36.0);
+                if draw_removable_scope_row(ctx, detail_layer, body_rect, rr, ("fs_sc_rm", i), sc, interactive && en, tokens) {
+                    rm_sc = Some(i);
+                }
+                y += 36.0;
+            }
+            if let Some(i) = rm_sc {
+                settings.file_search_scopes.remove(i);
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: true, apps_changed: false,
+                };
+            }
+            y = sc_card.max.y + 16.0;
+
+            // Card 2: Ignore Patterns (Raycast 06:26)
+            let _ = mark_anchor("fs_excluded", y, ui_state);
+            let ex_n = settings.excluded_paths.len();
+            let ig_card = rect(content_x, y, content_w, 56.0 + (ex_n as f32) * 36.0);
+            draw_card_bg(ctx, detail_layer, body_rect, ig_card, tokens);
+            let ig_hdr = rect(content_x, y, content_w, 56.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, ig_hdr, "Ignore Patterns", Some("Exclude folders or paths matching these names."), 0.0, tokens);
+            let pat_r = rect(ig_hdr.max.x - 196.0, ig_hdr.center().y - 14.0, 182.0, 28.0);
+            draw_text_input_box(ctx, detail_layer, body_rect, pat_r, "fs_pat_in", "Add pattern (Enter)...", &ui_state.exclude_draft, ui_state.focus == SettingsFocus::ExcludeInput, blink, interactive && en, tokens, || ui_state.focus = SettingsFocus::ExcludeInput);
+            y += 56.0;
+            let mut rm_p = None;
+            for (i, pat) in settings.excluded_paths.iter().enumerate() {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 36.0);
+                if draw_removable_scope_row(ctx, detail_layer, body_rect, rr, ("fs_ex_rm", i), pat, interactive && en, tokens) {
+                    rm_p = Some(i);
+                }
+                y += 36.0;
+            }
+            if let Some(i) = rm_p {
+                settings.excluded_paths.remove(i);
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: true, apps_changed: false,
+                };
+            }
+            y = ig_card.max.y + 16.0;
+
+            // Card 3: Toggles & Reset to Defaults (Raycast 06:48)
+            let t_rows = [54.0, 54.0, 54.0, 54.0, 54.0];
+            let t_card = rect(content_x, y, content_w, t_rows.iter().sum());
+            draw_card_bg(ctx, detail_layer, body_rect, t_card, tokens);
+
+            let tr1 = rect(content_x, y, content_w, t_rows[0]);
+            let f1 = mark_anchor("fs_hidden", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, tr1, "Include Hidden Files", Some("Show files and folders whose names start with a dot."), f1, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, tr1, "tog_fs_hid", &mut settings.show_hidden_files, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += t_rows[0];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let tr2 = rect(content_x, y, content_w, t_rows[1]);
+            let f2 = mark_anchor("fs_gitignore", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, tr2, "Use Ignore Files", Some("Respect .gitignore and .ignore files found while indexing."), f2, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, tr2, "tog_fs_ign", &mut settings.file_use_ignore_files, interactive && en) {
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: true, apps_changed: false,
+                };
+            }
+            y += t_rows[1];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let tr3 = rect(content_x, y, content_w, t_rows[2]);
+            draw_row_title_sub(ctx, detail_layer, body_rect, tr3, "Show Information Panel", Some("Display rich media previews and file metadata in the right pane."), 0.0, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, tr3, "tog_fs_info", &mut settings.show_info_panel, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += t_rows[2];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let tr4 = rect(content_x, y, content_w, t_rows[3]);
+            draw_row_title_sub(ctx, detail_layer, body_rect, tr4, "Include Files in Root Search", Some("Surface matching files directly in the root search bar."), 0.0, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, tr4, "tog_fs_root", &mut settings.include_files_in_root, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += t_rows[3];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let tr5 = rect(content_x, y, content_w, t_rows[4]);
+            draw_row_title_sub(ctx, detail_layer, body_rect, tr5, "Reset to Defaults", Some("Reset all File Search settings, scopes, and ignore patterns to defaults."), 0.0, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(tr5.max.x - 84.0, tr5.center().y - 13.0, 70.0, 26.0), "fs_rst_def", "Reset", false, true, interactive && en, tokens) {
+                settings.show_hidden_files = false;
+                settings.show_info_panel = true;
+                settings.file_use_ignore_files = true;
+                settings.include_files_in_root = true;
+                settings.file_search_scopes.clear();
+                settings.excluded_paths.clear();
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: true, apps_changed: false,
+                };
+            }
+            y = t_card.max.y + 18.0;
+
+            // Commands section
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Commands", tokens);
+            let fs_cmd = rect(content_x, y, content_w, ROW_H);
+            draw_card_bg(ctx, detail_layer, body_rect, fs_cmd, tokens);
+            let res = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, fs_cmd,
+                "cmd:SearchFiles", "Search Files", Some("nucleo:SearchFiles"),
+                gpu_icons.get("nucleo:SearchFiles").copied(), Icon::Folder,
+                None, settings, ui_state, interactive && en, blink, tokens, 0,
+            );
+            if res.hotkey_changed {
+                action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: true, launch_login_changed: false, clipboard_changed: false, indexer_changed: false, apps_changed: false };
+            } else if res.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y = fs_cmd.max.y + 18.0;
+
+            // Index Stats card (EXACT Raycast table at 06:52!)
+            let _ = mark_anchor("fs_index", y, ui_state);
+            let st = atlas_indexer::status();
+            let stats_rows: [(&str, String); 6] = [
+                ("Disk Usage", if st.disk_usage_bytes > 0 { format_byte_count(st.disk_usage_bytes) } else { "—".into() }),
+                ("Total Entries", format_num(st.file_count)),
+                ("Files", format_num(st.files_count)),
+                ("Directories", format_num(st.dirs_count)),
+                ("Source / Watcher", format!(
+                    "{} · {}",
+                    match st.source.as_str() { "usn" => "NTFS USN/MFT", "walker" => "Directory Walker", "snapshot" => "Snapshot", _ => "Starting" },
+                    match st.watch.as_str() { "usn-journal" => "USN Journal", "rdcw" => "Live Watcher", _ => "Pending" }
+                )),
+                ("Last Duration", if st.build_ms >= 1000 { format!("{:.2}s", st.build_ms as f64 / 1000.0) } else { format!("{}ms", st.build_ms) }),
+            ];
+            let st_card = rect(content_x, y, content_w, 46.0 + stats_rows.len() as f32 * 34.0);
+            draw_card_bg(ctx, detail_layer, body_rect, st_card, tokens);
+            let hdr_r = rect(content_x, y, content_w, 46.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, hdr_r, "Index Stats", None, 0.0, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(hdr_r.max.x - 118.0, hdr_r.center().y - 13.0, 104.0, 26.0), "btn_rebuild_idx", "Rebuild Index", false, en, interactive, tokens) {
+                action = SettingsAction::RebuildFileIndex;
+            }
+            y += 46.0;
+            let k_style = TextStyle::new(12.5).weight(Weight::Medium);
+            let v_style = TextStyle::new(12.5).weight(Weight::Medium);
+            for (k, v) in &stats_rows {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let rr = rect(content_x, y, content_w, 34.0);
+                let kl = ctx.text.layout(k, &k_style);
+                let vl = ctx.text.layout(v, &v_style);
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.text(vec2(rr.min.x + 14.0, rr.center().y - kl.size.y * 0.5), &kl, tokens.text_secondary());
+                p.text(vec2(rr.max.x - 14.0 - vl.size.x, rr.center().y - vl.size.y * 0.5), &vl, tokens.text_primary());
+                y += 34.0;
+            }
+            y = st_card.max.y + 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: EMOJI & SYMBOLS ====================
+        SettingsTab::Emoji => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("nucleo:SearchEmoji").copied(), Icon::Star,
+                "Emoji & Symbols", "Search emoji & symbols from Atlas.",
+                tokens,
+            );
+            let en = settings.enabled_emoji;
+
+            // Card 1: Column Count (5 visual grid tiles 6..10 matching 06:04!)
+            let col_card = rect(content_x, y, content_w, 134.0);
+            let cf = mark_anchor("emoji_cols", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, col_card, tokens);
+            draw_row_title_sub_top(ctx, detail_layer, body_rect, col_card, "Column Count", None, cf, tokens);
+            let tile_gap = 12.0;
+            let tile_w = (content_w - 28.0 - tile_gap * 4.0) / 5.0;
+            let tile_h = 64.0;
+            let tile_y = y + 40.0;
+            for (idx, cols) in [6u8, 7, 8, 9, 10].iter().enumerate() {
+                let tr = rect(content_x + 14.0 + idx as f32 * (tile_w + tile_gap), tile_y, tile_w, tile_h);
+                let active = settings.emoji_columns == *cols;
+                let resp = ctx.interact(Id::new(("em_col", *cols)), tr, body_rect, detail_layer, Sense::Click);
+                if resp.hovered && interactive && en {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked && interactive && en {
+                    settings.emoji_columns = *cols;
+                    action = SettingsAction::simple_changed();
+                }
+                let lbl = ctx.text.layout(&cols.to_string(), &TextStyle::new(11.5).weight(if active { Weight::Semibold } else { Weight::Medium }));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.fill(tr, Corner::Radius(8.0), if active { tokens.selection() } else if resp.hovered { tokens.row_hover() } else { tokens.card_fill() });
+                p.stroke(tr, Corner::Radius(8.0), if active { 1.5 } else { 0.9 }, if active { Color::hex(0x0A84FF) } else { tokens.border() });
+
+                // Crisp Raycast-style grid mesh inside each preview tile
+                let n_cols = *cols as usize;
+                let n_rows = 4usize;
+                let pad_in = 8.0;
+                let grid_w = tr.width() - pad_in * 2.0;
+                let grid_h = tr.height() - pad_in * 2.0;
+                let line_c = if active { tokens.text_secondary().fade(0.55) } else { tokens.text_tertiary().fade(0.32) };
+                for c in 0..=n_cols {
+                    let gx = tr.min.x + pad_in + (c as f32 / n_cols as f32) * grid_w;
+                    p.line(vec2(gx, tr.min.y + pad_in), vec2(gx, tr.max.y - pad_in), 0.75, line_c);
+                }
+                for r in 0..=n_rows {
+                    let gy = tr.min.y + pad_in + (r as f32 / n_rows as f32) * grid_h;
+                    p.line(vec2(tr.min.x + pad_in, gy), vec2(tr.max.x - pad_in, gy), 0.75, line_c);
+                }
+                p.text(vec2(tr.center().x - lbl.size.x * 0.5, tr.max.y + 6.0), &lbl, if active { tokens.text_primary() } else { tokens.text_secondary() });
+            }
+            y = col_card.max.y + 14.0;
+
+            // Card 2: Primary Action, Skin Tone, Smart Search, Save Custom Keywords, Ranking Reset
+            let p_rows = [ROW_H, 52.0, 54.0, 54.0, 54.0];
+            let p_card = rect(content_x, y, content_w, p_rows.iter().sum());
+            draw_card_bg(ctx, detail_layer, body_rect, p_card, tokens);
+
+            // Primary Action
+            let pr1 = rect(content_x, y, content_w, p_rows[0]);
+            let pf1 = mark_anchor("emoji_primary", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, pr1, "Primary Action", None, pf1, tokens);
+            let epa_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, pr1, "dd_em_pa", settings.emoji_primary_action.label(), ui_state.open_dropdown == Some(SettingsDropdown::EmojiPrimaryAction), interactive && en, tokens);
+            if epa_btn.1 {
+                ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::EmojiPrimaryAction) { None } else { Some(SettingsDropdown::EmojiPrimaryAction) };
+            }
+            if ui_state.open_dropdown == Some(SettingsDropdown::EmojiPrimaryAction) {
+                dropdown_anchor = epa_btn.0;
+            }
+            y += p_rows[0];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            // Emoji Skin Tone
+            let pr2 = rect(content_x, y, content_w, p_rows[1]);
+            let sf = mark_anchor("emoji_skin", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, pr2, "Emoji Skin Tone", None, sf, tokens);
+            let hand_variants = ["👋", "👋🏻", "👋🏼", "👋🏽", "👋🏾", "👋🏿"];
+            let btn_s = 32.0;
+            let btn_gap = 6.0;
+            let st_x = pr2.max.x - 14.0 - (6.0 * btn_s + 5.0 * btn_gap);
+            for (i, hand) in hand_variants.iter().enumerate() {
+                let br = rect(st_x + i as f32 * (btn_s + btn_gap), pr2.center().y - btn_s * 0.5, btn_s, btn_s);
+                let active = settings.emoji_skin_tone as usize == i;
+                let resp = ctx.interact(Id::new(("em_tone", i)), br, body_rect, detail_layer, Sense::Click);
+                if resp.hovered && interactive && en {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked && interactive && en {
+                    settings.emoji_skin_tone = i as u8;
+                    action = SettingsAction::simple_changed();
+                }
+                #[cfg(windows)]
+                let img_id = {
+                    let key = EmojiRasterCache::cache_key(hand, false);
+                    if let Some(&id) = gpu_emojis.get(&key) {
+                        Some(id)
+                    } else if let Some(bmp) = emoji_raster.request(hand, false) {
+                        let id = ctx.add_image(bmp.width, bmp.height, bmp.rgba);
+                        gpu_emojis.insert(key, id);
+                        Some(id)
+                    } else {
+                        None
+                    }
+                };
+                #[cfg(not(windows))]
+                let img_id: Option<ImageId> = {
+                    let _ = (hand, &gpu_emojis);
+                    None
+                };
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.fill(br, Corner::Radius(8.0), if active { tokens.selection() } else if resp.hovered { tokens.row_hover() } else { tokens.card_fill() });
+                p.stroke(br, Corner::Radius(8.0), if active { 1.3 } else { 0.8 }, if active { Color::hex(0x0A84FF) } else { tokens.border() });
+                if let Some(id) = img_id {
+                    p.image(Rect::from_center_size(br.center(), vec2(20.0, 20.0)), Corner::Radius(0.0), id, Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE);
+                } else {
+                    let dot_c = match SkinTone::from_u8(i as u8) {
+                        SkinTone::Default => Color::hex(0xFBBF24),
+                        SkinTone::Light => Color::hex(0xFDE2C8),
+                        SkinTone::MediumLight => Color::hex(0xE8BE96),
+                        SkinTone::Medium => Color::hex(0xC68E5D),
+                        SkinTone::MediumDark => Color::hex(0x8D5A36),
+                        SkinTone::Dark => Color::hex(0x4E301D),
+                    };
+                    p.fill(Rect::from_center_size(br.center(), vec2(14.0, 14.0)), Corner::Capsule, dot_c);
+                }
+            }
+            y += p_rows[1];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            // Natural Language Smart Search
+            let pr3 = rect(content_x, y, content_w, p_rows[2]);
+            let ef1 = mark_anchor("emoji_smart", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, pr3, "Natural Language Smart Search", Some("Automatically suggest emojis for descriptive phrases offline."), ef1, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, pr3, "tog_em_smart", &mut settings.emoji_smart_search, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += p_rows[2];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            // Save Smart Search custom keywords (Raycast 06:10!)
+            let pr4 = rect(content_x, y, content_w, p_rows[3]);
+            draw_row_title_sub(ctx, detail_layer, body_rect, pr4, "Save Smart Search custom keywords", Some("Saves your search term on the emoji you paste so future searches find it instantly."), 0.0, tokens);
+            if draw_glass_toggle(ctx, detail_layer, body_rect, pr4, "tog_em_savekw", &mut settings.emoji_save_smart_keywords, interactive && en) {
+                action = SettingsAction::simple_changed();
+            }
+            y += p_rows[3];
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            // Frequently Used Ranking reset
+            let pr5 = rect(content_x, y, content_w, p_rows[4]);
+            draw_row_title_sub(ctx, detail_layer, body_rect, pr5, "Frequently Used Ranking", Some("Clear all learned emoji frequency counts."), 0.0, tokens);
+            if ui_state.confirm_reset_emoji {
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(pr5.max.x - 196.0, pr5.center().y - 13.0, 74.0, 26.0), "em_rst_no", "Cancel", false, true, interactive, tokens) {
+                    ui_state.confirm_reset_emoji = false;
+                }
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(pr5.max.x - 114.0, pr5.center().y - 13.0, 100.0, 26.0), "em_rst_yes", "Confirm Reset", true, true, interactive, tokens) {
+                    ui_state.confirm_reset_emoji = false;
+                    action = SettingsAction::ResetEmojiUsage;
+                }
+            } else if draw_pill_button(ctx, detail_layer, body_rect, rect(pr5.max.x - 94.0, pr5.center().y - 13.0, 80.0, 26.0), "em_rst_btn", "Reset...", true, true, interactive, tokens) {
+                ui_state.confirm_reset_emoji = true;
+            }
+            y = p_card.max.y + 18.0;
+
+            // Commands section
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Commands", tokens);
+            let em_cmd = rect(content_x, y, content_w, ROW_H);
+            draw_card_bg(ctx, detail_layer, body_rect, em_cmd, tokens);
+            let res = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, em_cmd,
+                "cmd:SearchEmoji", "Search Emoji & Symbols", Some("nucleo:SearchEmoji"),
+                gpu_icons.get("nucleo:SearchEmoji").copied(), Icon::Star,
+                None, settings, ui_state, interactive && en, blink, tokens, 0,
+            );
+            if res.hotkey_changed {
+                action = SettingsAction::Changed { chrome_changed: false, hotkey_changed: true, launch_login_changed: false, clipboard_changed: false, indexer_changed: false, apps_changed: false };
+            } else if res.changed {
+                action = SettingsAction::simple_changed();
+            }
+            y = em_cmd.max.y + 24.0;
+        }
+
+        // ==================== RAYCAST EXTENSION: SNIPPETS ====================
+        SettingsTab::Snippets => {
+            y = draw_extension_hero(
+                ctx, detail_layer, body_rect, content_x, y, content_w,
+                gpu_icons.get("set_icon:Snippets").copied(), Icon::Pencil,
+                "Snippets", "Reuse saved text templates from Root Search or Clipboard History.",
+                tokens,
+            );
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "New Snippet", tokens);
+            let add_card = rect(content_x, y, content_w, 92.0);
+            draw_card_bg(ctx, detail_layer, body_rect, add_card, tokens);
+            let n_r = rect(content_x + 12.0, y + 10.0, 240.0, 30.0);
+            let kw_r = rect(n_r.max.x + 8.0, y + 10.0, content_w - 240.0 - 102.0, 30.0);
+            let add_r = rect(kw_r.max.x + 8.0, y + 10.0, 62.0, 30.0);
+            let c_r = rect(content_x + 12.0, y + 48.0, content_w - 24.0, 32.0);
+            draw_text_input_box(ctx, detail_layer, body_rect, n_r, "sn_new_name", "Snippet Name", &ui_state.new_sn_name, ui_state.focus == SettingsFocus::NewSnippetName, blink, interactive, tokens, || ui_state.focus = SettingsFocus::NewSnippetName);
+            draw_text_input_box(ctx, detail_layer, body_rect, kw_r, "sn_new_kw", "Keyword (e.g. !sig)", &ui_state.new_sn_kw, ui_state.focus == SettingsFocus::NewSnippetKeyword, blink, interactive, tokens, || ui_state.focus = SettingsFocus::NewSnippetKeyword);
+            draw_text_input_box(ctx, detail_layer, body_rect, c_r, "sn_new_body", "Template text content...", &ui_state.new_sn_content, ui_state.focus == SettingsFocus::NewSnippetContent, blink, interactive, tokens, || ui_state.focus = SettingsFocus::NewSnippetContent);
+            let can_add = !ui_state.new_sn_name.trim().is_empty() && !ui_state.new_sn_content.trim().is_empty();
+            if draw_pill_button(ctx, detail_layer, body_rect, add_r, "sn_add_btn", "Add", false, can_add, interactive, tokens) {
+                settings.snippets.push(SnippetEntry {
+                    name: ui_state.new_sn_name.trim().to_string(),
+                    keyword: ui_state.new_sn_kw.trim().to_string(),
+                    content: ui_state.new_sn_content.trim().to_string(),
+                });
+                ui_state.new_sn_name.clear();
+                ui_state.new_sn_kw.clear();
+                ui_state.new_sn_content.clear();
+                action = SettingsAction::simple_changed();
+            }
+            y = add_card.max.y + 18.0;
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Library", tokens);
+            let n = settings.snippets.len();
+            let lib_card = rect(content_x, y, content_w, (n.max(1) as f32) * 52.0);
+            draw_card_bg(ctx, detail_layer, body_rect, lib_card, tokens);
+            if n == 0 {
+                let el = ctx.text.layout("No snippets yet. Create one above or use Ctrl+S in Clipboard History.", &TextStyle::new(13.0).weight(Weight::Medium));
+                ctx.painter(detail_layer, body_rect).text(vec2(content_x + 14.0, y + 18.0), &el, tokens.text_tertiary());
+                y += 52.0;
+            } else {
+                let mut rm_idx = None;
+                for (i, sn) in settings.snippets.iter().enumerate() {
+                    let rr = rect(content_x, y, content_w, 52.0);
+                    if i > 0 {
+                        draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                    }
+                    let sub = if sn.keyword.is_empty() {
+                        truncate_str(&sn.content, 52)
+                    } else {
+                        format!("{} · {}", sn.keyword, truncate_str(&sn.content, 40))
+                    };
+                    draw_row_title_sub(ctx, detail_layer, body_rect, rr, &sn.name, Some(&sub), 0.0, tokens);
+                    let del_r = rect(rr.max.x - 38.0, rr.center().y - 12.0, 24.0, 24.0);
+                    let d_resp = ctx.interact(Id::new(("sn_del", i)), del_r, body_rect, detail_layer, Sense::Click);
+                    if d_resp.hovered && interactive {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    if d_resp.clicked && interactive {
+                        rm_idx = Some(i);
+                    }
+                    let mut p = ctx.painter(detail_layer, body_rect);
+                    if d_resp.hovered && interactive {
+                        p.fill(del_r, Corner::Radius(6.0), tokens.row_hover());
+                    }
+                    p.icon(del_r.center(), 14.0, Icon::Trash, if d_resp.hovered { Color::hex(0xF87171) } else { tokens.text_secondary() });
+                    y += 52.0;
+                }
+                if let Some(i) = rm_idx {
+                    settings.snippets.remove(i);
+                    action = SettingsAction::simple_changed();
+                }
+            }
+            y += 24.0;
+        }
+
+        // ==================== BACKUP ====================
+        SettingsTab::Backup => {
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Export", tokens);
+            let exp_h = 56.0 + 114.0 + if ui_state.backup_status.is_some() { 34.0 } else { 0.0 };
+            let exp_card = rect(content_x, y, content_w, exp_h);
+            draw_card_bg(ctx, detail_layer, body_rect, exp_card, tokens);
+
+            let er1 = rect(content_x, y, content_w, 56.0);
+            let ef1 = mark_anchor("backup_export", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, er1, "Export Backup", Some("The ticked items, as one .atlas.json file."), ef1, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(er1.max.x - 102.0, er1.center().y - 13.0, 88.0, 26.0), "bk_exp_btn", "Export...", false, ui_state.backup_sel.any(), interactive, tokens) {
+                #[cfg(windows)]
+                {
+                    let flag = ui_state.dialog_open.clone();
+                    let sink = ui_state.pending_dialog_results.clone();
+                    let waker_ref = waker_slot.clone();
+                    flag.store(true, Ordering::Release);
+                    crate::platform::win32::pick_json_save_dialog("Atlas-Backup.atlas.json".into(), move |picked| {
+                        if let Some(p) = picked {
+                            sink.lock().unwrap().push(PendingDialogResult::ExportBackup(PathBuf::from(p)));
+                        }
+                        flag.store(false, Ordering::Release);
+                        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                            w.wake();
+                        }
+                    });
+                }
+            }
+            y += 56.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+
+            let col_w = (content_w - 28.0) * 0.5;
+            let checks: [(&str, Icon, bool, usize); 6] = [
+                ("Settings & Aliases", Icon::Sliders, ui_state.backup_sel.settings, 0),
+                ("Clipboard History", Icon::Copy, ui_state.backup_sel.clipboard, 1),
+                ("Snippets", Icon::Pencil, ui_state.backup_sel.snippets, 2),
+                ("Quicklinks", Icon::Link, ui_state.backup_sel.quicklinks, 3),
+                ("Emoji Pins & Keywords", Icon::Star, ui_state.backup_sel.emoji, 4),
+                ("Launcher Ranking", Icon::Grid, ui_state.backup_sel.frecency, 5),
+            ];
+            let grid_y = y + 10.0;
+            for (lbl, ic, checked, idx) in checks {
+                let col = idx % 2;
+                let row = idx / 2;
+                let cr = rect(content_x + 14.0 + col as f32 * col_w, grid_y + row as f32 * 26.0, col_w - 8.0, 24.0);
+                let resp = ctx.interact(Id::new(("bk_chk", idx)), cr, body_rect, detail_layer, Sense::Click);
+                if resp.hovered && interactive {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked && interactive {
+                    match idx {
+                        0 => ui_state.backup_sel.settings = !ui_state.backup_sel.settings,
+                        1 => ui_state.backup_sel.clipboard = !ui_state.backup_sel.clipboard,
+                        2 => ui_state.backup_sel.snippets = !ui_state.backup_sel.snippets,
+                        3 => ui_state.backup_sel.quicklinks = !ui_state.backup_sel.quicklinks,
+                        4 => ui_state.backup_sel.emoji = !ui_state.backup_sel.emoji,
+                        _ => ui_state.backup_sel.frecency = !ui_state.backup_sel.frecency,
+                    }
+                }
+                let tl = ctx.text.layout(lbl, &TextStyle::new(12.5).weight(Weight::Medium));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                let box_r = rect(cr.min.x, cr.center().y - 7.5, 15.0, 15.0);
+                p.fill(box_r, Corner::Radius(4.0), if checked { Color::hex(0x0A84FF) } else { tokens.card_fill() });
+                if !checked {
+                    p.stroke(box_r, Corner::Radius(4.0), 1.0, tokens.border());
+                } else {
+                    p.icon(box_r.center(), 10.5, Icon::Check, Color::WHITE);
+                }
+                p.icon(vec2(box_r.max.x + 14.0, cr.center().y), 13.0, ic, tokens.text_secondary());
+                p.text(vec2(box_r.max.x + 26.0, cr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+            }
+            let all_on = ui_state.backup_sel.all();
+            let toggle_txt = if all_on { "Deselect All" } else { "Select All" };
+            let tl = ctx.text.layout(toggle_txt, &TextStyle::new(11.5).weight(Weight::Medium));
+            let link_r = rect(content_x + 14.0, grid_y + 82.0, tl.size.x + 4.0, 18.0);
+            let l_resp = ctx.interact(Id::new("bk_sel_all"), link_r, body_rect, detail_layer, Sense::Click);
+            if l_resp.hovered && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if l_resp.clicked && interactive {
+                ui_state.backup_sel.set_all(!all_on);
+            }
+            ctx.painter(detail_layer, body_rect).text(link_r.min, &tl, Color::hex(0x3B82F6));
+            y += 114.0;
+
+            if let Some((ok, msg)) = &ui_state.backup_status {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                let ml = ctx.text.layout(msg, &TextStyle::new(12.0).weight(Weight::Medium));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                p.icon(vec2(content_x + 20.0, y + 17.0), 13.0, if *ok { Icon::Check } else { Icon::Info }, if *ok { Color::hex(0x34D399) } else { Color::hex(0xF59E0B) });
+                p.text(vec2(content_x + 34.0, y + 17.0 - ml.size.y * 0.5), &ml, tokens.text_secondary());
+            }
+            y = exp_card.max.y + 18.0;
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Import", tokens);
+            let imp_r = rect(content_x, y, content_w, 56.0);
+            let imf = mark_anchor("backup_import", y, ui_state);
+            draw_card_bg(ctx, detail_layer, body_rect, imp_r, tokens);
+            draw_row_title_sub(ctx, detail_layer, body_rect, imp_r, "Backup File", Some("An .atlas.json file exported from Atlas."), imf, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(imp_r.max.x - 102.0, imp_r.center().y - 13.0, 88.0, 26.0), "bk_imp_btn", "Choose...", false, true, interactive, tokens) {
+                #[cfg(windows)]
+                {
+                    let flag = ui_state.dialog_open.clone();
+                    let sink = ui_state.pending_dialog_results.clone();
+                    let waker_ref = waker_slot.clone();
+                    flag.store(true, Ordering::Release);
+                    crate::platform::win32::pick_json_open_dialog(move |picked| {
+                        if let Some(p) = picked {
+                            sink.lock().unwrap().push(PendingDialogResult::ImportBackup(PathBuf::from(p)));
+                        }
+                        flag.store(false, Ordering::Release);
+                        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                            w.wake();
+                        }
+                    });
+                }
+            }
+            y = imp_r.max.y + 18.0;
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Settings File", tokens);
+            let sf_card = rect(content_x, y, content_w, 56.0 + ROW_H + 54.0);
+            draw_card_bg(ctx, detail_layer, body_rect, sf_card, tokens);
+            let sf_path = AtlasSettings::file_path(data_dir);
+            let sf_disp = sf_path.display().to_string();
+            let sf1 = rect(content_x, y, content_w, 56.0);
+            let sff = mark_anchor("settings_file", y, ui_state);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sf1, "Local Settings JSON", Some(&truncate_str(&sf_disp, 58)), sff, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(sf1.max.x - 154.0, sf1.center().y - 13.0, 140.0, 26.0), "sf_reveal_btn", "Show in File Explorer", false, true, interactive, tokens) {
+                #[cfg(windows)]
+                crate::platform::win32::reveal_in_explorer(&sf_disp);
+            }
+            y += 56.0;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+            let sf2 = rect(content_x, y, content_w, ROW_H);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sf2, "Reload edits made directly to settings.json", None, 0.0, tokens);
+            if draw_pill_button(ctx, detail_layer, body_rect, rect(sf2.max.x - 102.0, sf2.center().y - 13.0, 88.0, 26.0), "sf_reload_btn", "Reload", false, true, interactive, tokens) {
+                action = SettingsAction::ReloadAllFromDisk;
+            }
+            y += ROW_H;
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+            let sf3 = rect(content_x, y, content_w, 54.0);
+            draw_row_title_sub(ctx, detail_layer, body_rect, sf3, "Factory Reset", Some("Restore all preferences, aliases, hotkeys, and toggles to defaults."), 0.0, tokens);
+            if ui_state.confirm_reset_defaults {
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(sf3.max.x - 196.0, sf3.center().y - 13.0, 74.0, 26.0), "sf_rst_no", "Cancel", false, true, interactive, tokens) {
+                    ui_state.confirm_reset_defaults = false;
+                }
+                if draw_pill_button(ctx, detail_layer, body_rect, rect(sf3.max.x - 114.0, sf3.center().y - 13.0, 100.0, 26.0), "sf_rst_yes", "Confirm Reset", true, true, interactive, tokens) {
+                    ui_state.confirm_reset_defaults = false;
+                    action = SettingsAction::ResetDefaults;
+                }
+            } else if draw_pill_button(ctx, detail_layer, body_rect, rect(sf3.max.x - 102.0, sf3.center().y - 13.0, 88.0, 26.0), "sf_rst_btn", "Reset...", true, true, interactive, tokens) {
+                ui_state.confirm_reset_defaults = true;
+            }
+            y = sf_card.max.y + 24.0;
+        }
+
+        // ==================== ABOUT ====================
+        SettingsTab::About => {
+            let hero_card = rect(content_x, y, content_w, 224.0);
+            draw_card_bg(ctx, detail_layer, body_rect, hero_card, tokens);
+            let cx = hero_card.center().x;
+            let badge_r = Rect::from_center_size(vec2(cx, hero_card.min.y + 54.0), vec2(68.0, 68.0));
+            let wm_style = TextStyle::new(24.0).weight(Weight::Bold);
+            let wm_a = ctx.text.layout("A", &wm_style);
+            let wm_t = ctx.text.layout("t", &wm_style);
+            let wm_las = ctx.text.layout("las", &wm_style);
+            let wm_total_w = wm_a.size.x + wm_t.size.x + wm_las.size.x;
+            let motto_l = ctx.text.layout(
+                "Map Everything Find Anything",
+                &TextStyle::new(13.0).weight(Weight::Medium),
+            );
+            let ver_s = format!("Version {} (Windows 11)", env!("CARGO_PKG_VERSION"));
+            let ver_l = ctx.text.layout(&ver_s, &TextStyle::new(12.0).weight(Weight::Medium));
+            let ver_r = Rect::from_center_size(vec2(cx, hero_card.min.y + 162.0), vec2(ver_l.size.x + 22.0, 24.0));
+            let tag_l = ctx.text.layout(
+                "Native Windows 11 command palette built in 100% Rust with Liquid Glass.",
+                &TextStyle::new(12.5).weight(Weight::Medium),
+            );
+            let brand_icon_key = if tokens.dark { "brand:icon_dark" } else { "brand:icon_light" };
+            {
+                let mut p = ctx.painter(detail_layer, body_rect);
+                if let Some(&img_id) = gpu_icons.get(brand_icon_key) {
+                    p.image(
+                        badge_r,
+                        Corner::Radius(16.0),
+                        img_id,
+                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                        Color::WHITE,
+                    );
+                    p.stroke(badge_r, Corner::Radius(16.0), 0.9, tokens.border());
+                } else {
+                    draw_duotone_icon(&mut p, badge_r, gpu_icons.get("set_icon:About").copied(), Icon::Info, tokens);
+                }
+                let wx = cx - wm_total_w * 0.5;
+                let wy = hero_card.min.y + 96.0;
+                p.text(vec2(wx, wy), &wm_a, tokens.text_primary());
+                p.text(vec2(wx + wm_a.size.x, wy), &wm_t, Color::hex(0xFF1616));
+                p.text(vec2(wx + wm_a.size.x + wm_t.size.x, wy), &wm_las, tokens.text_primary());
+                p.text(vec2(cx - motto_l.size.x * 0.5, hero_card.min.y + 126.0), &motto_l, tokens.text_secondary());
+                p.fill(ver_r, Corner::Capsule, tokens.card_fill());
+                p.stroke(ver_r, Corner::Capsule, 0.9, tokens.border());
+                p.text_centered(ver_r, &ver_l, tokens.text_secondary(), 1.0);
+                p.text(vec2(cx - tag_l.size.x * 0.5, hero_card.min.y + 186.0), &tag_l, tokens.text_tertiary());
+            }
+            y = hero_card.max.y + 18.0;
+
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Links", tokens);
+            let links = [
+                ("GitHub Repository", "github.com/JyotirmoyDas05/Atlas", Icon::Link, "https://github.com/JyotirmoyDas05/Atlas"),
+                ("Live Progress Map", "jyotirmoydas05.github.io/Atlas/progress.html", Icon::Layers, "https://jyotirmoydas05.github.io/Atlas/progress.html"),
+                ("Send Feedback", "Report bugs or request features on GitHub", Icon::Info, "feedback"),
+            ];
+            let l_card = rect(content_x, y, content_w, links.len() as f32 * ROW_H);
+            draw_card_bg(ctx, detail_layer, body_rect, l_card, tokens);
+            for (i, (title, detail, ic, target)) in links.iter().enumerate() {
+                let rr = rect(content_x, y, content_w, ROW_H);
+                if i > 0 {
+                    draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                }
+                let resp = ctx.interact(Id::new(("about_lnk", i)), rr, body_rect, detail_layer, Sense::Click);
+                if resp.hovered && interactive {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked && interactive {
+                    if *target == "feedback" {
+                        action = SettingsAction::OpenFeedback;
+                    } else {
+                        #[cfg(windows)]
+                        crate::platform::win32::open_path_or_app(target);
+                    }
+                }
+                let tl = ctx.text.layout(title, &TextStyle::new(13.0).weight(Weight::Medium));
+                let dl = ctx.text.layout(detail, &TextStyle::new(12.0).weight(Weight::Medium));
+                let mut p = ctx.painter(detail_layer, body_rect);
+                if resp.hovered && interactive {
+                    p.fill(rr, Corner::Radius(8.0), tokens.row_hover());
+                }
+                p.icon(vec2(rr.min.x + 22.0, rr.center().y), 15.0, *ic, tokens.text_secondary());
+                p.text(vec2(rr.min.x + 40.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+                p.text(vec2(rr.max.x - 32.0 - dl.size.x, rr.center().y - dl.size.y * 0.5), &dl, tokens.text_tertiary());
+                p.icon(vec2(rr.max.x - 18.0, rr.center().y), 12.0, Icon::ChevronRight, if resp.hovered { tokens.text_secondary() } else { tokens.text_tertiary() });
+                y += ROW_H;
+            }
+            y = l_card.max.y + 22.0;
+
+            let foot_l = ctx.text.layout("Atlas · Released under GNU GPL-3.0", &TextStyle::new(11.5).weight(Weight::Medium));
+            ctx.painter(detail_layer, body_rect).text(vec2(content_x + (content_w - foot_l.size.x) * 0.5, y), &foot_l, tokens.text_tertiary());
+            y += 30.0;
+        }
+    }
+
+    // Apply Search-Arrival scroll target
+    if let Some(target_y) = anchor_y_found {
+        ui_state.pending_anchor = None;
+        ui_state.detail_scroll_target = (target_y - body_rect.height() * 0.35).max(0.0);
+    }
+    if ui_state.flash_anchor.is_some() {
+        ctx.request_repaint();
+    }
+
+    // Smooth vertical scroll & overlay scrollbar
+    let total_content_h = (y + scroll) - body_rect.min.y;
+    let max_scroll = (total_content_h - body_rect.height()).max(0.0);
+    if interactive
+        && max_scroll > 0.5
+        && ctx.input.scroll.y.abs() > 0.01
+        && ctx.input.pointer.is_some_and(|pt| body_rect.contains(pt))
+    {
+        ui_state.detail_scroll_target =
+            (ui_state.detail_scroll_target - ctx.input.scroll.y).clamp(0.0, max_scroll);
+    }
+    ui_state.detail_scroll_target = ui_state.detail_scroll_target.clamp(0.0, max_scroll);
+    let sdiff = ui_state.detail_scroll_target - ui_state.detail_scroll;
+    if sdiff.abs() > 0.3 {
+        let k = 1.0 - (-ctx.dt * 24.0).exp();
+        ui_state.detail_scroll += sdiff * k;
+        ctx.request_repaint();
+    } else {
+        ui_state.detail_scroll = ui_state.detail_scroll_target;
+    }
+    if max_scroll > 1.0 {
+        let track_top = body_rect.min.y + 8.0;
+        let track_h = (body_rect.height() - 16.0).max(24.0);
+        let thumb_h = (track_h * (body_rect.height() / total_content_h)).clamp(28.0, track_h);
+        let frac = (ui_state.detail_scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track_top + (track_h - thumb_h) * frac;
+        ctx.painter(bar_layer, body_rect).fill(
+            rect(screen.max.x - 7.0, thumb_y, 3.5, thumb_h),
+            Corner::Capsule,
+            tokens.text_tertiary().fade(0.45),
+        );
+    }
+
+    // ==================== 4. DROPDOWN POPOVER OVERLAY ====================
+    if let Some(dd) = ui_state.open_dropdown
+        && dropdown_anchor.width() > 0.0
+    {
+        let opts: Vec<(&str, bool)> = match dd {
+            SettingsDropdown::PopToRoot => vec![
+                ("Immediately", settings.pop_to_root_secs == Some(0)),
+                ("After 5 seconds", settings.pop_to_root_secs == Some(5)),
+                ("After 15 seconds", settings.pop_to_root_secs == Some(15)),
+                ("After 30 seconds", settings.pop_to_root_secs == Some(30)),
+                ("After 60 seconds", settings.pop_to_root_secs == Some(60)),
+                ("After 90 seconds", settings.pop_to_root_secs == Some(90)),
+                ("Never", settings.pop_to_root_secs.is_none()),
+            ],
+            SettingsDropdown::EscapeBehavior => vec![
+                ("Navigate back or close", !settings.escape_closes_window),
+                ("Close and pop to root", settings.escape_closes_window),
+            ],
+            SettingsDropdown::Appearance => vec![
+                ("Dark Glass", settings.dark),
+                ("Light Glass", !settings.dark),
+            ],
+            SettingsDropdown::SearchSensitivity => SearchSensitivity::ALL
+                .iter()
+                .map(|&s| (s.label(), settings.search_sensitivity == s))
+                .collect(),
+            SettingsDropdown::AppHotkeyAction => AppHotkeyAction::ALL
+                .iter()
+                .map(|&a| (a.label(), settings.app_hotkey_action == a))
+                .collect(),
+            SettingsDropdown::ClipboardRetention => vec![
+                ("1 Day", settings.clipboard_retention_days == Some(1)),
+                ("1 Week", settings.clipboard_retention_days == Some(7)),
+                ("1 Month", settings.clipboard_retention_days == Some(30)),
+                ("3 Months", settings.clipboard_retention_days == Some(90)),
+                ("6 Months", settings.clipboard_retention_days == Some(180)),
+                ("1 Year", settings.clipboard_retention_days == Some(365)),
+                ("Unlimited", settings.clipboard_retention_days.is_none()),
+            ],
+            SettingsDropdown::ClipboardPrimaryAction => ClipboardDefaultAction::ALL
+                .iter()
+                .map(|&a| (a.label(), settings.clipboard_default_action == a))
+                .collect(),
+            SettingsDropdown::ClipboardSeqTimeout => vec![
+                ("1 Minute", settings.clipboard_seq_timeout_secs == Some(60)),
+                ("5 Minutes", settings.clipboard_seq_timeout_secs == Some(300)),
+                ("15 Minutes", settings.clipboard_seq_timeout_secs == Some(900)),
+                ("30 Minutes", settings.clipboard_seq_timeout_secs == Some(1800)),
+                ("1 Hour", settings.clipboard_seq_timeout_secs == Some(3600)),
+                ("Never", settings.clipboard_seq_timeout_secs.is_none()),
+            ],
+            SettingsDropdown::EmojiPrimaryAction => EmojiPrimaryAction::ALL
+                .iter()
+                .map(|&a| (a.label(), settings.emoji_primary_action == a))
+                .collect(),
+        };
+
+        let pop_layer = ctx.layer(Id::new("settings_dd_pop"), Order::Popup);
+        let row_h = 30.0;
+        let pop_w = dropdown_anchor.width().max(186.0);
+        let pop_h = opts.len() as f32 * row_h + 10.0;
+        let mut pop_y = dropdown_anchor.max.y + 4.0;
+        if pop_y + pop_h > screen.max.y - 10.0 {
+            pop_y = (dropdown_anchor.min.y - pop_h - 4.0).max(10.0);
+        }
+        let pop_x = (dropdown_anchor.max.x - pop_w).max(SIDEBAR_WIDTH + 10.0);
+        let pop_r = rect(pop_x, pop_y, pop_w, pop_h);
+
+        if popup_open_start == Some(dd)
+            && ctx.input.pressed
+            && ctx.input.pointer.is_some_and(|pt| !pop_r.contains(pt) && !dropdown_anchor.contains(pt))
+        {
+            ui_state.open_dropdown = None;
+        } else {
+            let mut g = Glass::new(pop_r, Corner::Radius(10.0), tokens.floating_glass());
+            g.darkness = if dark { 1.0 } else { 0.0 };
+            ctx.prepare_glass(Id::new("glass_set_dd"), &mut g, false);
+
+            let mut picked = None;
+            let mut row_info = Vec::with_capacity(opts.len());
+            for (i, (lbl, active)) in opts.iter().enumerate() {
+                let rr = rect(pop_r.min.x + 5.0, pop_r.min.y + 5.0 + i as f32 * row_h, pop_r.width() - 10.0, row_h);
+                let resp = ctx.interact(Id::new(("set_dd_opt", i)), rr, pop_r, pop_layer, Sense::Click);
+                if resp.hovered {
+                    ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked {
+                    picked = Some(i);
+                }
+                let tl = ctx.text.layout(lbl, &TextStyle::new(13.0).weight(Weight::Medium));
+                row_info.push((rr, tl, resp.hovered, *active));
+            }
+            {
+                let mut p = ctx.painter(pop_layer, screen);
+                p.glass(&g);
+                p.fill(pop_r, Corner::Radius(10.0), if dark { Color::rgba(0.11, 0.12, 0.13, 0.96) } else { Color::white(0.97) });
+                p.stroke(pop_r, Corner::Radius(10.0), 1.0, tokens.border());
+                for (rr, tl, hov, act) in row_info {
+                    if hov {
+                        p.fill(rr, Corner::Radius(7.0), tokens.selection());
+                    }
+                    p.text(vec2(rr.min.x + 10.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+                    if act {
+                        p.icon(vec2(rr.max.x - 14.0, rr.center().y), 12.5, Icon::Check, Color::hex(0x0A84FF));
+                    }
+                }
+            }
+            if let Some(i) = picked {
+                ui_state.open_dropdown = None;
+                match dd {
+                    SettingsDropdown::PopToRoot => {
+                        settings.pop_to_root_secs = match i {
+                            0 => Some(0), 1 => Some(5), 2 => Some(15), 3 => Some(30),
+                            4 => Some(60), 5 => Some(90), _ => None,
+                        };
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::EscapeBehavior => {
+                        settings.escape_closes_window = i == 1;
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::Appearance => {
+                        settings.dark = i == 0;
+                        action = SettingsAction::Changed {
+                            chrome_changed: true, hotkey_changed: false, launch_login_changed: false,
+                            clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                        };
+                    }
+                    SettingsDropdown::SearchSensitivity => {
+                        settings.search_sensitivity = SearchSensitivity::ALL[i.min(2)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::AppHotkeyAction => {
+                        settings.app_hotkey_action = AppHotkeyAction::ALL[i.min(1)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::ClipboardRetention => {
+                        settings.clipboard_retention_days = match i {
+                            0 => Some(1), 1 => Some(7), 2 => Some(30), 3 => Some(90),
+                            4 => Some(180), 5 => Some(365), _ => None,
+                        };
+                        action = SettingsAction::Changed {
+                            chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                            clipboard_changed: true, indexer_changed: false, apps_changed: false,
+                        };
+                    }
+                    SettingsDropdown::ClipboardPrimaryAction => {
+                        settings.clipboard_default_action = ClipboardDefaultAction::ALL[i.min(1)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::ClipboardSeqTimeout => {
+                        settings.clipboard_seq_timeout_secs = match i {
+                            0 => Some(60), 1 => Some(300), 2 => Some(900),
+                            3 => Some(1800), 4 => Some(3600), _ => None,
+                        };
+                        action = SettingsAction::Changed {
+                            chrome_changed: false, hotkey_changed: false, launch_login_changed: false,
+                            clipboard_changed: true, indexer_changed: false, apps_changed: false,
+                        };
+                    }
+                    SettingsDropdown::EmojiPrimaryAction => {
+                        settings.emoji_primary_action = EmojiPrimaryAction::ALL[i.min(1)];
+                        action = SettingsAction::simple_changed();
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== 5. RAYCAST INLINE ANCHORED HOTKEY RECORDER POPOVER ====================
+    // Compact card anchored directly above/below the target pill — ZERO full-screen dim scrim!
+    // Uses Raycast's top-down emerald green gradient on success & crimson red gradient on conflict.
+    if let Some(rec) = ui_state.hotkey_recorder.clone() {
+        let pop_layer = ctx.layer(Id::new("settings_hk_pop"), Order::Popup);
+        let pop_w = 292.0;
+        let pop_h = 136.0;
+        let gap = 8.0;
+        let mut pop_x = rec.anchor.center().x - pop_w * 0.5;
+        pop_x = pop_x.clamp(SIDEBAR_WIDTH + 12.0, screen.width() - pop_w - 12.0);
+        let mut pop_y = rec.anchor.min.y - pop_h - gap;
+        if pop_y < TOOLBAR_HEIGHT + 8.0 {
+            pop_y = (rec.anchor.max.y + gap).min(screen.height() - pop_h - 10.0);
+        }
+        let card_r = rect(pop_x, pop_y, pop_w, pop_h);
+
+        if rec_open_start
+            && ctx.input.pressed
+            && ctx.input.pointer.is_some_and(|pt| !card_r.contains(pt) && !rec.anchor.contains(pt))
+        {
+            ui_state.close_hotkey_recorder();
+        } else {
+            let mut g = Glass::new(card_r, Corner::Radius(12.0), tokens.floating_glass());
+            g.darkness = if dark { 1.0 } else { 0.0 };
+            ctx.prepare_glass(Id::new("glass_hk_rec"), &mut g, false);
+
+            let cur_bound = if rec.target_key == "__launcher__" {
+                settings.hotkey.clone()
+            } else {
+                settings.hotkey_for(&rec.target_key).to_string()
+            };
+            let mods = ctx.input.modifiers;
+            let mut held_parts: Vec<&'static str> = Vec::new();
+            if mods.ctrl || mods.command {
+                held_parts.push("Ctrl");
+            }
+            if mods.alt {
+                held_parts.push("Alt");
+            }
+            if mods.shift {
+                held_parts.push("Shift");
+            }
+
+            let footer_h = 32.0;
+            let body_r = rect(card_r.min.x, card_r.min.y, card_r.width(), card_r.height() - footer_h);
+            let footer_r = rect(card_r.min.x, card_r.max.y - footer_h, card_r.width(), footer_h);
+
+            let (top_grad, bot_grad, border_col) = match &rec.feedback {
+                HotkeyFeedback::Success(_) => (
+                    Color::rgba(0.13, 0.78, 0.42, if dark { 0.30 } else { 0.22 }),
+                    Color::rgba(0.13, 0.78, 0.42, 0.02),
+                    Color::rgba(0.22, 0.85, 0.50, 0.52),
+                ),
+                HotkeyFeedback::Conflict { .. } => (
+                    Color::rgba(0.94, 0.27, 0.27, if dark { 0.34 } else { 0.24 }),
+                    Color::rgba(0.94, 0.27, 0.27, 0.02),
+                    Color::rgba(0.97, 0.35, 0.35, 0.60),
+                ),
+                HotkeyFeedback::Idle => (
+                    Color::TRANSPARENT,
+                    Color::TRANSPARENT,
+                    if dark { Color::white(0.16) } else { tokens.border() },
+                ),
+            };
+
+            let base_bg = if dark {
+                Color::rgba(0.14, 0.15, 0.17, 0.97)
+            } else {
+                Color::rgba(0.97, 0.97, 0.99, 0.98)
+            };
+
+            // Prepare centered content based on state
+            let mut top_text: Option<(String, Color)> = None;
+            let caps: Vec<String>;
+            let mut sub_text: Option<String> = None;
+
+            if !held_parts.is_empty() && matches!(rec.feedback, HotkeyFeedback::Idle) {
+                caps = held_parts.iter().map(|s| s.to_string()).collect();
+            } else {
+                match &rec.feedback {
+                    HotkeyFeedback::Success(spec) => {
+                        top_text = Some(("Press Backspace to delete".into(), tokens.text_secondary()));
+                        caps = split_hotkey_parts(spec);
+                        sub_text = Some("or press keys to edit further".into());
+                    }
+                    HotkeyFeedback::Conflict { attempted, owner } => {
+                        top_text = Some((format!("Already used by {owner}"), Color::hex(0xF87171)));
+                        caps = split_hotkey_parts(attempted);
+                        sub_text = Some("Discard or record a new hotkey".into());
+                    }
+                    HotkeyFeedback::Idle => {
+                        if !cur_bound.is_empty() {
+                            top_text = Some(("Press Backspace to delete".into(), tokens.text_secondary()));
+                            caps = split_hotkey_parts(&cur_bound);
+                            sub_text = Some("or press keys to edit further".into());
+                        } else {
+                            // Subtle cycling Raycast examples
+                            let cycle = ((rec.opened_at.elapsed().as_secs() / 2) % 2) as usize;
+                            top_text = Some(("e.g.".into(), tokens.text_tertiary()));
+                            caps = if cycle == 0 {
+                                vec!["Ctrl".into(), "Alt".into(), "A".into()]
+                            } else {
+                                vec!["Alt".into(), "Shift".into(), "V".into()]
+                            };
+                            sub_text = Some("Single Step".into());
+                            ctx.request_repaint_after(Duration::from_millis(600));
+                        }
+                    }
+                }
+            }
+
+            let top_l = top_text
+                .as_ref()
+                .map(|(t, col)| (ctx.text.layout(t, &TextStyle::new(11.5).weight(Weight::Medium)), *col));
+            let sub_l = sub_text
+                .as_ref()
+                .map(|s| ctx.text.layout(s, &TextStyle::new(11.0).weight(Weight::Medium)));
+            let cap_style = TextStyle::new(12.0).weight(Weight::Semibold);
+            let cap_layouts: Vec<_> = caps.iter().map(|c| ctx.text.layout(c, &cap_style)).collect();
+            let tgt_l = ctx.text.layout(
+                &truncate_str(&rec.target_label, 18),
+                &TextStyle::new(11.0).weight(Weight::Medium),
+            );
+            let close_l = ctx.text.layout("Close", &TextStyle::new(10.5).weight(Weight::Medium));
+            let esc_l = ctx.text.layout("Esc", &TextStyle::new(10.0).weight(Weight::Medium));
+            let or_l = ctx.text.layout("or", &TextStyle::new(10.0).weight(Weight::Regular));
+            let ent_l = ctx.text.layout("↵", &TextStyle::new(10.5).weight(Weight::Medium));
+            let show_enter = !matches!(rec.feedback, HotkeyFeedback::Conflict { .. });
+
+            let mut p = ctx.painter(pop_layer, screen);
+            p.glass(&g);
+            p.fill(card_r, Corner::Radius(12.0), base_bg);
+            if top_grad.a > 0.001 {
+                p.gradient(body_r, Corner::Radius(12.0), top_grad, bot_grad, vec2(0.0, 1.0));
+            }
+            p.stroke(card_r, Corner::Radius(12.0), 1.1, border_col);
+
+            // Center keycaps + top/bottom hints
+            let cy = body_r.center().y;
+            if let Some((tl, col)) = &top_l {
+                p.text(vec2(body_r.center().x - tl.size.x * 0.5, body_r.min.y + 16.0), tl, *col);
+            }
+            if !cap_layouts.is_empty() {
+                let total_w: f32 = cap_layouts
+                    .iter()
+                    .map(|l| (l.size.x + 14.0).max(26.0))
+                    .sum::<f32>()
+                    + (cap_layouts.len().saturating_sub(1)) as f32 * 6.0;
+                let mut kx = body_r.center().x - total_w * 0.5;
+                let cap_h = 24.0;
+                for l in &cap_layouts {
+                    let cw = (l.size.x + 14.0).max(26.0);
+                    let kr = rect(kx, cy - cap_h * 0.5, cw, cap_h);
+                    p.fill(kr, Corner::Radius(5.5), tokens.control_surface());
+                    p.stroke(kr, Corner::Radius(5.5), 0.9, tokens.border());
+                    p.text_centered(kr, l, tokens.text_primary(), 1.0);
+                    kx += cw + 6.0;
+                }
+            }
+            if let Some(sl) = &sub_l {
+                p.text(
+                    vec2(body_r.center().x - sl.size.x * 0.5, body_r.max.y - 24.0),
+                    sl,
+                    tokens.text_tertiary(),
+                );
+            }
+
+            // Footer strip: [Target Icon + Name] ... [Close Esc or ↵]
+            p.line(
+                vec2(card_r.min.x, footer_r.min.y),
+                vec2(card_r.max.x, footer_r.min.y),
+                1.0,
+                tokens.separator(),
+            );
+            let fcy = footer_r.center().y;
+            let icon_r = Rect::from_center_size(vec2(footer_r.min.x + 18.0, fcy), vec2(15.0, 15.0));
+            let icon_id = rec.icon_key.as_deref().and_then(|k| gpu_icons.get(k).copied());
+            draw_duotone_icon(&mut p, icon_r, icon_id, Icon::Keyboard, tokens);
+            p.text(vec2(icon_r.max.x + 6.0, fcy - tgt_l.size.y * 0.5), &tgt_l, tokens.text_secondary());
+
+            let mut rx = footer_r.max.x - 10.0;
+            if show_enter {
+                let er = rect(rx - 18.0, fcy - 8.5, 18.0, 17.0);
+                p.fill(er, Corner::Radius(4.0), tokens.control_surface());
+                p.stroke(er, Corner::Radius(4.0), 0.8, tokens.border());
+                p.text_centered(er, &ent_l, tokens.text_secondary(), 1.0);
+                rx = er.min.x - 4.0 - or_l.size.x;
+                p.text(vec2(rx, fcy - or_l.size.y * 0.5), &or_l, tokens.text_tertiary());
+                rx -= 4.0;
+            }
+            let esc_w = (esc_l.size.x + 8.0).max(24.0);
+            let escr = rect(rx - esc_w, fcy - 8.5, esc_w, 17.0);
+            p.fill(escr, Corner::Radius(4.0), tokens.control_surface());
+            p.stroke(escr, Corner::Radius(4.0), 0.8, tokens.border());
+            p.text_centered(escr, &esc_l, tokens.text_secondary(), 1.0);
+            p.text(
+                vec2(escr.min.x - 5.0 - close_l.size.x, fcy - close_l.size.y * 0.5),
+                &close_l,
+                tokens.text_secondary(),
+            );
+        }
+    }
+
+    if ui_state.focus != SettingsFocus::None {
+        ctx.request_repaint_after(Duration::from_millis(530));
+    }
+
+    action
+}
+
+// ==================== REUSABLE RAYCAST & DUOTONE PRIMITIVES ====================
+
+fn draw_duotone_icon(
+    p: &mut rust_glass::Painter,
+    r: Rect,
+    img: Option<ImageId>,
+    fallback: Icon,
+    tokens: PaletteTokens,
+) {
+    if let Some(id) = img {
+        p.image(
+            r,
+            Corner::Radius(r.width() * 0.24),
+            id,
+            Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+            Color::WHITE,
+        );
+    } else {
+        p.fill(r, Corner::Radius(r.width() * 0.24), tokens.control_surface());
+        p.icon(r.center(), r.width() * 0.58, fallback, tokens.text_secondary());
+    }
+}
+
+/// Centered Raycast Extension Hero (`56×56` Duotone Icon + `22pt Bold` Title + `13pt` Subtitle).
+#[allow(clippy::too_many_arguments)]
+fn draw_extension_hero(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    x: f32,
+    y: f32,
+    w: f32,
+    icon_img: Option<ImageId>,
+    fallback: Icon,
+    title: &str,
+    subtitle: &str,
+    tokens: PaletteTokens,
+) -> f32 {
+    let cx = x + w * 0.5;
+    let icon_r = Rect::from_center_size(vec2(cx, y + 36.0), vec2(56.0, 56.0));
+    let tl = ctx.text.layout(title, &TextStyle::new(22.0).weight(Weight::Bold));
+    let sl = ctx.text.layout(subtitle, &TextStyle::new(13.0).weight(Weight::Medium));
+    let mut p = ctx.painter(layer, clip);
+    draw_duotone_icon(&mut p, icon_r, icon_img, fallback, tokens);
+    p.text(vec2(cx - tl.size.x * 0.5, icon_r.max.y + 12.0), &tl, tokens.text_primary());
+    p.text(
+        vec2(cx - sl.size.x * 0.5, icon_r.max.y + 16.0 + tl.size.y),
+        &sl,
+        tokens.text_secondary(),
+    );
+    icon_r.max.y + 16.0 + tl.size.y + sl.size.y + 24.0
+}
+
+struct CmdRowOutcome {
+    changed: bool,
+    hotkey_changed: bool,
+    toggled_expand: bool,
+}
+
+/// Raycast-style Command / Application Row:
+/// `[Icon 22x22] [Title] [> / v?]  ...  [Alias]  [Add Hotkey / Keycaps (×)]  [☑]`
+#[allow(clippy::too_many_arguments)]
+fn draw_raycast_command_row(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    item_key: &str,
+    name: &str,
+    icon_key: Option<&str>,
+    icon_img: Option<ImageId>,
+    fallback_icon: Icon,
+    expanded: Option<bool>,
+    settings: &mut AtlasSettings,
+    ui_state: &mut SettingsUiState,
+    interactive: bool,
+    blink: bool,
+    tokens: PaletteTokens,
+    salt: usize,
+) -> CmdRowOutcome {
+    let mut out = CmdRowOutcome {
+        changed: false,
+        hotkey_changed: false,
+        toggled_expand: false,
+    };
+    let enabled = settings.is_item_enabled(item_key);
+    let editing_alias = matches!(&ui_state.focus, SettingsFocus::Alias(k) if k == item_key);
+    let recording_hk = ui_state
+        .hotkey_recorder
+        .as_ref()
+        .is_some_and(|rec| rec.target_key == item_key);
+
+    // 1. Rightmost Enabled Checkbox
+    let chk_r = rect(r.max.x - 30.0, r.center().y - 8.0, 16.0, 16.0);
+    let chk_resp = ctx.interact(Id::new(("rc_chk", salt, item_key)), chk_r, clip, layer, Sense::Click);
+    if chk_resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    if chk_resp.clicked && interactive {
+        settings.set_item_enabled(item_key, !enabled);
+        out.changed = true;
+    }
+
+    // 2. Inline Hotkey Well (`124 × 24`) + Hover Trashbin Delete
+    let hk_str = settings.hotkey_for(item_key).to_string();
+    let hk_w = 124.0;
+    let hk_r = rect(chk_r.min.x - 14.0 - hk_w, r.center().y - 12.0, hk_w, 24.0);
+    let clr_r = rect(hk_r.max.x - 23.0, hk_r.center().y - 10.0, 20.0, 20.0);
+    let hk_hover_area = hk_r;
+    let pointer_in_hk = ctx.input.pointer.is_some_and(|pt| hk_hover_area.contains(pt));
+    let show_clear = !hk_str.is_empty() && (pointer_in_hk || recording_hk) && interactive;
+
+    let (clr_clicked, clr_hovered) = if show_clear {
+        let cr = ctx.interact(Id::new(("rc_hk_clr", salt, item_key)), clr_r, clip, layer, Sense::Click);
+        if cr.hovered {
+            ctx.cursor = Cursor::Pointer;
+        }
+        (cr.clicked, cr.hovered)
+    } else {
+        (false, false)
+    };
+
+    let hk_resp = ctx.interact(Id::new(("rc_hk", salt, item_key)), hk_r, clip, layer, Sense::Click);
+    if hk_resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    if clr_clicked {
+        settings.set_hotkey(item_key, "");
+        out.hotkey_changed = true;
+    } else if hk_resp.clicked && interactive {
+        ui_state.open_hotkey_recorder(
+            item_key.to_string(),
+            name.to_string(),
+            icon_key.map(str::to_string),
+            hk_r,
+        );
+    }
+
+    // 3. Inline Alias Well (`84 × 24`)
+    let alias_r = rect(hk_r.min.x - 10.0 - 84.0, r.center().y - 12.0, 84.0, 24.0);
+    let alias_resp = ctx.interact(Id::new(("rc_al", salt, item_key)), alias_r, clip, layer, Sense::Click);
+    if alias_resp.hovered && interactive {
+        ctx.cursor = Cursor::Text;
+    }
+    if alias_resp.clicked && interactive && !editing_alias {
+        if let SettingsFocus::Alias(prev_k) = ui_state.focus.clone() {
+            settings.set_alias(&prev_k, &ui_state.alias_draft);
+            out.changed = true;
+        }
+        ui_state.alias_draft = settings.alias_for(item_key).to_string();
+        ui_state.focus = SettingsFocus::Alias(item_key.to_string());
+    }
+
+    // 4. Optional Expandable Title Area (`>` / `v` accordion)
+    if expanded.is_some() {
+        let left_hit = rect(r.min.x + 8.0, r.min.y + 4.0, (alias_r.min.x - r.min.x - 14.0).max(80.0), r.height() - 8.0);
+        let exp_resp = ctx.interact(Id::new(("rc_exp", salt, item_key)), left_hit, clip, layer, Sense::Click);
+        if exp_resp.hovered && interactive {
+            ctx.cursor = Cursor::Pointer;
+        }
+        if exp_resp.clicked && interactive {
+            out.toggled_expand = true;
+        }
+    }
+
+    let alias_val = if editing_alias {
+        ui_state.alias_draft.as_str()
+    } else {
+        settings.alias_for(item_key)
+    };
+    let alias_disp = if alias_val.is_empty() { "Alias" } else { alias_val };
+    let al = ctx.text.layout(&truncate_str(alias_disp, 10), &TextStyle::new(11.5).weight(Weight::Medium));
+    let nl = ctx.text.layout(&truncate_str(name, 30), &TextStyle::new(13.0).weight(Weight::Medium));
+    let add_hk_l = if hk_str.is_empty() {
+        Some(ctx.text.layout("Add Hotkey", &TextStyle::new(11.5).weight(Weight::Medium)))
+    } else {
+        None
+    };
+    let hk_parts = if !hk_str.is_empty() {
+        split_hotkey_parts(&hk_str)
+    } else {
+        Vec::new()
+    };
+    let hk_cap_style = TextStyle::new(10.5).weight(Weight::Medium);
+    let hk_layouts: Vec<_> = hk_parts.iter().map(|s| ctx.text.layout(s, &hk_cap_style)).collect();
+
+    let mut p = ctx.painter(layer, clip);
+    let alpha = if enabled { 1.0 } else { 0.42 };
+    let ir = Rect::from_center_size(vec2(r.min.x + 24.0, r.center().y), vec2(22.0, 22.0));
+    if let Some(id) = icon_img {
+        p.image(ir, Corner::Radius(5.5), id, Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE.fade(alpha));
+    } else {
+        p.fill(ir, Corner::Radius(5.5), tokens.control_surface().fade(alpha));
+        p.icon(ir.center(), 13.0, fallback_icon, tokens.text_primary().fade(alpha));
+    }
+    let tx = ir.max.x + 10.0;
+    let ty = r.center().y - nl.size.y * 0.5;
+    p.text(vec2(tx, ty), &nl, tokens.text_primary().fade(alpha));
+    if let Some(is_open) = expanded {
+        let chev_x = tx + nl.size.x + 10.0;
+        let cy = r.center().y;
+        if is_open {
+            p.line(vec2(chev_x - 3.2, cy - 1.4), vec2(chev_x, cy + 1.8), 1.35, tokens.text_secondary());
+            p.line(vec2(chev_x, cy + 1.8), vec2(chev_x + 3.2, cy - 1.4), 1.35, tokens.text_secondary());
+        } else {
+            p.line(vec2(chev_x - 1.4, cy - 3.2), vec2(chev_x + 1.8, cy), 1.35, tokens.text_tertiary());
+            p.line(vec2(chev_x + 1.8, cy), vec2(chev_x - 1.4, cy + 3.2), 1.35, tokens.text_tertiary());
+        }
+    }
+
+    // Alias pill
+    if editing_alias || alias_resp.hovered || !alias_val.is_empty() {
+        p.fill(alias_r, Corner::Radius(6.0), tokens.card_fill());
+        p.stroke(alias_r, Corner::Radius(6.0), 0.9, if editing_alias { Color::hex(0x0A84FF) } else { tokens.border() });
+    }
+    let ax = alias_r.min.x + 8.0;
+    let ay = alias_r.center().y - al.size.y * 0.5;
+    p.text(vec2(ax, ay), &al, if alias_val.is_empty() { tokens.text_tertiary() } else { tokens.text_primary() });
+    if editing_alias && blink {
+        let cx = if alias_val.is_empty() { ax } else { (ax + al.size.x + 1.0).min(alias_r.max.x - 5.0) };
+        p.fill(rect(cx, ay + 1.0, 1.4, al.size.y - 2.0), Corner::Radius(0.7), tokens.text_primary());
+    }
+
+    // Hotkey well
+    if recording_hk || hk_resp.hovered || !hk_str.is_empty() {
+        p.fill(hk_r, Corner::Radius(6.0), if recording_hk { tokens.selection() } else { tokens.card_fill() });
+        p.stroke(hk_r, Corner::Radius(6.0), 0.9, if recording_hk { Color::hex(0x0A84FF) } else { tokens.border() });
+    }
+    if let Some(lbl) = &add_hk_l {
+        p.text(vec2(hk_r.min.x + 8.0, hk_r.center().y - lbl.size.y * 0.5), lbl, tokens.text_tertiary());
+    } else {
+        let mut kx = hk_r.min.x + 6.0;
+        for l in &hk_layouts {
+            let cw = (l.size.x + 8.0).max(18.0);
+            if kx + cw > hk_r.max.x - (if show_clear { 24.0 } else { 4.0 }) {
+                break;
+            }
+            let kr = rect(kx, hk_r.center().y - 8.0, cw, 16.0);
+            p.fill(kr, Corner::Radius(3.8), tokens.control_surface());
+            p.text_centered(kr, l, tokens.text_primary(), 1.0);
+            kx += cw + 3.0;
+        }
+        if show_clear {
+            if clr_hovered {
+                p.fill(clr_r, Corner::Radius(4.5), Color::hex(0xEF4444).fade(0.18));
+            }
+            p.icon(
+                clr_r.center(),
+                12.5,
+                Icon::Trash,
+                if clr_hovered { Color::hex(0xF87171) } else { tokens.text_secondary() },
+            );
+        }
+    }
+
+    // Enabled checkbox
+    p.fill(chk_r, Corner::Radius(4.0), if enabled { Color::hex(0x0A84FF) } else { tokens.card_fill() });
+    if !enabled {
+        p.stroke(chk_r, Corner::Radius(4.0), 1.0, tokens.border());
+    } else {
+        p.icon(chk_r.center(), 11.0, Icon::Check, Color::WHITE);
+    }
+
+    out
+}
+
+fn draw_plus_icon_btn(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    id: &str,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let resp = ctx.interact(Id::new(id), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let mut p = ctx.painter(layer, clip);
+    p.fill(r, Corner::Radius(6.0), if resp.hovered && interactive { tokens.selection() } else { tokens.control_surface() });
+    p.stroke(r, Corner::Radius(6.0), 0.9, tokens.border());
+    let c = r.center();
+    let ink = tokens.text_primary();
+    p.line(vec2(c.x - 4.5, c.y), vec2(c.x + 4.5, c.y), 1.4, ink);
+    p.line(vec2(c.x, c.y - 4.5), vec2(c.x, c.y + 4.5), 1.4, ink);
+    resp.clicked && interactive
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_removable_scope_row(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    rr: Rect,
+    id: impl std::hash::Hash,
+    label: &str,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let tl = ctx.text.layout(&truncate_str(label, 62), &TextStyle::new(12.5).weight(Weight::Medium));
+    let rm_r = rect(rr.max.x - 36.0, rr.center().y - 12.0, 24.0, 24.0);
+    let rm_resp = ctx.interact(Id::new(id), rm_r, clip, layer, Sense::Click);
+    if rm_resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let mut p = ctx.painter(layer, clip);
+    p.icon(vec2(rr.min.x + 20.0, rr.center().y), 13.5, Icon::Folder, tokens.text_secondary());
+    p.text(vec2(rr.min.x + 38.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    if rm_resp.hovered && interactive {
+        p.fill(rm_r, Corner::Radius(6.0), Color::hex(0xEF4444).fade(0.16));
+    }
+    p.icon(
+        rm_r.center(),
+        13.5,
+        Icon::Trash,
+        if rm_resp.hovered && interactive { Color::hex(0xF87171) } else { tokens.text_secondary() },
+    );
+    rm_resp.clicked && interactive
+}
+
+fn spawn_folder_picker(
+    ui_state: &mut SettingsUiState,
+    waker_slot: &Arc<Mutex<Option<Waker>>>,
+    make_res: fn(String) -> PendingDialogResult,
+) {
+    #[cfg(windows)]
+    {
+        let flag = ui_state.dialog_open.clone();
+        let sink = ui_state.pending_dialog_results.clone();
+        let waker_ref = waker_slot.clone();
+        flag.store(true, Ordering::Release);
+        crate::platform::win32::pick_folder_dialog(move |picked| {
+            if let Some(p) = picked {
+                sink.lock().unwrap().push(make_res(p));
+            }
+            flag.store(false, Ordering::Release);
+            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                w.wake();
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (ui_state, waker_slot, make_res);
+}
+
+fn toggle_set(set: &mut HashSet<String>, key: &str) {
+    if !set.remove(key) {
+        set.insert(key.to_string());
+    }
+}
+
+fn default_app_scopes_display() -> Vec<String> {
+    vec![
+        "~\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu".into(),
+        "C:\\ProgramData\\Microsoft\\Windows\\Start Menu".into(),
+    ]
+}
+
+fn split_hotkey_parts(spec: &str) -> Vec<String> {
+    spec.split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn draw_section_header(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    x: f32,
+    y: f32,
+    title: &str,
+    tokens: PaletteTokens,
+) -> f32 {
+    let l = ctx.text.layout(title, &TextStyle::new(12.5).weight(Weight::Semibold));
+    ctx.painter(layer, clip).text(vec2(x + 4.0, y), &l, tokens.text_secondary());
+    y + l.size.y + 8.0
+}
+
+fn draw_card_bg(ctx: &mut Context, layer: usize, clip: Rect, r: Rect, tokens: PaletteTokens) {
+    let mut p = ctx.painter(layer, clip);
+    p.fill(r, Corner::Radius(CARD_RADIUS), tokens.card_fill());
+    p.stroke(r, Corner::Radius(CARD_RADIUS), 1.0, tokens.border());
+}
+
+fn draw_card_sep(ctx: &mut Context, layer: usize, clip: Rect, x: f32, y: f32, w: f32, tokens: PaletteTokens) {
+    ctx.painter(layer, clip).line(vec2(x + 14.0, y), vec2(x + w - 14.0, y), 1.0, tokens.separator());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_title_sub(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    title: &str,
+    sub: Option<&str>,
+    flash: f32,
+    tokens: PaletteTokens,
+) {
+    let tl = ctx.text.layout(title, &TextStyle::new(13.0).weight(Weight::Medium));
+    let sl = sub.map(|s| ctx.text.layout(s, &TextStyle::new(11.5).weight(Weight::Regular)));
+    let mut p = ctx.painter(layer, clip);
+    let tx = r.min.x + 14.0;
+    let ty = if let Some(s) = &sl {
+        r.center().y - (tl.size.y + s.size.y + 2.0) * 0.5
+    } else {
+        r.center().y - tl.size.y * 0.5
+    };
+    if flash > 0.01 {
+        let pill = rect(tx - 6.0, ty - 2.0, tl.size.x + 12.0, tl.size.y + 4.0);
+        p.fill(pill, Corner::Capsule, Color::hex(0x0A84FF).fade(0.35 * flash));
+    }
+    p.text(vec2(tx, ty), &tl, tokens.text_primary());
+    if let Some(s) = &sl {
+        p.text(vec2(tx, ty + tl.size.y + 2.0), s, tokens.text_tertiary());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_title_sub_top(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    title: &str,
+    sub: Option<&str>,
+    flash: f32,
+    tokens: PaletteTokens,
+) {
+    let tl = ctx.text.layout(title, &TextStyle::new(13.0).weight(Weight::Medium));
+    let sl = sub.map(|s| ctx.text.layout(s, &TextStyle::new(11.5).weight(Weight::Regular)));
+    let mut p = ctx.painter(layer, clip);
+    let tx = r.min.x + 14.0;
+    let ty = r.min.y + 14.0;
+    if flash > 0.01 {
+        let pill = rect(tx - 6.0, ty - 2.0, tl.size.x + 12.0, tl.size.y + 4.0);
+        p.fill(pill, Corner::Capsule, Color::hex(0x0A84FF).fade(0.35 * flash));
+    }
+    p.text(vec2(tx, ty), &tl, tokens.text_primary());
+    if let Some(s) = &sl {
+        p.text(vec2(tx, ty + tl.size.y + 3.0), s, tokens.text_tertiary());
+    }
+}
+
+fn draw_glass_toggle(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    row_r: Rect,
+    id: impl std::hash::Hash,
+    val: &mut bool,
+    interactive: bool,
+) -> bool {
+    let scale = 0.84;
+    let tw = 60.0 * scale;
+    let th = 27.0 * scale + 4.0;
+    let tbox = rect(row_r.max.x - 14.0 - tw, row_r.center().y - th * 0.5, tw, th);
+    let prev = *val;
+    let mut tmp = *val;
+    let mut ui = Ui::new(ctx, layer, Id::new(id), tbox);
+    ui.clip = clip;
+    ui.add(Toggle::new(&mut tmp).tint(Color::hex(0x0A84FF)).scale(scale));
+    if interactive && tmp != prev {
+        *val = tmp;
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dropdown_pill(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    row_r: Rect,
+    id: &str,
+    label: &str,
+    is_open: bool,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> (Rect, bool) {
+    let tl = ctx.text.layout(label, &TextStyle::new(12.5).weight(Weight::Medium));
+    let w = (tl.size.x + 36.0).max(108.0);
+    let r = rect(row_r.max.x - 14.0 - w, row_r.center().y - 13.5, w, 27.0);
+    let resp = ctx.interact(Id::new(id), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let mut p = ctx.painter(layer, clip);
+    p.fill(
+        r,
+        Corner::Radius(7.0),
+        if is_open || (resp.hovered && interactive) {
+            tokens.selection()
+        } else {
+            tokens.control_surface()
+        },
+    );
+    p.stroke(r, Corner::Radius(7.0), 0.9, if is_open { Color::hex(0x0A84FF).fade(0.75) } else { tokens.border() });
+    p.text(vec2(r.min.x + 10.0, r.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    let cx = r.max.x - 13.0;
+    let cy = r.center().y;
+    p.line(vec2(cx - 3.0, cy - 1.2), vec2(cx, cy + 1.8), 1.3, tokens.text_secondary());
+    p.line(vec2(cx, cy + 1.8), vec2(cx + 3.0, cy - 1.2), 1.3, tokens.text_secondary());
+    (r, resp.clicked && interactive)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_button(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    id: &str,
+    label: &str,
+    destructive: bool,
+    enabled: bool,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let resp = ctx.interact(Id::new(id), r, clip, layer, Sense::Click);
+    let active = enabled && interactive;
+    if resp.hovered && active {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let tl = ctx.text.layout(label, &TextStyle::new(12.5).weight(Weight::Medium));
+    let mut p = ctx.painter(layer, clip);
+    let bg = if destructive && active && resp.hovered {
+        Color::hex(0xEF4444).fade(0.24)
+    } else if resp.hovered && active {
+        tokens.selection()
+    } else {
+        tokens.control_surface().fade(if enabled { 1.0 } else { 0.45 })
+    };
+    let ink = if !enabled {
+        tokens.text_tertiary()
+    } else if destructive {
+        Color::hex(0xF87171)
+    } else {
+        tokens.text_primary()
+    };
+    p.fill(r, Corner::Radius(7.0), bg);
+    p.stroke(r, Corner::Radius(7.0), 0.9, tokens.border().fade(if enabled { 1.0 } else { 0.45 }));
+    p.text_centered(r, &tl, ink, 1.0);
+    resp.clicked && active
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_segment(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    id: &str,
+    selected: &mut usize,
+    labels: &[&str],
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let n = labels.len().max(1);
+    let cell_w = (r.width() - 4.0) / n as f32;
+    let mut changed = false;
+    {
+        let mut p = ctx.painter(layer, clip);
+        p.fill(r, Corner::Radius(8.0), tokens.card_fill());
+        p.stroke(r, Corner::Radius(8.0), 0.9, tokens.border());
+    }
+    for (i, lbl) in labels.iter().enumerate() {
+        let cr = rect(r.min.x + 2.0 + i as f32 * cell_w, r.min.y + 2.0, cell_w, r.height() - 4.0);
+        let resp = ctx.interact(Id::new((id, i)), cr, clip, layer, Sense::Click);
+        if resp.hovered && interactive {
+            ctx.cursor = Cursor::Pointer;
+        }
+        if resp.clicked && interactive && *selected != i {
+            *selected = i;
+            changed = true;
+        }
+        let tl = ctx.text.layout(lbl, &TextStyle::new(12.0).weight(if *selected == i { Weight::Semibold } else { Weight::Medium }));
+        let mut p = ctx.painter(layer, clip);
+        if *selected == i {
+            p.fill(cr, Corner::Radius(6.0), tokens.selection());
+        } else if resp.hovered && interactive {
+            p.fill(cr, Corner::Radius(6.0), tokens.row_hover());
+        }
+        p.text_centered(cr, &tl, if *selected == i { tokens.text_primary() } else { tokens.text_secondary() }, 1.0);
+    }
+    changed
+}
+
+fn draw_shortcut_well(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    hotkey: &str,
+    recording: bool,
+    tokens: PaletteTokens,
+) {
+    let parts = split_hotkey_parts(hotkey);
+    let cap_style = TextStyle::new(11.0).weight(Weight::Medium);
+    let layouts: Vec<_> = parts.iter().map(|s| ctx.text.layout(s, &cap_style)).collect();
+    let mut p = ctx.painter(layer, clip);
+    p.fill(r, Corner::Radius(6.0), if recording { tokens.selection() } else { tokens.card_fill() });
+    p.stroke(r, Corner::Radius(6.0), 1.0, if recording { Color::hex(0x0A84FF) } else { tokens.border() });
+    let total_w: f32 = layouts.iter().map(|l| (l.size.x + 10.0).max(20.0)).sum::<f32>()
+        + if layouts.len() > 1 { (layouts.len() - 1) as f32 * 4.0 } else { 0.0 };
+    let mut x = r.center().x - total_w * 0.5;
+    for l in &layouts {
+        let cw = (l.size.x + 10.0).max(20.0);
+        let cr = rect(x, r.center().y - 8.5, cw, 17.0);
+        p.fill(cr, Corner::Radius(4.0), tokens.control_surface());
+        p.text_centered(cr, l, tokens.text_primary(), 1.0);
+        x += cw + 4.0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_window_mode_card(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    label: &str,
+    compact_preview: bool,
+    selected: bool,
+    interactive: bool,
+    tokens: PaletteTokens,
+    dark: bool,
+) -> bool {
+    let resp = ctx.interact(Id::new(("wm_card", label)), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let lbl = ctx.text.layout(label, &TextStyle::new(11.5).weight(if selected { Weight::Semibold } else { Weight::Medium }));
+    let mut p = ctx.painter(layer, clip);
+    let (top_c, bot_c) = if selected {
+        (Color::hex(0x3B82F6).fade(0.55), Color::hex(0x1E1B4B).fade(0.85))
+    } else if dark {
+        (Color::white(0.08), Color::white(0.03))
+    } else {
+        (Color::black(0.09), Color::black(0.04))
+    };
+    p.gradient(r, Corner::Radius(8.0), top_c, bot_c, vec2(0.4, 1.0));
+    p.stroke(r, Corner::Radius(8.0), if selected { 1.8 } else { 1.0 }, if selected { Color::hex(0x0A84FF) } else { tokens.border() });
+
+    if compact_preview {
+        let pill = Rect::from_center_size(r.center(), vec2(88.0, 16.0));
+        p.fill(pill, Corner::Capsule, Color::rgba(0.10, 0.11, 0.13, 0.88));
+        p.stroke(pill, Corner::Capsule, 0.8, Color::white(0.28));
+        p.fill(Rect::from_center_size(vec2(pill.min.x + 10.0, pill.center().y), vec2(5.0, 5.0)), Corner::Capsule, Color::white(0.45));
+    } else {
+        let panel = Rect::from_center_size(r.center(), vec2(88.0, 52.0));
+        p.fill(panel, Corner::Radius(7.0), Color::rgba(0.10, 0.11, 0.13, 0.90));
+        p.stroke(panel, Corner::Radius(7.0), 0.8, Color::white(0.28));
+        p.line(vec2(panel.min.x + 6.0, panel.min.y + 13.0), vec2(panel.max.x - 6.0, panel.min.y + 13.0), 0.7, Color::white(0.14));
+        for row_i in 0..3 {
+            let ry = panel.min.y + 19.0 + row_i as f32 * 9.0;
+            p.fill(rect(panel.min.x + 8.0, ry, 50.0 - row_i as f32 * 8.0, 4.0), Corner::Capsule, Color::white(if row_i == 0 { 0.45 } else { 0.18 }));
+        }
+    }
+    p.text(vec2(r.center().x - lbl.size.x * 0.5, r.max.y + 6.0), &lbl, if selected { tokens.text_primary() } else { tokens.text_secondary() });
+    resp.clicked && interactive
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_filter_bar(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    placeholder: &str,
+    ui_state: &mut SettingsUiState,
+    interactive: bool,
+    blink: bool,
+    tokens: PaletteTokens,
+) {
+    let resp = ctx.interact(Id::new("set_list_filter"), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Text;
+    }
+    if resp.clicked && interactive {
+        ui_state.focus = SettingsFocus::ListFilter;
+    }
+    let disp = if ui_state.list_filter.is_empty() { placeholder } else { &ui_state.list_filter };
+    let tl = ctx.text.layout(disp, &TextStyle::new(13.0).weight(Weight::Medium));
+    let col_alias = ctx.text.layout("Alias", &TextStyle::new(11.0).weight(Weight::Semibold));
+    let col_hk = ctx.text.layout("Hotkey", &TextStyle::new(11.0).weight(Weight::Semibold));
+    let mut p = ctx.painter(layer, clip);
+    p.icon(vec2(r.min.x + 20.0, r.center().y), 13.5, Icon::Search, tokens.text_tertiary());
+    let tx = r.min.x + 34.0;
+    let ty = r.center().y - tl.size.y * 0.5;
+    p.text(vec2(tx, ty), &tl, if ui_state.list_filter.is_empty() { tokens.text_tertiary() } else { tokens.text_primary() });
+    if ui_state.focus == SettingsFocus::ListFilter && blink {
+        let cx = if ui_state.list_filter.is_empty() { tx } else { tx + tl.size.x + 1.0 };
+        p.fill(rect(cx, ty + 1.0, 1.5, tl.size.y - 2.0), Corner::Radius(0.75), tokens.text_primary());
+    }
+    p.text(vec2(r.max.x - 254.0, r.center().y - col_alias.size.y * 0.5), &col_alias, tokens.text_tertiary());
+    p.text(vec2(r.max.x - 160.0, r.center().y - col_hk.size.y * 0.5), &col_hk, tokens.text_tertiary());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_input_box(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    id: &str,
+    placeholder: &str,
+    value: &str,
+    focused: bool,
+    blink: bool,
+    interactive: bool,
+    tokens: PaletteTokens,
+    on_focus: impl FnOnce(),
+) {
+    let resp = ctx.interact(Id::new(id), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Text;
+    }
+    if resp.clicked && interactive {
+        on_focus();
+    }
+    let disp = if value.is_empty() { placeholder } else { value };
+    let tl = ctx.text.layout(&truncate_str(disp, 48), &TextStyle::new(12.5).weight(Weight::Medium));
+    let mut p = ctx.painter(layer, clip);
+    p.fill(r, Corner::Radius(7.0), tokens.control_surface());
+    p.stroke(r, Corner::Radius(7.0), 0.9, if focused { Color::hex(0x0A84FF) } else { tokens.border() });
+    let tx = r.min.x + 9.0;
+    let ty = r.center().y - tl.size.y * 0.5;
+    p.text(vec2(tx, ty), &tl, if value.is_empty() { tokens.text_tertiary() } else { tokens.text_primary() });
+    if focused && blink {
+        let cx = if value.is_empty() { tx } else { (tx + tl.size.x + 1.0).min(r.max.x - 6.0) };
+        p.fill(rect(cx, ty + 1.0, 1.5, tl.size.y - 2.0), Corner::Radius(0.75), tokens.text_primary());
+    }
+}
+
+fn pop_to_root_label(secs: Option<u64>) -> &'static str {
+    match secs {
+        Some(0) => "Immediately",
+        Some(5) => "After 5 seconds",
+        Some(15) => "After 15 seconds",
+        Some(30) => "After 30 seconds",
+        Some(60) => "After 60 seconds",
+        Some(90) => "After 90 seconds",
+        Some(_) => "After 90 seconds",
+        None => "Never",
+    }
+}
+
+fn retention_label(days: Option<u32>) -> &'static str {
+    match days {
+        Some(1) => "1 Day",
+        Some(7) => "1 Week",
+        Some(30) => "1 Month",
+        Some(90) => "3 Months",
+        Some(180) => "6 Months",
+        Some(365) => "1 Year",
+        Some(_) => "3 Months",
+        None => "Unlimited",
+    }
+}
+
+fn seq_timeout_label(secs: Option<u64>) -> &'static str {
+    match secs {
+        Some(60) => "1 Minute",
+        Some(300) => "5 Minutes",
+        Some(900) => "15 Minutes",
+        Some(1800) => "30 Minutes",
+        Some(3600) => "1 Hour",
+        Some(_) => "5 Minutes",
+        None => "Never",
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    }
+}
+
+fn format_rem_px(v: f32) -> String {
+    if (v - v.round()).abs() < 0.001 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn format_num(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}

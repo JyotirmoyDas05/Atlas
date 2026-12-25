@@ -26,7 +26,10 @@ use crate::platform::preview_media::{MediaKind, MediaPreviewCache, PreviewMedia}
 #[cfg(windows)]
 use crate::platform::shell_icons::ShellIconCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
-use crate::services::calculator::{self, CalcResult};
+use crate::services::calculator::{
+    self, CalcConfig, CalcHistoryEntry, CalcKind, CalcLiveTag, CalcPayload, CalcResult,
+    CalcTokenKind, CalculatorHistoryStore, CurrencyRateCache, LiveDataCache,
+};
 use crate::services::clipboard::{
     ClipboardEntry, ClipboardFilter, ClipboardKind, ClipboardStore, copy_entry_to_clipboard,
     date_group_label, format_color_hex, format_color_hsl, format_color_rgb,
@@ -38,7 +41,10 @@ use crate::services::file_search::{
     FilePreviewData, FileSearchFilter, format_byte_count, split_parent_folder,
 };
 use crate::services::frecency::FrecencyStore;
-use crate::services::settings::{AtlasSettings, CornerStyle, QuicklinkEntry, SnippetEntry};
+use crate::services::settings::{
+    AppHotkeyAction, AtlasSettings, ClipboardDefaultAction, CornerStyle, EmojiPrimaryAction,
+    QuicklinkEntry, SnippetEntry,
+};
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LIST_INSET_X,
     MENU_BUTTON_SIZE, MENU_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PaletteTokens, ROW_HEIGHT,
@@ -53,6 +59,10 @@ use crate::ui::feedback::{
     handle_feedback_keyboard,
 };
 use crate::ui::nucleo_icons;
+use crate::ui::settings_view::{
+    SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsAction, SettingsTab, SettingsUiState,
+    draw_settings_window, handle_settings_keyboard,
+};
 
 const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Regular.otf");
 const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
@@ -64,6 +74,7 @@ enum PaletteMode {
     Root,
     FileSearch,
     ClipboardHistory,
+    CalculatorHistory,
     EmojiPicker,
     Settings,
     SendFeedback,
@@ -72,9 +83,11 @@ enum PaletteMode {
 #[derive(Clone)]
 enum PaletteItemKind {
     Calculator(CalcResult),
+    CalcHistory(CalcHistoryEntry),
     App(AppEntry),
     Command(BuiltinCommand),
     Quicklink(QuicklinkEntry),
+    Snippet(SnippetEntry),
     File(SearchHit),
     Clipboard(ClipboardEntry),
 }
@@ -84,6 +97,8 @@ struct PaletteItem {
     id: String,
     title: String,
     subtitle: String,
+    alias: Option<String>,
+    hotkey: Option<String>,
     kind_label: String,
     fallback_icon: Icon,
     tint_index: usize,
@@ -111,6 +126,11 @@ struct ContextAction {
 enum ActionEffect {
     RunPrimary,
     CopyText(String),
+    PutCalcInSearchBar(String),
+    PasteCalcAnswer(String),
+    RefreshCalcLive(CalcLiveTag),
+    DeleteCalcHistory(u64),
+    ClearCalcHistory,
     CopyFile(String),
     RevealInExplorer(String),
     OpenInTerminal(String),
@@ -166,6 +186,7 @@ enum ActionEffect {
     DeleteClipboard(u64),
     ClearUnpinnedClipboard,
     OpenMode(PaletteMode),
+    OpenSettingsTab(SettingsTab),
     ToggleCompactMode,
     ToggleTheme,
     ToggleCornerStyle,
@@ -193,6 +214,7 @@ const FILTER_POPUP_KEY: &str = "atlas_file_filter_popup";
 const CLIP_FILTER_POPUP_KEY: &str = "atlas_clip_filter_popup";
 const EMOJI_FILTER_POPUP_KEY: &str = "atlas_emoji_filter_popup";
 const MEDIA_OVERFLOW_POPUP_KEY: &str = "atlas_media_overflow_popup";
+const CALC_CARD_HEIGHT: f32 = 108.0;
 
 pub struct AtlasApp {
     data_dir: PathBuf,
@@ -221,6 +243,9 @@ pub struct AtlasApp {
     apps: Arc<Mutex<Vec<AppEntry>>>,
     commands: Vec<BuiltinCommand>,
     clipboard: ClipboardStore,
+    calc_history: CalculatorHistoryStore,
+    calc_rates: CurrencyRateCache,
+    calc_live: LiveDataCache,
     #[cfg(windows)]
     shell_icons: ShellIconCache,
     toggle_requested: Arc<AtomicBool>,
@@ -240,6 +265,11 @@ pub struct AtlasApp {
     feedback_state: FeedbackState,
     feedback_return_mode: PaletteMode,
     was_file_dialog_open: bool,
+
+    // Tinycast-ratio Settings window state & Pop-to-Root timestamp
+    settings_ui: SettingsUiState,
+    was_settings_dialog_open: bool,
+    hidden_at: Option<Instant>,
 
     // Emoji & Symbols Picker state + native Windows DirectWrite color emoji cache
     emoji_store: EmojiStore,
@@ -294,6 +324,9 @@ impl AtlasApp {
         let media_cache = MediaPreviewCache::new(waker_slot.clone());
         let feedback_state = FeedbackState::load_draft(&data_dir);
         let emoji_store = EmojiStore::load(&data_dir);
+        let calc_history = CalculatorHistoryStore::load(&data_dir);
+        let calc_rates = CurrencyRateCache::load(&data_dir);
+        let calc_live = LiveDataCache::new();
         #[cfg(windows)]
         let emoji_raster = {
             let slot = waker_slot.clone();
@@ -302,6 +335,11 @@ impl AtlasApp {
                     w.wake();
                 }
             }))
+        };
+        let emoji_state = EmojiPickerState {
+            cols: settings.emoji_columns.clamp(6, 10) as usize,
+            smart_enabled: settings.emoji_smart_search,
+            ..Default::default()
         };
         Self {
             data_dir,
@@ -326,6 +364,9 @@ impl AtlasApp {
             apps,
             commands: builtin_commands(),
             clipboard,
+            calc_history,
+            calc_rates,
+            calc_live,
             #[cfg(windows)]
             shell_icons,
             toggle_requested,
@@ -342,8 +383,11 @@ impl AtlasApp {
             feedback_state,
             feedback_return_mode: PaletteMode::Root,
             was_file_dialog_open: false,
+            settings_ui: SettingsUiState::default(),
+            was_settings_dialog_open: false,
+            hidden_at: None,
             emoji_store,
-            emoji_state: EmojiPickerState::default(),
+            emoji_state,
             #[cfg(windows)]
             emoji_raster,
             gpu_emojis: HashMap::new(),
@@ -378,7 +422,9 @@ impl AtlasApp {
     }
 
     fn sync_window_height(&mut self, ctx: &mut Context) {
-        let (want_w, want_h) = if self.mode == PaletteMode::SendFeedback {
+        let (want_w, want_h) = if self.mode == PaletteMode::Settings {
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT)
+        } else if self.mode == PaletteMode::SendFeedback {
             (FEEDBACK_WIDTH, FEEDBACK_HEIGHT)
         } else if self.is_compact_active() {
             (PANEL_WIDTH, COMPACT_HEIGHT)
@@ -393,6 +439,11 @@ impl AtlasApp {
             ctx.resize_window(want_w, want_h);
             self.pending_chrome_sync = true;
         }
+    }
+
+    fn open_settings_tab(&mut self, tab: SettingsTab, ctx: &mut Context) {
+        self.settings_ui.select_tab(tab, None);
+        self.switch_mode(PaletteMode::Settings, ctx);
     }
 
     fn expand_from_compact(&mut self, ctx: &mut Context) {
@@ -458,6 +509,9 @@ impl AtlasApp {
 
     fn switch_mode(&mut self, mode: PaletteMode, ctx: &mut Context) {
         self.stop_media(ctx);
+        if mode != PaletteMode::Settings {
+            self.settings_ui.close_hotkey_recorder();
+        }
         self.mode = mode;
         if mode == PaletteMode::EmojiPicker {
             self.emoji_state.reset_view();
@@ -589,6 +643,27 @@ impl AtlasApp {
         None
     }
 
+    fn calc_config(&self) -> CalcConfig {
+        CalcConfig {
+            color_conversion: self.settings.calc_color_conversion,
+            weather_enabled: self.settings.calc_weather_enabled,
+            stocks_enabled: self.settings.calc_stocks_enabled,
+            rem_base_px: self.settings.calc_rem_base_px,
+        }
+    }
+
+    fn record_selected_calc(&mut self) {
+        if let Some(PaletteItem {
+            kind: PaletteItemKind::Calculator(calc),
+            ..
+        }) = self.items.get(self.selected)
+            && calc.is_actionable()
+        {
+            let calc = calc.clone();
+            self.calc_history.record(&calc);
+        }
+    }
+
     fn rebuild_results(&mut self) {
         if matches!(
             self.mode,
@@ -601,11 +676,32 @@ impl AtlasApp {
         } else {
             0
         };
+        let calc_hist_gen = if self.mode == PaletteMode::CalculatorHistory {
+            self.calc_history.generation()
+        } else {
+            0
+        };
+        let calc_rates_gen = self.calc_rates.generation();
+        let calc_live_gen = self.calc_live.generation();
         let app_count = self.apps.lock().unwrap().len();
         let idx_gen = atlas_indexer::status().generation;
         let key = format!(
-            "{:?}|{:?}|{:?}|{}|{}|{}|{}",
-            self.mode, self.file_filter, self.clip_filter, self.query, app_count, idx_gen, clip_gen
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.mode,
+            self.file_filter,
+            self.clip_filter,
+            self.query,
+            app_count,
+            idx_gen,
+            clip_gen,
+            calc_hist_gen,
+            calc_rates_gen,
+            calc_live_gen,
+            self.settings.enabled_calculator,
+            self.settings.calc_color_conversion,
+            self.settings.calc_weather_enabled,
+            self.settings.calc_stocks_enabled,
+            self.settings.calc_rem_base_px.to_bits(),
         );
         if key == self.last_query_key {
             return;
@@ -618,122 +714,213 @@ impl AtlasApp {
 
         match self.mode {
             PaletteMode::Root => {
-                if let Some(calc) = calculator::evaluate(q) {
+                let min_score = self.settings.search_sensitivity.min_fuzzy_score();
+                if self.settings.enabled_calculator
+                    && let Some(calc) =
+                        calculator::evaluate(q, &self.calc_config(), &self.calc_rates, &self.calc_live)
+                {
                     let idx = self.items.len();
                     self.items.push(PaletteItem {
                         id: "calc".into(),
-                        title: calc.formatted.clone(),
+                        title: calc.display_text().to_string(),
                         subtitle: calc.expression.clone(),
-                        kind_label: calc.detail.clone(),
+                        alias: None,
+                        hotkey: None,
+                        kind_label: calc.target_badge.clone().unwrap_or_default(),
                         fallback_icon: Icon::Sliders,
                         tint_index: 5,
-                        native_icon_key: None,
+                        native_icon_key: Some("nucleo:CalculatorHistory".into()),
                         kind: PaletteItemKind::Calculator(calc),
                     });
+                    self.rows.push(RowEntry::Section("Calculator".into()));
                     self.rows.push(RowEntry::Item(idx));
                 }
 
-                // Applications ranked by fuzzy score + default priority + persisted frecency
-                let apps_guard = self.apps.lock().unwrap();
-                let mut matched_apps: Vec<(i32, AppEntry)> = apps_guard
-                    .iter()
-                    .filter_map(|a| {
-                        let base = fuzzy_score(q, &a.name)?;
-                        let frec = self.frecency.bonus(&a.icon_key);
-                        let score = if q.is_empty() {
-                            a.priority + frec
+                // Collect Applications & Built-in Commands first so exact alias matches always rank #1
+                let mut matched_apps: Vec<(i32, AppEntry)> = Vec::new();
+                if self.settings.enabled_apps && (!q.is_empty() || self.settings.show_suggestions) {
+                    let apps_guard = self.apps.lock().unwrap();
+                    matched_apps = apps_guard
+                        .iter()
+                        .filter(|a| self.settings.is_item_enabled(&a.icon_key))
+                        .filter_map(|a| {
+                            let alias = self.settings.alias_for(&a.icon_key);
+                            let alias_score = if !q.is_empty() && !alias.is_empty() {
+                                if alias.eq_ignore_ascii_case(q) {
+                                    Some(2500)
+                                } else if alias.to_ascii_lowercase().starts_with(&q.to_ascii_lowercase()) {
+                                    Some(1800)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let name_score = fuzzy_score(q, &a.name)
+                                .filter(|&s| q.is_empty() || s >= min_score);
+                            let base = alias_score.max(name_score)?;
+                            let frec = self.frecency.bonus(&a.icon_key);
+                            let score = if q.is_empty() {
+                                a.priority + frec
+                            } else {
+                                base + a.priority / 4 + frec / 2
+                            };
+                            Some((score, a.clone()))
+                        })
+                        .collect();
+                    drop(apps_guard);
+                    matched_apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+                }
+
+                let mut matched_cmds: Vec<(i32, BuiltinCommand)> = Vec::new();
+                if self.settings.enabled_commands && (!q.is_empty() || self.settings.show_suggestions) {
+                    matched_cmds = self
+                        .commands
+                        .iter()
+                        .filter(|c| match c.id {
+                            BuiltinCommandId::ClipboardHistory
+                            | BuiltinCommandId::PasteSequentially
+                            | BuiltinCommandId::ResetPasteSequence => self.settings.enabled_clipboard,
+                            BuiltinCommandId::CalculatorHistory => self.settings.enabled_calculator,
+                            BuiltinCommandId::SearchFiles => self.settings.enabled_file_search,
+                            BuiltinCommandId::SearchEmoji => self.settings.enabled_emoji,
+                            _ => true,
+                        })
+                        .filter(|c| {
+                            let key = format!("cmd:{:?}", c.id);
+                            c.id == BuiltinCommandId::AtlasSettings
+                                || self.settings.is_item_enabled(&key)
+                        })
+                        .filter_map(|c| {
+                            let key = format!("cmd:{:?}", c.id);
+                            let alias = self.settings.alias_for(&key);
+                            let alias_score = if !q.is_empty() && !alias.is_empty() {
+                                if alias.eq_ignore_ascii_case(q) {
+                                    Some(2500)
+                                } else if alias.to_ascii_lowercase().starts_with(&q.to_ascii_lowercase()) {
+                                    Some(1800)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let s1 = fuzzy_score(q, c.title)
+                                .filter(|&s| q.is_empty() || s >= min_score);
+                            let s2 = fuzzy_score(q, c.keywords)
+                                .map(|s| s - 80)
+                                .filter(|&s| q.is_empty() || s >= min_score);
+                            let base = alias_score.max(s1.max(s2))?;
+                            let frec = self.frecency.bonus(&key);
+                            Some((base + frec / 2, c.clone()))
+                        })
+                        .collect();
+                    if !q.is_empty() {
+                        matched_cmds.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    }
+                }
+
+                let app_top = matched_apps.first().map(|(s, _)| *s).unwrap_or(0);
+                let cmd_top = matched_cmds.first().map(|(s, _)| *s).unwrap_or(0);
+                let cmds_first = !q.is_empty() && cmd_top >= 2400 && app_top < 2400;
+
+                let push_apps = |items: &mut Vec<PaletteItem>,
+                                 rows: &mut Vec<RowEntry>,
+                                 settings: &AtlasSettings,
+                                 apps: Vec<(i32, AppEntry)>| {
+                    let app_limit = if q.is_empty() { 7 } else { 14 };
+                    if !apps.is_empty() {
+                        rows.push(RowEntry::Section(if q.is_empty() {
+                            "Favorites".into()
                         } else {
-                            base + a.priority / 4 + frec / 2
-                        };
-                        Some((score, a.clone()))
-                    })
-                    .collect();
-                drop(apps_guard);
-
-                matched_apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-
-                let app_limit = if q.is_empty() { 7 } else { 14 };
-                if !matched_apps.is_empty() {
-                    self.rows.push(RowEntry::Section(if q.is_empty() {
-                        "Favorites".into()
-                    } else {
-                        "Applications".into()
-                    }));
-                    for (_, app) in matched_apps.into_iter().take(app_limit) {
-                        let idx = self.items.len();
-                        let icon_key = app.icon_key.clone();
-                        self.items.push(PaletteItem {
-                            id: format!("app:{}", app.launch_target),
-                            title: app.name.clone(),
-                            subtitle: String::new(),
-                            kind_label: app.category.clone(),
-                            fallback_icon: Icon::Window,
-                            tint_index: 0,
-                            native_icon_key: Some(icon_key),
-                            kind: PaletteItemKind::App(app),
-                        });
-                        self.rows.push(RowEntry::Item(idx));
+                            "Applications".into()
+                        }));
+                        for (_, app) in apps.into_iter().take(app_limit) {
+                            let idx = items.len();
+                            let icon_key = app.icon_key.clone();
+                            let al = settings.alias_for(&icon_key);
+                            let hk = settings.hotkey_for(&icon_key);
+                            items.push(PaletteItem {
+                                id: format!("app:{}", app.launch_target),
+                                title: app.name.clone(),
+                                subtitle: String::new(),
+                                alias: (!al.is_empty()).then(|| al.to_string()),
+                                hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                                kind_label: app.category.clone(),
+                                fallback_icon: Icon::Window,
+                                tint_index: 0,
+                                native_icon_key: Some(icon_key),
+                                kind: PaletteItemKind::App(app),
+                            });
+                            rows.push(RowEntry::Item(idx));
+                        }
                     }
-                }
-
-                // Built-in Commands with frecency boost
-                let mut matched_cmds: Vec<(i32, &BuiltinCommand)> = self
-                    .commands
-                    .iter()
-                    .filter_map(|c| {
-                        let s1 = fuzzy_score(q, c.title);
-                        let s2 = fuzzy_score(q, c.keywords).map(|s| s - 80);
-                        let base = s1.max(s2)?;
-                        let frec = self.frecency.bonus(&format!("cmd:{:?}", c.id));
-                        Some((base + frec / 2, c))
-                    })
-                    .collect();
-                if !q.is_empty() {
-                    matched_cmds.sort_by_key(|b| std::cmp::Reverse(b.0));
-                }
-                if !matched_cmds.is_empty() {
-                    self.rows.push(RowEntry::Section(if q.is_empty() {
-                        "Suggestions".into()
-                    } else {
-                        "Commands".into()
-                    }));
-                    for (_, cmd) in matched_cmds {
-                        let idx = self.items.len();
-                        self.items.push(PaletteItem {
-                            id: format!("cmd:{:?}", cmd.id),
-                            title: cmd.title.into(),
-                            subtitle: String::new(),
-                            kind_label: cmd.kind_label.into(),
-                            fallback_icon: cmd.icon,
-                            tint_index: cmd.tint_index,
-                            native_icon_key: Some(format!("nucleo:{:?}", cmd.id)),
-                            kind: PaletteItemKind::Command(cmd.clone()),
-                        });
-                        self.rows.push(RowEntry::Item(idx));
+                };
+                let push_cmds = |items: &mut Vec<PaletteItem>,
+                                 rows: &mut Vec<RowEntry>,
+                                 settings: &AtlasSettings,
+                                 cmds: Vec<(i32, BuiltinCommand)>| {
+                    if !cmds.is_empty() {
+                        rows.push(RowEntry::Section(if q.is_empty() {
+                            "Suggestions".into()
+                        } else {
+                            "Commands".into()
+                        }));
+                        for (_, cmd) in cmds {
+                            let idx = items.len();
+                            let key = format!("cmd:{:?}", cmd.id);
+                            let al = settings.alias_for(&key);
+                            let hk = settings.hotkey_for(&key);
+                            items.push(PaletteItem {
+                                id: key,
+                                title: cmd.title.into(),
+                                subtitle: "Atlas".into(),
+                                alias: (!al.is_empty()).then(|| al.to_string()),
+                                hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                                kind_label: cmd.kind_label.into(),
+                                fallback_icon: cmd.icon,
+                                tint_index: cmd.tint_index,
+                                native_icon_key: Some(format!("nucleo:{:?}", cmd.id)),
+                                kind: PaletteItemKind::Command(cmd),
+                            });
+                            rows.push(RowEntry::Item(idx));
+                        }
                     }
+                };
+
+                if cmds_first {
+                    push_cmds(&mut self.items, &mut self.rows, &self.settings, matched_cmds);
+                    push_apps(&mut self.items, &mut self.rows, &self.settings, matched_apps);
+                } else {
+                    push_apps(&mut self.items, &mut self.rows, &self.settings, matched_apps);
+                    push_cmds(&mut self.items, &mut self.rows, &self.settings, matched_cmds);
                 }
 
-                // Saved Quicklinks (matching query)
-                if !self.settings.quicklinks.is_empty() {
+                // Saved Quicklinks (matching query or alias)
+                if self.settings.enabled_quicklinks && !self.settings.quicklinks.is_empty() && !q.is_empty() {
                     let matched_ql: Vec<QuicklinkEntry> = self
                         .settings
                         .quicklinks
                         .iter()
                         .filter(|ql| {
-                            q.is_empty()
-                                || fuzzy_score(q, &ql.name).is_some()
-                                || fuzzy_score(q, &ql.target).is_some()
+                            (!ql.alias.is_empty() && ql.alias.eq_ignore_ascii_case(q))
+                                || fuzzy_score(q, &ql.name).is_some_and(|s| s >= min_score)
+                                || fuzzy_score(q, &ql.target).is_some_and(|s| s >= min_score)
+                                || (!ql.alias.is_empty() && fuzzy_score(q, &ql.alias).is_some())
                         })
                         .cloned()
                         .collect();
-                    if !matched_ql.is_empty() && !q.is_empty() {
+                    if !matched_ql.is_empty() {
                         self.rows.push(RowEntry::Section("Quicklinks".into()));
                         for ql in matched_ql {
                             let idx = self.items.len();
+                            let al = (!ql.alias.is_empty()).then(|| ql.alias.clone());
                             self.items.push(PaletteItem {
                                 id: format!("ql:{}", ql.target),
                                 title: ql.name.clone(),
                                 subtitle: shorten_path(&ql.target),
+                                alias: al,
+                                hotkey: None,
                                 kind_label: "Quicklink".into(),
                                 fallback_icon: Icon::Link,
                                 tint_index: 4,
@@ -745,9 +932,55 @@ impl AtlasApp {
                     }
                 }
 
+                // Saved Snippets (matching keyword, name, or body)
+                if self.settings.enabled_snippets && !self.settings.snippets.is_empty() && !q.is_empty() {
+                    let matched_sn: Vec<SnippetEntry> = self
+                        .settings
+                        .snippets
+                        .iter()
+                        .filter(|sn| {
+                            (!sn.keyword.is_empty() && sn.keyword.eq_ignore_ascii_case(q))
+                                || (!sn.keyword.is_empty() && fuzzy_score(q, &sn.keyword).is_some())
+                                || fuzzy_score(q, &sn.name).is_some_and(|s| s >= min_score)
+                                || fuzzy_score(q, &sn.content).is_some_and(|s| s >= min_score + 60)
+                        })
+                        .cloned()
+                        .collect();
+                    if !matched_sn.is_empty() {
+                        self.rows.push(RowEntry::Section("Snippets".into()));
+                        for sn in matched_sn {
+                            let idx = self.items.len();
+                            let kw = (!sn.keyword.is_empty()).then(|| sn.keyword.clone());
+                            let preview = truncate_chars(&sn.content.replace('\n', " "), 36);
+                            self.items.push(PaletteItem {
+                                id: format!("sn:{}", sn.name),
+                                title: sn.name.clone(),
+                                subtitle: preview,
+                                alias: kw,
+                                hotkey: None,
+                                kind_label: "Snippet".into(),
+                                fallback_icon: Icon::Pencil,
+                                tint_index: 6,
+                                native_icon_key: None,
+                                kind: PaletteItemKind::Snippet(sn),
+                            });
+                            self.rows.push(RowEntry::Item(idx));
+                        }
+                    }
+                }
+
                 // Inline NTFS File Search hits
-                if q.len() >= 2 {
-                    let hits = atlas_indexer::search(q, 10);
+                if self.settings.enabled_file_search && self.settings.include_files_in_root && q.len() >= 2 {
+                    let hits: Vec<SearchHit> = atlas_indexer::search(q, 24)
+                        .into_iter()
+                        .filter(|h| {
+                            (self.settings.show_hidden_files || !h.title.starts_with('.'))
+                                && !self.settings.excluded_paths.iter().any(|ex| {
+                                    h.path.to_ascii_lowercase().starts_with(&ex.to_ascii_lowercase())
+                                })
+                        })
+                        .take(10)
+                        .collect();
                     if !hits.is_empty() {
                         self.rows.push(RowEntry::Section("Files".into()));
                         for hit in hits {
@@ -760,6 +993,8 @@ impl AtlasApp {
                                 id: format!("file:{}", hit.path),
                                 title: hit.title.clone(),
                                 subtitle: shorten_path(&hit.path),
+                                alias: None,
+                                hotkey: None,
                                 kind_label: if hit.is_dir { "Folder" } else { "File" }.into(),
                                 fallback_icon: if hit.is_dir { Icon::Folder } else { Icon::Layers },
                                 tint_index: if hit.is_dir { 4 } else { 7 },
@@ -829,6 +1064,8 @@ impl AtlasApp {
                             id: format!("file:{}", hit.path),
                             title: hit.title.clone(),
                             subtitle: shorten_path(&hit.path),
+                            alias: None,
+                            hotkey: None,
                             kind_label: if hit.is_dir { "Folder" } else { "File" }.into(),
                             fallback_icon: if hit.is_dir { Icon::Folder } else { Icon::Layers },
                             tint_index: if hit.is_dir { 4 } else { 7 },
@@ -891,11 +1128,59 @@ impl AtlasApp {
                             id: format!("clip:{}", entry.id),
                             title: display_title,
                             subtitle: String::new(),
+                            alias: None,
+                            hotkey: None,
                             kind_label,
                             fallback_icon,
                             tint_index: if entry.pinned { 6 } else { 2 },
                             native_icon_key,
                             kind: PaletteItemKind::Clipboard(entry),
+                        });
+                        self.rows.push(RowEntry::Item(idx));
+                    }
+                }
+            }
+            PaletteMode::CalculatorHistory => {
+                if let Some(calc) =
+                    calculator::evaluate(q, &self.calc_config(), &self.calc_rates, &self.calc_live)
+                {
+                    let idx = self.items.len();
+                    self.items.push(PaletteItem {
+                        id: "calc".into(),
+                        title: calc.display_text().to_string(),
+                        subtitle: calc.expression.clone(),
+                        alias: None,
+                        hotkey: None,
+                        kind_label: calc.target_badge.clone().unwrap_or_default(),
+                        fallback_icon: Icon::Sliders,
+                        tint_index: 5,
+                        native_icon_key: Some("nucleo:CalculatorHistory".into()),
+                        kind: PaletteItemKind::Calculator(calc),
+                    });
+                    self.rows.push(RowEntry::Section("Calculator".into()));
+                    self.rows.push(RowEntry::Item(idx));
+                }
+                let entries = self.calc_history.search(q);
+                if !entries.is_empty() {
+                    let mut current_section: Option<&'static str> = None;
+                    for entry in entries {
+                        let sec = date_group_label(entry.created_at);
+                        if current_section != Some(sec) {
+                            self.rows.push(RowEntry::Section(sec.into()));
+                            current_section = Some(sec);
+                        }
+                        let idx = self.items.len();
+                        self.items.push(PaletteItem {
+                            id: format!("calch:{}", entry.id),
+                            title: entry.expression.clone(),
+                            subtitle: entry.result.clone(),
+                            alias: None,
+                            hotkey: None,
+                            kind_label: entry.target_badge.clone().unwrap_or_default(),
+                            fallback_icon: Icon::Sliders,
+                            tint_index: 5,
+                            native_icon_key: Some("nucleo:CalculatorHistory".into()),
+                            kind: PaletteItemKind::CalcHistory(entry),
                         });
                         self.rows.push(RowEntry::Item(idx));
                     }
@@ -911,6 +1196,9 @@ impl AtlasApp {
 
     fn primary_action_label(&self) -> Cow<'static, str> {
         if self.mode == PaletteMode::EmojiPicker {
+            if self.settings.emoji_primary_action == EmojiPrimaryAction::CopyToClipboard {
+                return Cow::Borrowed("Copy to Clipboard");
+            }
             #[cfg(windows)]
             if let Some(app) = crate::platform::win32::previous_foreground_app_name()
                 && !app.eq_ignore_ascii_case("Atlas")
@@ -924,25 +1212,46 @@ impl AtlasApp {
                 PaletteMode::Root => "Open",
                 PaletteMode::FileSearch => "Open",
                 PaletteMode::ClipboardHistory => "Paste",
+                PaletteMode::CalculatorHistory => "Copy Answer",
                 PaletteMode::EmojiPicker => "Paste",
                 PaletteMode::Settings | PaletteMode::SendFeedback => "Done",
             });
         };
         match &item.kind {
-            PaletteItemKind::Calculator(_) => Cow::Borrowed("Copy Answer"),
+            PaletteItemKind::Calculator(c) => {
+                if c.is_actionable() {
+                    Cow::Borrowed("Copy Answer")
+                } else {
+                    Cow::Borrowed("")
+                }
+            }
+            PaletteItemKind::CalcHistory(_) => Cow::Borrowed("Copy Answer"),
             PaletteItemKind::App(_) => Cow::Borrowed("Open Application"),
             PaletteItemKind::Command(_) => Cow::Borrowed("Open Command"),
             PaletteItemKind::Quicklink(_) => Cow::Borrowed("Open Quicklink"),
-            PaletteItemKind::File(f) => Cow::Borrowed(if f.is_dir { "Open Folder" } else { "Open" }),
-            PaletteItemKind::Clipboard(_) => {
+            PaletteItemKind::Snippet(_) => {
                 #[cfg(windows)]
                 if let Some(app) = crate::platform::win32::previous_foreground_app_name()
                     && !app.eq_ignore_ascii_case("Atlas")
                 {
                     return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
                 }
-                Cow::Borrowed("Paste")
+                Cow::Borrowed("Paste Snippet")
             }
+            PaletteItemKind::File(f) => Cow::Borrowed(if f.is_dir { "Open Folder" } else { "Open" }),
+            PaletteItemKind::Clipboard(_) => match self.settings.clipboard_default_action {
+                ClipboardDefaultAction::Copy => Cow::Borrowed("Copy to Clipboard"),
+                ClipboardDefaultAction::PastePlainText => Cow::Borrowed("Paste Plain Text"),
+                ClipboardDefaultAction::Paste => {
+                    #[cfg(windows)]
+                    if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+                        && !app.eq_ignore_ascii_case("Atlas")
+                    {
+                        return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
+                    }
+                    Cow::Borrowed("Paste")
+                }
+            },
         }
     }
 
@@ -971,6 +1280,14 @@ impl AtlasApp {
                 destructive: false,
                 starts_section: false,
                 effect: ActionEffect::OpenMode(PaletteMode::ClipboardHistory),
+            },
+            ContextAction {
+                title: "Calculator History".into(),
+                shortcut: "",
+                icon: Icon::Sliders,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::OpenMode(PaletteMode::CalculatorHistory),
             },
             ContextAction {
                 title: "Search Emoji & Symbols".into(),
@@ -1036,32 +1353,75 @@ impl AtlasApp {
     }
 
     fn ext_menu_actions(&self) -> Vec<ContextAction> {
-        let all = vec![
-            ContextAction {
-                title: "Configure Command...".into(),
-                shortcut: "Ctrl Shift ,",
-                icon: Icon::Gear,
-                destructive: false,
-                starts_section: false,
-                effect: ActionEffect::OpenMode(PaletteMode::Settings),
-            },
-            ContextAction {
-                title: "Configure Extension".into(),
-                shortcut: "Ctrl Alt ,",
-                icon: Icon::Gear,
-                destructive: false,
-                starts_section: false,
-                effect: ActionEffect::OpenMode(PaletteMode::Settings),
-            },
-            ContextAction {
-                title: "Send Feedback".into(),
-                shortcut: "",
-                icon: Icon::Info,
-                destructive: false,
-                starts_section: true,
-                effect: ActionEffect::OpenFeedback,
-            },
-        ];
+        let all = if self.mode == PaletteMode::CalculatorHistory {
+            vec![
+                ContextAction {
+                    title: "Configure Extension".into(),
+                    shortcut: "Ctrl Alt ,",
+                    icon: Icon::Gear,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::OpenSettingsTab(SettingsTab::Calculator),
+                },
+                ContextAction {
+                    title: "Refresh Exchange Rates".into(),
+                    shortcut: "",
+                    icon: Icon::Flash,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::RefreshCalcLive(CalcLiveTag::Currency),
+                },
+                ContextAction {
+                    title: "Clear Calculator History".into(),
+                    shortcut: "",
+                    icon: Icon::Trash,
+                    destructive: true,
+                    starts_section: false,
+                    effect: ActionEffect::ClearCalcHistory,
+                },
+                ContextAction {
+                    title: "Send Feedback".into(),
+                    shortcut: "",
+                    icon: Icon::Info,
+                    destructive: false,
+                    starts_section: true,
+                    effect: ActionEffect::OpenFeedback,
+                },
+            ]
+        } else {
+            let target_tab = match self.mode {
+                PaletteMode::ClipboardHistory => SettingsTab::Clipboard,
+                PaletteMode::FileSearch => SettingsTab::FileSearch,
+                PaletteMode::EmojiPicker => SettingsTab::Emoji,
+                _ => SettingsTab::General,
+            };
+            vec![
+                ContextAction {
+                    title: "Configure Command...".into(),
+                    shortcut: "Ctrl Shift ,",
+                    icon: Icon::Gear,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::OpenSettingsTab(target_tab),
+                },
+                ContextAction {
+                    title: "Configure Extension".into(),
+                    shortcut: "Ctrl Alt ,",
+                    icon: Icon::Gear,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::OpenSettingsTab(target_tab),
+                },
+                ContextAction {
+                    title: "Send Feedback".into(),
+                    shortcut: "",
+                    icon: Icon::Info,
+                    destructive: false,
+                    starts_section: true,
+                    effect: ActionEffect::OpenFeedback,
+                },
+            ]
+        };
         let q = self.filter_search.trim();
         if q.is_empty() {
             all
@@ -1313,13 +1673,146 @@ impl AtlasApp {
         }];
         match &item.kind {
             PaletteItemKind::Calculator(c) => {
+                if !c.is_actionable() {
+                    actions.clear();
+                    actions.push(ContextAction {
+                        title: "Copy Expression".into(),
+                        shortcut: "",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::CopyText(c.expression.clone()),
+                    });
+                } else {
+                    if let Some(first) = actions.first_mut() {
+                        first.icon = Icon::Copy;
+                    }
+                    actions.push(ContextAction {
+                        title: "Paste Answer".into(),
+                        shortcut: "Ctrl Shift ↵",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::PasteCalcAnswer(c.copy_text().to_string()),
+                    });
+                    if c.can_chain {
+                        actions.push(ContextAction {
+                            title: "Put Answer in Search Bar".into(),
+                            shortcut: "Ctrl ↵",
+                            icon: Icon::Sliders,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::PutCalcInSearchBar(c.copy_text().to_string()),
+                        });
+                    }
+                    actions.push(ContextAction {
+                        title: "Copy Expression".into(),
+                        shortcut: "",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::CopyText(c.expression.clone()),
+                    });
+                    actions.push(ContextAction {
+                        title: "Copy Question and Answer".into(),
+                        shortcut: "",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::CopyText(format!(
+                            "{} = {}",
+                            c.expression,
+                            c.display_text()
+                        )),
+                    });
+                    if let CalcKind::Color { formats, .. } = &c.kind {
+                        for (i, (lbl, val)) in formats.iter().enumerate() {
+                            actions.push(ContextAction {
+                                title: format!("Copy as {lbl}"),
+                                shortcut: "",
+                                icon: Icon::Palette,
+                                destructive: false,
+                                starts_section: i == 0,
+                                effect: ActionEffect::CopyText(val.clone()),
+                            });
+                        }
+                    }
+                }
+                if let Some(tag) = c.live_tag {
+                    actions.push(ContextAction {
+                        title: "Refresh Live Data".into(),
+                        shortcut: "",
+                        icon: Icon::Flash,
+                        destructive: false,
+                        starts_section: true,
+                        effect: ActionEffect::RefreshCalcLive(tag),
+                    });
+                }
+                if self.mode == PaletteMode::Root {
+                    actions.push(ContextAction {
+                        title: "Open Calculator History".into(),
+                        shortcut: "",
+                        icon: Icon::Sliders,
+                        destructive: false,
+                        starts_section: true,
+                        effect: ActionEffect::OpenMode(PaletteMode::CalculatorHistory),
+                    });
+                }
+            }
+            PaletteItemKind::CalcHistory(entry) => {
+                if let Some(first) = actions.first_mut() {
+                    first.icon = Icon::Copy;
+                }
+                actions.push(ContextAction {
+                    title: "Paste Answer".into(),
+                    shortcut: "Ctrl Shift ↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::PasteCalcAnswer(entry.copy_text.clone()),
+                });
+                actions.push(ContextAction {
+                    title: "Put Answer in Search Bar".into(),
+                    shortcut: "Ctrl ↵",
+                    icon: Icon::Sliders,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::PutCalcInSearchBar(entry.copy_text.clone()),
+                });
                 actions.push(ContextAction {
                     title: "Copy Expression".into(),
                     shortcut: "",
                     icon: Icon::Copy,
                     destructive: false,
                     starts_section: false,
-                    effect: ActionEffect::CopyText(c.expression.clone()),
+                    effect: ActionEffect::CopyText(entry.expression.clone()),
+                });
+                actions.push(ContextAction {
+                    title: "Copy Calculation".into(),
+                    shortcut: "",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyText(format!(
+                        "{} = {}",
+                        entry.expression, entry.result
+                    )),
+                });
+                actions.push(ContextAction {
+                    title: "Delete Entry".into(),
+                    shortcut: "Ctrl D",
+                    icon: Icon::Trash,
+                    destructive: true,
+                    starts_section: true,
+                    effect: ActionEffect::DeleteCalcHistory(entry.id),
+                });
+                actions.push(ContextAction {
+                    title: "Delete All Entries".into(),
+                    shortcut: "Ctrl Alt D",
+                    icon: Icon::Trash,
+                    destructive: true,
+                    starts_section: false,
+                    effect: ActionEffect::ClearCalcHistory,
                 });
             }
             PaletteItemKind::App(a) => {
@@ -1488,8 +1981,8 @@ impl AtlasApp {
                 actions.push(ContextAction {
                     title: "Exclude From Index".into(),
                     shortcut: "",
-                    icon: Icon::Close,
-                    destructive: false,
+                    icon: Icon::Trash,
+                    destructive: true,
                     starts_section: false,
                     effect: ActionEffect::ExcludeFromIndex(f.path.clone()),
                 });
@@ -1892,6 +2385,26 @@ impl AtlasApp {
                     effect: ActionEffect::CopyText(ql.target.clone()),
                 });
             }
+            PaletteItemKind::Snippet(sn) => {
+                actions.push(ContextAction {
+                    title: "Copy Snippet Content".into(),
+                    shortcut: "Ctrl ↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyText(sn.content.clone()),
+                });
+                if !sn.keyword.is_empty() {
+                    actions.push(ContextAction {
+                        title: "Copy Keyword".into(),
+                        shortcut: "",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::CopyText(sn.keyword.clone()),
+                    });
+                }
+            }
             PaletteItemKind::Command(_) => {}
         }
         actions
@@ -1911,14 +2424,24 @@ impl AtlasApp {
     fn execute_primary(&mut self, ctx: &mut Context) {
         if self.mode == PaletteMode::EmojiPicker {
             if let Some(item_idx) = self.emoji_state.selected_item_idx() {
-                self.execute_action(
-                    ActionEffect::PasteEmoji {
-                        item_idx,
-                        keep_open: false,
-                        tone_override: None,
-                    },
-                    ctx,
-                );
+                if self.settings.emoji_primary_action == EmojiPrimaryAction::CopyToClipboard {
+                    self.execute_action(
+                        ActionEffect::CopyEmoji {
+                            item_idx,
+                            tone_override: None,
+                        },
+                        ctx,
+                    );
+                } else {
+                    self.execute_action(
+                        ActionEffect::PasteEmoji {
+                            item_idx,
+                            keep_open: false,
+                            tone_override: None,
+                        },
+                        ctx,
+                    );
+                }
             }
             return;
         }
@@ -1927,8 +2450,18 @@ impl AtlasApp {
         };
         match item.kind {
             PaletteItemKind::Calculator(c) => {
-                ctx.copy_text(&c.formatted);
-                self.show_toast(format!("Copied {}", c.formatted), Icon::Check, ctx.time);
+                if c.is_actionable() {
+                    let text = c.copy_text().to_string();
+                    let disp = c.display_text().to_string();
+                    ctx.copy_text(&text);
+                    self.calc_history.record(&c);
+                    self.last_query_key.push('!');
+                    self.show_toast(format!("Copied {disp}"), Icon::Check, ctx.time);
+                }
+            }
+            PaletteItemKind::CalcHistory(entry) => {
+                ctx.copy_text(&entry.copy_text);
+                self.show_toast(format!("Copied {}", entry.result), Icon::Check, ctx.time);
             }
             PaletteItemKind::App(app) => {
                 self.frecency.record(&app.icon_key);
@@ -1944,12 +2477,42 @@ impl AtlasApp {
                 self.hide(ctx);
             }
             PaletteItemKind::Clipboard(entry) => {
-                self.execute_action(ActionEffect::PasteClipboard(entry), ctx);
+                let is_text_like = !matches!(
+                    entry.kind,
+                    ClipboardKind::Image { .. } | ClipboardKind::Files { .. }
+                );
+                match self.settings.clipboard_default_action {
+                    ClipboardDefaultAction::Copy => {
+                        self.execute_action(ActionEffect::CopyClipboard(entry), ctx);
+                    }
+                    ClipboardDefaultAction::PastePlainText if is_text_like => {
+                        if self.settings.clipboard_update_history_after_action {
+                            self.clipboard.touch_copied(entry.id);
+                        }
+                        self.execute_action(ActionEffect::PasteClipboardPlainText(entry.text), ctx);
+                    }
+                    _ => {
+                        if self.settings.clipboard_prefer_plain_text && is_text_like {
+                            if self.settings.clipboard_update_history_after_action {
+                                self.clipboard.touch_copied(entry.id);
+                            }
+                            self.execute_action(ActionEffect::PasteClipboardPlainText(entry.text), ctx);
+                        } else {
+                            self.execute_action(ActionEffect::PasteClipboard(entry), ctx);
+                        }
+                    }
+                }
             }
             PaletteItemKind::Quicklink(ql) => {
                 #[cfg(windows)]
                 crate::platform::win32::open_path_or_app(&ql.target);
                 self.hide(ctx);
+            }
+            PaletteItemKind::Snippet(sn) => {
+                ctx.copy_text(&sn.content);
+                self.hide(ctx);
+                #[cfg(windows)]
+                crate::platform::win32::paste_into_previous_window();
             }
             PaletteItemKind::Command(cmd) => {
                 self.frecency.record(&format!("cmd:{:?}", cmd.id));
@@ -1957,9 +2520,18 @@ impl AtlasApp {
                     BuiltinCommandId::ClipboardHistory => {
                         self.switch_mode(PaletteMode::ClipboardHistory, ctx)
                     }
+                    BuiltinCommandId::CalculatorHistory => {
+                        self.switch_mode(PaletteMode::CalculatorHistory, ctx)
+                    }
                     BuiltinCommandId::PasteSequentially => {
                         if let Some((entry, pos, total)) = self.clipboard.paste_sequentially_next() {
-                            if !copy_entry_to_clipboard(&entry) {
+                            let is_text_like = !matches!(
+                                entry.kind,
+                                ClipboardKind::Image { .. } | ClipboardKind::Files { .. }
+                            );
+                            if is_text_like && self.settings.clipboard_seq_add_newline {
+                                ctx.copy_text(format!("{}\n", entry.text));
+                            } else if !copy_entry_to_clipboard(&entry) {
                                 ctx.copy_text(&entry.text);
                             }
                             self.hide(ctx);
@@ -2049,6 +2621,43 @@ impl AtlasApp {
                 ctx.copy_text(&t);
                 self.show_toast("Copied to Clipboard", Icon::Check, ctx.time);
             }
+            ActionEffect::PutCalcInSearchBar(t) => {
+                self.record_selected_calc();
+                self.query = t;
+                self.selected = 0;
+                self.scroll_target = 0.0;
+                self.caret_blink_anchor = ctx.time;
+                self.last_query_key.push('!');
+            }
+            ActionEffect::PasteCalcAnswer(t) => {
+                self.record_selected_calc();
+                ctx.copy_text(&t);
+                self.hide(ctx);
+                #[cfg(windows)]
+                crate::platform::win32::paste_into_previous_window();
+            }
+            ActionEffect::RefreshCalcLive(tag) => match tag {
+                CalcLiveTag::Currency => {
+                    self.calc_rates.force_refresh_async();
+                    self.show_toast("Refreshing exchange rates…", Icon::Check, ctx.time);
+                }
+                CalcLiveTag::Weather | CalcLiveTag::Stock => {
+                    self.calc_live.clear_cache();
+                    self.last_query_key.push('!');
+                    self.show_toast("Refreshing live data…", Icon::Check, ctx.time);
+                }
+            },
+            ActionEffect::DeleteCalcHistory(id) => {
+                if self.calc_history.remove(id) {
+                    self.last_query_key.push('!');
+                    self.show_toast("Deleted calculation", Icon::Trash, ctx.time);
+                }
+            }
+            ActionEffect::ClearCalcHistory => {
+                self.calc_history.clear_all();
+                self.last_query_key.push('!');
+                self.show_toast("Cleared calculator history", Icon::Trash, ctx.time);
+            }
             ActionEffect::CopyFile(p) => {
                 #[cfg(windows)]
                 let ok = crate::platform::win32::copy_file_to_clipboard(&p);
@@ -2110,6 +2719,7 @@ impl AtlasApp {
                     self.settings.quicklinks.push(QuicklinkEntry {
                         name: name.clone(),
                         target,
+                        alias: String::new(),
                     });
                     self.save_settings();
                 }
@@ -2184,6 +2794,12 @@ impl AtlasApp {
                     let glyph = item.glyph_with_tone(tone);
                     ctx.copy_text(&glyph);
                     self.emoji_store.record_use(item_idx);
+                    if self.settings.emoji_save_smart_keywords
+                        && self.emoji_state.smart_results_ready
+                        && !self.query.trim().is_empty()
+                    {
+                        self.emoji_store.append_custom_keyword(item_idx, &self.query);
+                    }
                     self.emoji_state.dirty = true;
                     if !keep_open {
                         self.hide(ctx);
@@ -2204,6 +2820,12 @@ impl AtlasApp {
                     let glyph = item.glyph_with_tone(tone);
                     ctx.copy_text(&glyph);
                     self.emoji_store.record_use(item_idx);
+                    if self.settings.emoji_save_smart_keywords
+                        && self.emoji_state.smart_results_ready
+                        && !self.query.trim().is_empty()
+                    {
+                        self.emoji_store.append_custom_keyword(item_idx, &self.query);
+                    }
                     self.emoji_state.dirty = true;
                     self.show_toast(format!("Copied {glyph} to Clipboard"), Icon::Check, ctx.time);
                 }
@@ -2265,6 +2887,10 @@ impl AtlasApp {
                 if !copy_entry_to_clipboard(&entry) {
                     ctx.copy_text(&entry.text);
                 }
+                if self.settings.clipboard_update_history_after_action {
+                    self.clipboard.touch_copied(entry.id);
+                    self.last_query_key.push('!');
+                }
                 self.hide(ctx);
                 #[cfg(windows)]
                 crate::platform::win32::paste_into_previous_window();
@@ -2273,13 +2899,19 @@ impl AtlasApp {
                 if !copy_entry_to_clipboard(&entry) {
                     ctx.copy_text(&entry.text);
                 }
-                self.clipboard.touch_copied(entry.id);
-                self.last_query_key.push('!');
+                if self.settings.clipboard_update_history_after_action {
+                    self.clipboard.touch_copied(entry.id);
+                    self.last_query_key.push('!');
+                }
                 self.show_toast("Copied to Clipboard", Icon::Check, ctx.time);
             }
             ActionEffect::PasteClipboardKeepOpen(entry) => {
                 if !copy_entry_to_clipboard(&entry) {
                     ctx.copy_text(&entry.text);
+                }
+                if self.settings.clipboard_update_history_after_action {
+                    self.clipboard.touch_copied(entry.id);
+                    self.last_query_key.push('!');
                 }
                 #[cfg(windows)]
                 crate::platform::win32::paste_into_previous_window();
@@ -2354,6 +2986,7 @@ impl AtlasApp {
                 self.feedback_return_mode = self.mode;
                 let default_feat = match self.mode {
                     PaletteMode::ClipboardHistory => Some("Clipboard History"),
+                    PaletteMode::CalculatorHistory => Some("Calculator"),
                     PaletteMode::FileSearch => Some("File Search"),
                     PaletteMode::EmojiPicker => Some("Emoji & Symbols"),
                     _ => None,
@@ -2415,6 +3048,7 @@ impl AtlasApp {
                 );
             }
             ActionEffect::OpenMode(mode) => self.switch_mode(mode, ctx),
+            ActionEffect::OpenSettingsTab(tab) => self.open_settings_tab(tab, ctx),
             ActionEffect::ToggleCompactMode => self.toggle_compact_mode(ctx),
             ActionEffect::ToggleTheme => self.toggle_appearance(ctx),
             ActionEffect::ToggleCornerStyle => {
@@ -2438,8 +3072,10 @@ impl AtlasApp {
         if self.mode == PaletteMode::SendFeedback {
             self.feedback_state.save_draft(&self.data_dir);
         }
+        self.settings_ui.close_hotkey_recorder();
         self.stop_media(ctx);
         self.visible = false;
+        self.hidden_at = Some(Instant::now());
         self.action_search.clear();
         self.modal = None;
         Self::close_all_popups(ctx);
@@ -2450,8 +3086,20 @@ impl AtlasApp {
         self.visible = true;
         ctx.set_popup(Id::new(MENU_POPUP_KEY), false);
         ctx.set_popup(Id::new(ACTIONS_POPUP_KEY), false);
-        if self.settings.compact_mode {
+        if let Some(secs) = self.settings.pop_to_root_secs
+            && let Some(t) = self.hidden_at
+            && t.elapsed().as_secs() >= secs
+            && self.mode != PaletteMode::SendFeedback
+        {
             self.mode = PaletteMode::Root;
+            self.query.clear();
+            self.selected = 0;
+            self.scroll_offset = 0.0;
+            self.scroll_target = 0.0;
+            self.last_query_key.push('!');
+            self.sync_window_height(ctx);
+        }
+        if self.settings.compact_mode && self.mode == PaletteMode::Root {
             self.query.clear();
             self.compact_collapsed = true;
             self.sync_window_height(ctx);
@@ -2623,32 +3271,64 @@ impl AtlasApp {
             return;
         }
 
-        // Ctrl+, (or Ctrl+Shift+, / Ctrl+Alt+,) opens Atlas Settings
-        if mods.command && ctx.input.take_key(Key::Char(',')) {
+        // Ctrl+, opens/closes Settings; Ctrl+Alt+, or Ctrl+Shift+, jumps straight to the active extension's Settings tab
+        if mods.command
+            && !(self.mode == PaletteMode::Settings && self.settings_ui.is_recording_hotkey())
+            && ctx.input.take_key(Key::Char(','))
+        {
             if self.mode == PaletteMode::Settings {
                 self.switch_mode(PaletteMode::Root, ctx);
+            } else if mods.alt || mods.shift {
+                let tab = match self.mode {
+                    PaletteMode::ClipboardHistory => SettingsTab::Clipboard,
+                    PaletteMode::CalculatorHistory => SettingsTab::Calculator,
+                    PaletteMode::FileSearch => SettingsTab::FileSearch,
+                    PaletteMode::EmojiPicker => SettingsTab::Emoji,
+                    _ => SettingsTab::General,
+                };
+                self.open_settings_tab(tab, ctx);
             } else {
                 self.switch_mode(PaletteMode::Settings, ctx);
             }
             return;
         }
 
-        // Settings view only captures Escape to go back
+        // Settings view handles its own keyboard navigation, Ctrl+F search, ShortcutRecorder, and inline inputs
         if self.mode == PaletteMode::Settings {
-            if ctx.input.take_key(Key::Escape) {
-                self.switch_mode(PaletteMode::Root, ctx);
-            }
+            let act = handle_settings_keyboard(
+                ctx,
+                &mut self.settings_ui,
+                &mut self.settings,
+                &mut self.caret_blink_anchor,
+            );
+            self.apply_settings_action(act, ctx);
             return;
         }
 
-        // Ctrl+K morphs the Actions Liquid Glass popup
+        // Ctrl+Shift+K opens the extension command menu; Ctrl+K morphs the Actions popup
         if mods.command && !self.is_compact_active() && ctx.input.take_key(Key::Char('k')) {
-            let next = !ctx.popup_open(actions_id);
-            Self::close_all_popups(ctx);
-            ctx.set_popup(actions_id, next);
-            self.popover_selected = 0;
-            self.action_search.clear();
-            self.action_scroll = 0.0;
+            if mods.shift
+                && matches!(
+                    self.mode,
+                    PaletteMode::ClipboardHistory
+                        | PaletteMode::CalculatorHistory
+                        | PaletteMode::FileSearch
+                        | PaletteMode::EmojiPicker
+                )
+            {
+                let next = !ctx.popup_open(ext_menu_id);
+                Self::close_all_popups(ctx);
+                ctx.set_popup(ext_menu_id, next);
+                self.filter_search.clear();
+                self.popover_selected = 0;
+            } else {
+                let next = !ctx.popup_open(actions_id);
+                Self::close_all_popups(ctx);
+                ctx.set_popup(actions_id, next);
+                self.popover_selected = 0;
+                self.action_search.clear();
+                self.action_scroll = 0.0;
+            }
             return;
         }
 
@@ -2825,6 +3505,9 @@ impl AtlasApp {
                     self.compact_collapsed = true;
                     self.sync_window_height(ctx);
                 }
+            } else if self.settings.escape_closes_window {
+                self.mode = PaletteMode::Root;
+                self.hide(ctx);
             } else if self.mode != PaletteMode::Root {
                 self.switch_mode(PaletteMode::Root, ctx);
             } else if self.settings.compact_mode && !self.compact_collapsed {
@@ -2852,6 +3535,55 @@ impl AtlasApp {
                 self.selected = 0;
                 self.ensure_selected_visible(ctx.screen.height());
                 return;
+            }
+        }
+
+        // Direct Calculator & Calculator History shortcuts
+        if let Some(PaletteItem { kind, .. }) = self.items.get(self.selected).cloned() {
+            match kind {
+                PaletteItemKind::Calculator(calc) if calc.is_actionable() => {
+                    if mods.command && mods.shift && ctx.input.take_key(Key::Enter) {
+                        self.execute_action(
+                            ActionEffect::PasteCalcAnswer(calc.copy_text().to_string()),
+                            ctx,
+                        );
+                        return;
+                    }
+                    if mods.command && calc.can_chain && ctx.input.take_key(Key::Enter) {
+                        self.execute_action(
+                            ActionEffect::PutCalcInSearchBar(calc.copy_text().to_string()),
+                            ctx,
+                        );
+                        return;
+                    }
+                }
+                PaletteItemKind::CalcHistory(entry)
+                    if self.mode == PaletteMode::CalculatorHistory =>
+                {
+                    if mods.command && mods.shift && ctx.input.take_key(Key::Enter) {
+                        self.execute_action(ActionEffect::PasteCalcAnswer(entry.copy_text), ctx);
+                        return;
+                    }
+                    if mods.command && ctx.input.take_key(Key::Enter) {
+                        self.execute_action(
+                            ActionEffect::PutCalcInSearchBar(entry.copy_text),
+                            ctx,
+                        );
+                        return;
+                    }
+                    if mods.command && mods.alt && ctx.input.take_key(Key::Char('d')) {
+                        self.execute_action(ActionEffect::ClearCalcHistory, ctx);
+                        return;
+                    }
+                    if mods.command
+                        && (ctx.input.take_key(Key::Char('d'))
+                            || ctx.input.take_key(Key::Char('x')))
+                    {
+                        self.execute_action(ActionEffect::DeleteCalcHistory(entry.id), ctx);
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -3174,9 +3906,10 @@ impl AtlasApp {
                 PaletteMode::Root => PaletteMode::FileSearch,
                 PaletteMode::FileSearch => PaletteMode::ClipboardHistory,
                 PaletteMode::ClipboardHistory => PaletteMode::EmojiPicker,
-                PaletteMode::EmojiPicker | PaletteMode::Settings | PaletteMode::SendFeedback => {
-                    PaletteMode::Root
-                }
+                PaletteMode::EmojiPicker
+                | PaletteMode::CalculatorHistory
+                | PaletteMode::Settings
+                | PaletteMode::SendFeedback => PaletteMode::Root,
             };
             self.switch_mode(next, ctx);
             self.query = carried;
@@ -3258,7 +3991,7 @@ impl AtlasApp {
                         self.items.get(*idx).map(|i| &i.kind),
                         Some(PaletteItemKind::Calculator(_))
                     ) {
-                        76.0
+                        CALC_CARD_HEIGHT
                     } else {
                         ROW_HEIGHT
                     };
@@ -3481,203 +4214,302 @@ impl AtlasApp {
         }
     }
 
-    /// Interactive Liquid Glass Settings view powered by real rust-glass widgets.
-    fn draw_settings_view(&mut self, ctx: &mut Context, tokens: PaletteTokens) {
-        let screen = ctx.screen;
-        let bar_layer = ctx.layer(Id::new("settings_header"), Order::Bar);
-        let header_rect = rect(0.0, 0.0, screen.width(), HEADER_HEIGHT);
-        let icon_center = vec2(LIST_INSET_X + 22.0, HEADER_HEIGHT * 0.5 + 2.0);
-        let back_rect = Rect::from_center_size(icon_center, vec2(28.0, 28.0));
-        let back_resp = ctx.interact(
-            Id::new("settings_back"),
-            back_rect,
-            header_rect,
-            bar_layer,
-            Sense::Click,
-        );
-        if back_resp.hovered {
-            ctx.cursor = Cursor::Pointer;
-        }
-        let bh = ctx.animate_bool(back_resp.id, back_resp.hovered, Tuning::SNAP);
-        let title_style = TextStyle::new(18.0).weight(Weight::Semibold);
-        let title_l = ctx.text.layout("Atlas Settings", &title_style);
+    fn sync_settings_app_icons(&mut self, ctx: &mut Context, apps: &[AppEntry]) {
+        #[cfg(windows)]
         {
-            let mut p = ctx.painter(bar_layer, header_rect);
-            p.fill(back_rect, Corner::Capsule, tokens.row_hover().fade(bh));
-            p.icon(icon_center, 17.0, Icon::ChevronLeft, tokens.text_secondary());
-            p.text(
-                vec2(LIST_INSET_X + 45.0, HEADER_HEIGHT * 0.5 + 2.0 - title_l.size.y * 0.5),
-                &title_l,
-                tokens.text_primary(),
-            );
-            p.line(
-                vec2(16.0, HEADER_HEIGHT),
-                vec2(screen.width() - 16.0, HEADER_HEIGHT),
-                1.0,
-                tokens.separator(),
-            );
+            let mut uploaded = 0usize;
+            for app in apps {
+                if self.gpu_icons.contains_key(&app.icon_key) {
+                    continue;
+                }
+                if let Some(px) = self.shell_icons.get_or_request_app(
+                    &app.icon_key,
+                    &app.launch_target,
+                    app.file_path.as_deref(),
+                ) {
+                    let id = ctx.add_image(px.width, px.height, px.rgba);
+                    self.gpu_icons.insert(app.icon_key.clone(), id);
+                    uploaded += 1;
+                    if uploaded >= 16 {
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+            }
         }
-        if back_resp.clicked {
-            self.switch_mode(PaletteMode::Root, ctx);
-            return;
+        #[cfg(not(windows))]
+        let _ = (ctx, apps);
+    }
+
+    fn apply_settings_action(&mut self, act: SettingsAction, ctx: &mut Context) {
+        match act {
+            SettingsAction::None => {}
+            SettingsAction::Close => self.switch_mode(PaletteMode::Root, ctx),
+            SettingsAction::Changed {
+                chrome_changed,
+                hotkey_changed,
+                launch_login_changed,
+                clipboard_changed,
+                indexer_changed,
+                apps_changed,
+            } => {
+                self.save_settings();
+                if chrome_changed {
+                    self.pending_chrome_sync = true;
+                }
+                #[cfg(windows)]
+                if hotkey_changed {
+                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
+                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
+                }
+                #[cfg(not(windows))]
+                let _ = hotkey_changed;
+                #[cfg(windows)]
+                if launch_login_changed {
+                    crate::platform::win32::set_launch_at_login(
+                        self.settings.launch_at_login,
+                    );
+                }
+                #[cfg(not(windows))]
+                let _ = launch_login_changed;
+                if clipboard_changed {
+                    self.clipboard.set_enabled(self.settings.enabled_clipboard);
+                    self.clipboard
+                        .set_retention_days(self.settings.clipboard_retention_days);
+                    self.clipboard
+                        .set_ocr_enabled(self.settings.clipboard_ocr_enabled);
+                    self.clipboard
+                        .set_show_link_previews(self.settings.clipboard_show_link_previews);
+                    self.clipboard
+                        .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
+                    self.clipboard
+                        .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
+                }
+                if indexer_changed {
+                    let roots: Vec<PathBuf> =
+                        self.settings.file_search_scopes.iter().map(PathBuf::from).collect();
+                    atlas_indexer::update_config(
+                        roots,
+                        self.settings.excluded_paths.clone(),
+                        self.settings.file_use_ignore_files,
+                    );
+                }
+                if apps_changed {
+                    let apps_ref = self.apps.clone();
+                    let extra_scopes = self.settings.app_search_scopes.clone();
+                    let waker_slot = self.waker_slot.clone();
+                    std::thread::spawn(move || {
+                        let mut scanned = crate::services::apps::scan_installed_apps();
+                        for extra in crate::services::apps::scan_extra_app_scopes(&extra_scopes) {
+                            if !scanned
+                                .iter()
+                                .any(|a| a.launch_target.eq_ignore_ascii_case(&extra.launch_target))
+                            {
+                                scanned.push(extra);
+                            }
+                        }
+                        *apps_ref.lock().unwrap() = scanned;
+                        if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+                            w.wake();
+                        }
+                    });
+                }
+                self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
+                self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
+                self.emoji_state.dirty = true;
+                self.last_query_key.push('!');
+            }
+            SettingsAction::ResetFrecency => {
+                self.frecency.clear();
+                self.last_query_key.push('!');
+                self.show_toast("Reset learned ranking", Icon::Check, ctx.time);
+            }
+            SettingsAction::ClearClipboardHistory => {
+                let n = self.clipboard.clear_unpinned();
+                self.last_query_key.push('!');
+                self.show_toast(
+                    if n == 1 {
+                        "Cleared 1 unpinned entry".to_string()
+                    } else {
+                        format!("Cleared {n} unpinned entries")
+                    },
+                    Icon::Trash,
+                    ctx.time,
+                );
+            }
+            SettingsAction::ClearCalculatorHistory => {
+                self.calc_history.clear_all();
+                self.last_query_key.push('!');
+                self.show_toast("Cleared calculator history", Icon::Trash, ctx.time);
+            }
+            SettingsAction::RefreshExchangeRates => {
+                self.calc_rates.force_refresh_async();
+                self.show_toast("Refreshing exchange rates…", Icon::Check, ctx.time);
+            }
+            SettingsAction::ResetEmojiUsage => {
+                self.emoji_store.clear_all_usage();
+                self.emoji_state.dirty = true;
+                self.show_toast("Reset emoji frequency & pins", Icon::Check, ctx.time);
+            }
+            SettingsAction::RebuildFileIndex => {
+                if atlas_indexer::trigger_rebuild() {
+                    self.show_toast("Rebuilding file index…", Icon::Search, ctx.time);
+                } else {
+                    self.show_toast("File index rebuild already in progress", Icon::Info, ctx.time);
+                }
+            }
+            SettingsAction::ReloadAllFromDisk => {
+                self.settings = AtlasSettings::load(&self.data_dir);
+                self.frecency = FrecencyStore::load(&self.data_dir);
+                self.emoji_store.reload_from_disk(&self.data_dir);
+                self.calc_history.reload();
+                self.clipboard.set_enabled(self.settings.enabled_clipboard);
+                self.clipboard
+                    .set_retention_days(self.settings.clipboard_retention_days);
+                self.clipboard
+                    .set_ocr_enabled(self.settings.clipboard_ocr_enabled);
+                self.clipboard
+                    .set_show_link_previews(self.settings.clipboard_show_link_previews);
+                self.clipboard
+                    .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
+                self.clipboard
+                    .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
+                #[cfg(windows)]
+                {
+                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
+                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
+                    crate::platform::win32::set_launch_at_login(
+                        self.settings.launch_at_login,
+                    );
+                }
+                self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
+                self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
+                self.emoji_state.dirty = true;
+                self.pending_chrome_sync = true;
+                self.last_query_key.push('!');
+                self.show_toast("Reloaded settings from disk", Icon::Check, ctx.time);
+            }
+            SettingsAction::ResetDefaults => {
+                self.settings = AtlasSettings::default();
+                self.save_settings();
+                self.clipboard.set_enabled(self.settings.enabled_clipboard);
+                self.clipboard
+                    .set_retention_days(self.settings.clipboard_retention_days);
+                self.clipboard
+                    .set_ocr_enabled(self.settings.clipboard_ocr_enabled);
+                self.clipboard
+                    .set_show_link_previews(self.settings.clipboard_show_link_previews);
+                self.clipboard
+                    .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
+                self.clipboard
+                    .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
+                #[cfg(windows)]
+                {
+                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
+                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
+                    crate::platform::win32::set_launch_at_login(self.settings.launch_at_login);
+                }
+                self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
+                self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
+                self.emoji_state.dirty = true;
+                self.pending_chrome_sync = true;
+                self.last_query_key.push('!');
+                self.show_toast("Restored factory defaults", Icon::Check, ctx.time);
+            }
+            SettingsAction::OpenFeedback => {
+                self.feedback_return_mode = PaletteMode::Settings;
+                self.feedback_state.prepare_open(None);
+                self.switch_mode(PaletteMode::SendFeedback, ctx);
+            }
+            SettingsAction::Toast(msg) => self.show_toast(msg, Icon::Check, ctx.time),
+            SettingsAction::ErrorToast(msg) => self.show_error_toast(msg, ctx.time),
         }
+    }
 
-        let body_rect = rect(
-            24.0,
-            HEADER_HEIGHT + 14.0,
-            screen.width() - 48.0,
-            screen.height() - HEADER_HEIGHT - 28.0,
-        );
-        let mut changed = false;
-        let mut appearance_idx = if self.settings.dark { 0 } else { 1 };
-        let mut corner_idx = match self.settings.corner_style {
-            CornerStyle::Squircle => 0,
-            CornerStyle::Rounded => 1,
-        };
-        let mut compact = self.settings.compact_mode;
-        let mut dismiss_blur = self.settings.dismiss_on_blur;
-        let mut animations = self.settings.animations_enabled;
-        let mut clip_ocr = self.settings.clipboard_ocr_enabled;
-        let mut retention_idx = match self.settings.clipboard_retention_days {
-            Some(7) => 0,
-            Some(30) => 1,
-            Some(90) => 2,
-            _ => 3,
-        };
-        let mut skin_tone_idx = (self.settings.emoji_skin_tone as usize).min(5);
-        let mut glass_tint = self.settings.glass_tint;
-        let idx_status = atlas_indexer::status();
-
-        region(ctx, "atlas_settings_body", body_rect, |ui| {
-            ui.spacing = 11.0;
-
-            ui.horizontal(|ui| {
-                ui.label("Appearance");
-                ui.space(24.0);
-                if ui
-                    .add(Segmented::new(&mut appearance_idx, &["Dark Glass", "Light Glass"]))
-                    .changed()
-                {
-                    changed = true;
+    /// Handles global launcher toggle OR direct per-command / per-app global hotkeys.
+    fn handle_global_hotkey_trigger(&mut self, ctx: &mut Context) {
+        #[cfg(windows)]
+        if let Some(target) = crate::platform::win32::take_pending_hotkey_target() {
+            if let Some(cmd_name) = target.strip_prefix("cmd:") {
+                match cmd_name {
+                    "ClipboardHistory" => {
+                        self.switch_mode(PaletteMode::ClipboardHistory, ctx);
+                        self.show(ctx);
+                    }
+                    "CalculatorHistory" => {
+                        self.switch_mode(PaletteMode::CalculatorHistory, ctx);
+                        self.show(ctx);
+                    }
+                    "SearchFiles" => {
+                        self.switch_mode(PaletteMode::FileSearch, ctx);
+                        self.show(ctx);
+                    }
+                    "SearchEmoji" => {
+                        self.switch_mode(PaletteMode::EmojiPicker, ctx);
+                        self.show(ctx);
+                    }
+                    "AtlasSettings" => {
+                        self.switch_mode(PaletteMode::Settings, ctx);
+                        self.show(ctx);
+                    }
+                    "SendFeedback" => {
+                        self.feedback_return_mode = PaletteMode::Root;
+                        self.feedback_state.prepare_open(None);
+                        self.switch_mode(PaletteMode::SendFeedback, ctx);
+                        self.show(ctx);
+                    }
+                    "PasteSequentially" => {
+                        if let Some((entry, _, _)) = self.clipboard.paste_sequentially_next() {
+                            let is_text_like = !matches!(
+                                entry.kind,
+                                ClipboardKind::Image { .. } | ClipboardKind::Files { .. }
+                            );
+                            if is_text_like && self.settings.clipboard_seq_add_newline {
+                                ctx.copy_text(format!("{}\n", entry.text));
+                            } else if !copy_entry_to_clipboard(&entry) {
+                                ctx.copy_text(&entry.text);
+                            }
+                            crate::platform::win32::paste_into_previous_window();
+                        }
+                    }
+                    "ResetPasteSequence" => {
+                        self.clipboard.reset_paste_sequence();
+                        self.show_toast("Paste sequence reset", Icon::Check, ctx.time);
+                    }
+                    "ToggleCompactMode" => self.toggle_compact_mode(ctx),
+                    "ToggleAppearance" => self.toggle_appearance(ctx),
+                    "LockScreen" => crate::platform::win32::run_system_action(SystemActionKind::LockScreen),
+                    "EmptyRecycleBin" => {
+                        crate::platform::win32::run_system_action(SystemActionKind::EmptyRecycleBin)
+                    }
+                    "WindowsSettings" => {
+                        crate::platform::win32::run_system_action(SystemActionKind::WindowsSettings)
+                    }
+                    _ => {}
                 }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Corner Style");
-                ui.space(20.0);
-                if ui
-                    .add(Segmented::new(&mut corner_idx, &["Squircle", "Rounded"]))
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Keep Clipboard");
-                ui.space(12.0);
-                if ui
-                    .add(Segmented::new(
-                        &mut retention_idx,
-                        &["1 Week", "1 Month", "3 Months", "Unlimited"],
-                    ))
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Emoji Skin Tone");
-                ui.space(12.0);
-                if ui
-                    .add(Segmented::new(
-                        &mut skin_tone_idx,
-                        &["Default", "Light", "Med-Light", "Medium", "Med-Dark", "Dark"],
-                    ))
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            if ui
-                .toggle(&mut clip_ocr, "Clipboard Image Text Recognition (OCR)")
-                .changed()
-            {
-                changed = true;
+                return;
             }
-            if ui
-                .toggle(&mut compact, "Compact Bar Mode (start as floating pill bar)")
-                .changed()
-            {
-                changed = true;
+            let maybe_app = self
+                .apps
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| a.icon_key == target)
+                .cloned();
+            if let Some(app) = maybe_app {
+                let toggle = self.settings.app_hotkey_action == AppHotkeyAction::ToggleVisibility;
+                crate::platform::win32::open_or_toggle_app(
+                    &app.launch_target,
+                    app.file_path.as_deref(),
+                    toggle,
+                );
+                return;
             }
-            if ui
-                .toggle(&mut dismiss_blur, "Auto-dismiss when clicking outside")
-                .changed()
-            {
-                changed = true;
-            }
-            if ui
-                .toggle(&mut animations, "Liquid Glass spring animations")
-                .changed()
-            {
-                changed = true;
-            }
-
-            ui.space(2.0);
-            ui.horizontal(|ui| {
-                let tint_lbl = format!("Glass Tint  ({:.0}%)", glass_tint * 100.0);
-                ui.label(&tint_lbl);
-                ui.space(16.0);
-                if ui.add(Slider::new(&mut glass_tint, 0.0..=1.0).width(240.0)).changed() {
-                    changed = true;
-                }
-            });
-
-            ui.space(6.0);
-            let idx_text = format!(
-                "File Indexer: {} files · source: {} · build: {} ms · watch: {}",
-                format_count(idx_status.file_count),
-                if idx_status.source.is_empty() { "starting" } else { &idx_status.source },
-                idx_status.build_ms,
-                if idx_status.watch.is_empty() { "pending" } else { &idx_status.watch },
-            );
-            ui.caption(&idx_text);
-        });
-
-        if changed {
-            let new_dark = appearance_idx == 0;
-            if new_dark != self.settings.dark {
-                self.settings.dark = new_dark;
-                self.pending_chrome_sync = true;
-            }
-            let new_corner = if corner_idx == 0 {
-                CornerStyle::Squircle
-            } else {
-                CornerStyle::Rounded
-            };
-            if new_corner != self.settings.corner_style {
-                self.settings.corner_style = new_corner;
-                self.pending_chrome_sync = true;
-            }
-            self.settings.compact_mode = compact;
-            self.settings.dismiss_on_blur = dismiss_blur;
-            self.settings.animations_enabled = animations;
-            self.settings.glass_tint = glass_tint;
-            self.settings.clipboard_ocr_enabled = clip_ocr;
-            let new_ret = match retention_idx {
-                0 => Some(7),
-                1 => Some(30),
-                2 => Some(90),
-                _ => None,
-            };
-            self.settings.clipboard_retention_days = new_ret;
-            self.settings.emoji_skin_tone = skin_tone_idx as u8;
-            self.clipboard.set_retention_days(new_ret);
-            self.clipboard.set_ocr_enabled(clip_ocr);
-            self.save_settings();
+        }
+        if self.visible {
+            self.hide(ctx);
+        } else {
+            self.show(ctx);
         }
     }
     /// Shared File / Media / Code / Video / Audio preview stage used by both File Search
@@ -4059,15 +4891,35 @@ impl App for AtlasApp {
         self.empty_results_light_img = Some(ctx.add_image(ew2, eh2, ergba_l));
         let (bw, bh, brgba) = nucleo_icons::render_feedback_badge_icon();
         self.feedback_badge_img = Some(ctx.add_image(bw, bh, brgba));
-        // Pre-upload Clipboard, Search Files & Emoji Nucleo icons for the bottom-left Extension Pill
-        for cmd_id in [
-            BuiltinCommandId::ClipboardHistory,
-            BuiltinCommandId::SearchFiles,
-            BuiltinCommandId::SearchEmoji,
-        ] {
-            let (w, h, rgba) = nucleo_icons::render_command_icon(cmd_id);
+        // Pre-upload Nucleo icons for all built-in commands + Settings Duotone tabs
+        for cmd in &self.commands {
+            let (w, h, rgba) = nucleo_icons::render_command_icon(cmd.id);
             let id = ctx.add_image(w, h, rgba);
-            self.gpu_icons.insert(format!("nucleo:{cmd_id:?}"), id);
+            self.gpu_icons.insert(format!("nucleo:{:?}", cmd.id), id);
+        }
+        for (key, kind) in [
+            ("set_icon:Applications", nucleo_icons::SettingsIconKind::Applications),
+            ("set_icon:Calculator", nucleo_icons::SettingsIconKind::Calculator),
+            ("set_icon:Commands", nucleo_icons::SettingsIconKind::Commands),
+            ("set_icon:Quicklinks", nucleo_icons::SettingsIconKind::Quicklinks),
+            ("set_icon:Snippets", nucleo_icons::SettingsIconKind::Snippets),
+            ("set_icon:Backup", nucleo_icons::SettingsIconKind::Backup),
+            ("set_icon:About", nucleo_icons::SettingsIconKind::About),
+        ] {
+            let (w, h, rgba) = nucleo_icons::render_settings_icon(kind);
+            let id = ctx.add_image(w, h, rgba);
+            self.gpu_icons.insert(key.into(), id);
+        }
+        for (key, asset) in [
+            ("brand:icon_dark", nucleo_icons::BrandAsset::IconDark),
+            ("brand:icon_light", nucleo_icons::BrandAsset::IconLight),
+            ("brand:mark_dark", nucleo_icons::BrandAsset::MarkDark),
+            ("brand:mark_light", nucleo_icons::BrandAsset::MarkLight),
+        ] {
+            if let Some((w, h, rgba)) = nucleo_icons::render_brand_asset(asset, 128) {
+                let id = ctx.add_image(w, h, rgba);
+                self.gpu_icons.insert(key.into(), id);
+            }
         }
         // Pre-upload 6 geometric silhouette masks for Raycast's Smart Emoji Search thinking skeleton
         self.emoji_skeleton_imgs = nucleo_icons::render_emoji_skeleton_shapes()
@@ -4091,8 +4943,13 @@ impl App for AtlasApp {
         #[cfg(windows)]
         {
             let squircle = self.settings.corner_style == CornerStyle::Squircle;
+            let anchor_h = match self.mode {
+                PaletteMode::Settings => SETTINGS_HEIGHT,
+                PaletteMode::SendFeedback => FEEDBACK_HEIGHT,
+                _ => PANEL_HEIGHT,
+            };
             crate::platform::win32::apply_window_chrome(window, self.settings.dark, squircle);
-            crate::platform::win32::position_on_cursor_monitor(window, PANEL_HEIGHT);
+            crate::platform::win32::position_on_cursor_monitor(window, anchor_h);
             crate::platform::win32::force_foreground_focus(window);
         }
         #[cfg(not(windows))]
@@ -4100,14 +4957,9 @@ impl App for AtlasApp {
     }
 
     fn on_wake(&mut self, ctx: &mut Context) {
-        // Runs even while the window is hidden on Windows so Alt+Space always reopens immediately!
+        // Runs even while the window is hidden on Windows so Alt+Space & custom hotkeys fire immediately!
         if self.toggle_requested.swap(false, Ordering::AcqRel) {
-            log::info!("on_wake toggle: visible={} -> {}", self.visible, !self.visible);
-            if self.visible {
-                self.hide(ctx);
-            } else {
-                self.show(ctx);
-            }
+            self.handle_global_hotkey_trigger(ctx);
         }
     }
 
@@ -4137,16 +4989,14 @@ impl App for AtlasApp {
         if !self.waker_registered
             && let Some(waker) = ctx.waker()
         {
+            self.calc_rates.set_waker(waker.clone());
+            self.calc_live.set_waker(waker.clone());
             *self.waker_slot.lock().unwrap() = Some(waker);
             self.waker_registered = true;
         }
 
         if self.toggle_requested.swap(false, Ordering::AcqRel) {
-            if self.visible {
-                self.hide(ctx);
-            } else {
-                self.show(ctx);
-            }
+            self.handle_global_hotkey_trigger(ctx);
             return;
         }
 
@@ -4158,10 +5008,17 @@ impl App for AtlasApp {
         }
         self.was_file_dialog_open = file_dialog_open;
 
+        let settings_dialog_open = self.settings_ui.is_dialog_open();
+        if self.was_settings_dialog_open && !settings_dialog_open {
+            self.suppress_blur_until = Instant::now() + Duration::from_millis(500);
+        }
+        self.was_settings_dialog_open = settings_dialog_open;
+
         if self.visible
             && self.settings.dismiss_on_blur
             && !ctx.input.focused
             && !(self.mode == PaletteMode::SendFeedback && file_dialog_open)
+            && !(self.mode == PaletteMode::Settings && settings_dialog_open)
             && Instant::now() > self.suppress_blur_until
         {
             self.hide(ctx);
@@ -4207,9 +5064,43 @@ impl App for AtlasApp {
             return;
         }
 
-        // Settings View short-circuit
+        // Tinycast-ratio Settings View short-circuit
         if self.mode == PaletteMode::Settings {
-            self.draw_settings_view(ctx, tokens);
+            let apps_snap = self.apps.lock().unwrap().clone();
+            if self.settings_ui.tab == SettingsTab::Applications {
+                self.sync_settings_app_icons(ctx, &apps_snap);
+            }
+            let is_dark = self.settings.dark;
+            let calc_rates_status = if self.calc_rates.is_refreshing() {
+                "Refreshing fiat and crypto rates…".to_string()
+            } else {
+                let label = self.calc_rates.freshness_label(true, true);
+                if label.is_empty() {
+                    "Refresh fiat and crypto quotes from online feeds.".to_string()
+                } else {
+                    label
+                }
+            };
+            let act = draw_settings_window(
+                ctx,
+                &mut self.settings_ui,
+                &mut self.settings,
+                &self.data_dir,
+                &apps_snap,
+                &self.commands,
+                &self.gpu_icons,
+                #[cfg(windows)]
+                &self.emoji_raster,
+                &mut self.gpu_emojis,
+                self.frecency.is_empty(),
+                &calc_rates_status,
+                tokens,
+                is_dark,
+                self.caret_blink_anchor,
+                &self.waker_slot,
+            );
+            self.apply_settings_action(act, ctx);
+            self.draw_toast_hud(ctx, tokens, ctx.screen.max.y - 34.0);
             return;
         }
 
@@ -4279,6 +5170,15 @@ impl App for AtlasApp {
         let mut media_overflow_narrow = false;
 
         if self.mode == PaletteMode::EmojiPicker {
+            let want_cols = self.settings.emoji_columns.clamp(6, 10) as usize;
+            if self.emoji_state.cols != want_cols {
+                self.emoji_state.cols = want_cols;
+                self.emoji_state.dirty = true;
+            }
+            if self.emoji_state.smart_enabled != self.settings.emoji_smart_search {
+                self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
+                self.emoji_state.dirty = true;
+            }
             self.emoji_state.rebuild_if_needed(&self.query, &self.emoji_store);
             let tone = SkinTone::from_u8(self.settings.emoji_skin_tone);
             let empty_img = if self.settings.dark {
@@ -4334,7 +5234,7 @@ impl App for AtlasApp {
                         self.items.get(*idx).map(|i| &i.kind),
                         Some(PaletteItemKind::Calculator(_))
                     ) {
-                        76.0
+                        CALC_CARD_HEIGHT
                     } else {
                         ROW_HEIGHT
                     };
@@ -4421,19 +5321,37 @@ impl App for AtlasApp {
                     screen.width(),
                     screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT,
                 );
-                if matches!(self.mode, PaletteMode::ClipboardHistory | PaletteMode::FileSearch) {
+                if matches!(
+                    self.mode,
+                    PaletteMode::ClipboardHistory
+                        | PaletteMode::CalculatorHistory
+                        | PaletteMode::FileSearch
+                ) {
                     let illus_img = if self.settings.dark {
                         self.empty_results_dark_img
                     } else {
                         self.empty_results_light_img
                     };
+                    let title_text = if self.mode == PaletteMode::CalculatorHistory {
+                        if self.query.trim().is_empty() {
+                            "No calculations yet"
+                        } else {
+                            "No matching calculations"
+                        }
+                    } else {
+                        "No Results"
+                    };
                     let title_style = TextStyle::new(14.5).weight(Weight::Medium);
-                    let title_l = ctx.text.layout("No Results", &title_style);
+                    let title_l = ctx.text.layout(title_text, &title_style);
                     let sub_msg = if self.mode == PaletteMode::ClipboardHistory
                         && self.query.trim().is_empty()
                         && self.clip_filter == ClipboardFilter::All
                     {
                         Some("Copy anything to save it to your clipboard history")
+                    } else if self.mode == PaletteMode::CalculatorHistory
+                        && self.query.trim().is_empty()
+                    {
+                        Some("Calculate math, units, currency, colors, weather, or stocks")
                     } else {
                         None
                     };
@@ -4505,7 +5423,7 @@ impl App for AtlasApp {
                     RowEntry::Item(idx) => {
                         let item = self.items[idx].clone();
                         let is_calc = matches!(item.kind, PaletteItemKind::Calculator(_));
-                        let h = if is_calc { 76.0 } else { ROW_HEIGHT };
+                        let h = if is_calc { CALC_CARD_HEIGHT } else { ROW_HEIGHT };
                         let r = rect(LIST_INSET_X, y, row_w, h);
 
                         if r.max.y > 0.0 && r.min.y < screen.height() {
@@ -4534,36 +5452,60 @@ impl App for AtlasApp {
 
                             let is_sel = idx == self.selected;
 
-                            if is_calc {
+                            if let PaletteItemKind::Calculator(ref calc) = item.kind {
+                                draw_calculator_card(
+                                    ctx,
+                                    content_layer,
+                                    list_area,
+                                    list_mask,
+                                    r,
+                                    calc,
+                                    is_sel,
+                                    self.settings.calc_syntax_highlighting,
+                                    tokens,
+                                );
+                            } else if let PaletteItemKind::CalcHistory(ref entry) = item.kind {
+                                let native_icon = self.resolve_native_icon(ctx, &item);
+                                let ans_style = TextStyle::new(13.5).weight(Weight::Semibold);
                                 let expr_style = TextStyle::new(13.5).weight(Weight::Medium);
-                                let val_style = TextStyle::new(26.0).weight(Weight::Semibold);
-                                let detail_style = TextStyle::new(12.0).weight(Weight::Medium);
-                                let expr_l = ctx.text.layout(&item.subtitle, &expr_style);
-                                let val_l = ctx.text.layout(&item.title, &val_style);
-                                let detail_l = ctx.text.layout(&item.kind_label, &detail_style);
+                                let ans_trunc = truncate_to_width(
+                                    ctx,
+                                    &entry.result,
+                                    &ans_style,
+                                    (row_w * 0.45).max(80.0),
+                                );
+                                let ans_l = ctx.text.layout(&ans_trunc, &ans_style);
+                                let max_expr_w = (row_w - 20.0 - 32.0 - ans_l.size.x - 24.0).max(60.0);
+                                let expr_trunc =
+                                    truncate_to_width(ctx, &entry.expression, &expr_style, max_expr_w);
+                                let expr_l = ctx.text.layout(&expr_trunc, &expr_style);
 
                                 let mut p = ctx.painter(content_layer, list_area);
                                 p.with_mask(list_mask, |p| {
-                                    let bg = if is_sel { tokens.selection() } else { tokens.card_fill() };
-                                    p.fill(r, tokens.card_corner(), bg);
-                                    p.stroke(r, tokens.card_corner(), 1.0, tokens.card_stroke());
-
-                                    let left_x = r.min.x + 18.0;
-                                    let right_x = r.max.x - 18.0;
+                                    if !is_sel && self.hover_armed && resp.hovered {
+                                        p.fill(r, tokens.row_corner(), tokens.row_hover());
+                                    }
+                                    let icon_rect =
+                                        rect(r.min.x + 10.0, r.center().y - 10.0, 20.0, 20.0);
+                                    self.draw_item_icon(
+                                        p,
+                                        icon_rect,
+                                        native_icon,
+                                        item.fallback_icon,
+                                        item.tint_index,
+                                        true,
+                                        tokens,
+                                    );
+                                    let cy = r.center().y;
                                     p.text(
-                                        vec2(left_x, r.center().y - expr_l.size.y * 0.5),
+                                        vec2(icon_rect.max.x + 11.0, cy - expr_l.size.y * 0.5),
                                         &expr_l,
                                         tokens.text_secondary(),
                                     );
                                     p.text(
-                                        vec2(right_x - val_l.size.x, r.center().y - val_l.size.y * 0.5 - 6.0),
-                                        &val_l,
+                                        vec2(r.max.x - 14.0 - ans_l.size.x, cy - ans_l.size.y * 0.5),
+                                        &ans_l,
                                         tokens.text_primary(),
-                                    );
-                                    p.text(
-                                        vec2(right_x - detail_l.size.x, r.center().y + 12.0),
-                                        &detail_l,
-                                        tokens.text_tertiary(),
                                     );
                                 });
                             } else {
@@ -4572,7 +5514,9 @@ impl App for AtlasApp {
                                         ClipboardKind::Image { image_path, .. } => {
                                             self.load_small_gpu_image(ctx, image_path)
                                         }
-                                        ClipboardKind::Link { favicon_path: Some(fp), .. } => {
+                                        ClipboardKind::Link { favicon_path: Some(fp), .. }
+                                            if self.settings.clipboard_show_link_previews =>
+                                        {
                                             self.load_small_gpu_image(ctx, fp)
                                         }
                                         ClipboardKind::Files { .. } => {
@@ -4606,10 +5550,57 @@ impl App for AtlasApp {
                                     24.0
                                 };
                                 let kind_l = ctx.text.layout(&item.kind_label, &sub_style);
+
+                                // Raycast-style inline Alias pill + Hotkey keycaps in Root Search
+                                let alias_style = TextStyle::new(11.5).weight(Weight::Medium);
+                                let alias_l = if !is_split_mode {
+                                    item.alias
+                                        .as_deref()
+                                        .map(|a| ctx.text.layout(&truncate_chars(a, 14), &alias_style))
+                                } else {
+                                    None
+                                };
+                                let hk_cap_style = TextStyle::new(11.0).weight(Weight::Medium);
+                                let hk_caps: Vec<std::rc::Rc<rust_glass::text::TextLayout>> =
+                                    if !is_split_mode {
+                                        item.hotkey
+                                            .as_deref()
+                                            .map(|h| {
+                                                h.split('+')
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|tok| ctx.text.layout(tok, &hk_cap_style))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                let alias_pill_w = alias_l
+                                    .as_ref()
+                                    .map(|l| (l.size.x + 14.0).max(26.0))
+                                    .unwrap_or(0.0);
+                                let hk_total_w = if hk_caps.is_empty() {
+                                    0.0
+                                } else {
+                                    hk_caps
+                                        .iter()
+                                        .map(|l| (l.size.x + 10.0).max(20.0))
+                                        .sum::<f32>()
+                                        + (hk_caps.len() - 1) as f32 * 3.5
+                                };
+                                let mut badges_reserve = 0.0_f32;
+                                if alias_pill_w > 0.0 {
+                                    badges_reserve += 9.0 + alias_pill_w;
+                                }
+                                if hk_total_w > 0.0 {
+                                    badges_reserve += (if alias_pill_w > 0.0 { 12.0 } else { 10.0 }) + hk_total_w;
+                                }
+
                                 let max_text_w = if is_split_mode {
                                     (row_w - icon_side - 33.0).max(40.0)
                                 } else {
-                                    (row_w - icon_side - kind_l.size.x - 48.0).max(80.0)
+                                    (row_w - icon_side - kind_l.size.x - badges_reserve - 52.0).max(80.0)
                                 };
 
                                 // In File Search split-pane, folders render `parent/` muted + `name` primary (Tinycast style)
@@ -4650,9 +5641,13 @@ impl App for AtlasApp {
                                     .as_deref()
                                     .map(|p| ctx.text.layout(p, &title_style));
                                 let title_l = ctx.text.layout(&display_title, &title_style);
-                                let sub_l = if !item.subtitle.is_empty() && !is_split_mode {
-                                    let trunc_sub = truncate_to_width(ctx, &item.subtitle, &sub_style, max_text_w);
-                                    Some(ctx.text.layout(&trunc_sub, &sub_style))
+                                // Raycast inline muted subtitle right beside title on the same horizontal line
+                                let inline_sub_style = TextStyle::new(13.0).weight(Weight::Medium);
+                                let sub_avail = (max_text_w - title_l.size.x - 10.0).max(0.0);
+                                let sub_l = if !item.subtitle.is_empty() && !is_split_mode && sub_avail > 28.0 {
+                                    let trunc_sub =
+                                        truncate_to_width(ctx, &item.subtitle, &inline_sub_style, sub_avail);
+                                    Some(ctx.text.layout(&trunc_sub, &inline_sub_style))
                                 } else {
                                     None
                                 };
@@ -4686,39 +5681,85 @@ impl App for AtlasApp {
                                         );
                                     }
 
+                                    let cy = r.center().y;
                                     let mut text_x = icon_rect.max.x + 11.0;
-                                    if let Some(sub) = &sub_l {
+                                    if let Some(pl) = &prefix_l {
                                         p.text(
-                                            vec2(text_x, r.center().y - title_l.size.y * 0.5 - 6.0),
-                                            &title_l,
-                                            tokens.text_primary(),
+                                            vec2(text_x, cy - pl.size.y * 0.5),
+                                            pl,
+                                            tokens.text_secondary(),
                                         );
+                                        text_x += pl.size.x;
+                                    }
+                                    p.text(
+                                        vec2(text_x, cy - title_l.size.y * 0.5),
+                                        &title_l,
+                                        tokens.text_primary(),
+                                    );
+                                    let mut cursor_x = text_x + title_l.size.x;
+
+                                    if let Some(sub) = &sub_l {
+                                        cursor_x += 8.0;
                                         p.text(
-                                            vec2(text_x, r.center().y + 3.0),
+                                            vec2(cursor_x, cy - sub.size.y * 0.5),
                                             sub,
                                             tokens.text_tertiary(),
                                         );
-                                    } else {
-                                        if let Some(pl) = &prefix_l {
-                                            p.text(
-                                                vec2(text_x, r.center().y - pl.size.y * 0.5),
-                                                pl,
-                                                tokens.text_secondary(),
-                                            );
-                                            text_x += pl.size.x;
+                                        cursor_x += sub.size.x;
+                                    }
+
+                                    // Borderless soft tinted capsule tag for Alias (distinct from physical keycaps)
+                                    if let Some(al) = &alias_l {
+                                        cursor_x += 9.0;
+                                        let pill_r = rect(cursor_x, cy - 9.5, alias_pill_w, 19.0);
+                                        let alias_bg = if tokens.dark {
+                                            Color::rgba(0.58, 0.68, 0.86, if is_sel { 0.20 } else { 0.13 })
+                                        } else {
+                                            Color::rgba(0.15, 0.25, 0.45, if is_sel { 0.12 } else { 0.08 })
+                                        };
+                                        let alias_ink = if is_sel {
+                                            tokens.text_secondary()
+                                        } else {
+                                            tokens.text_tertiary()
+                                        };
+                                        p.fill(pill_r, Corner::Capsule, alias_bg);
+                                        p.text_centered(pill_r, al, alias_ink, 1.0);
+                                        cursor_x = pill_r.max.x;
+                                    }
+
+                                    // Crisp bordered recessed physical keycaps for Global Hotkey
+                                    if !hk_caps.is_empty() {
+                                        cursor_x += if alias_l.is_some() { 12.0 } else { 10.0 };
+                                        let cap_bg = if tokens.dark {
+                                            Color::rgba(0.04, 0.05, 0.07, if is_sel { 0.54 } else { 0.36 })
+                                        } else {
+                                            Color::white(if is_sel { 0.88 } else { 0.72 })
+                                        };
+                                        let cap_stroke = if tokens.dark {
+                                            Color::white(if is_sel { 0.26 } else { 0.17 })
+                                        } else {
+                                            Color::black(if is_sel { 0.22 } else { 0.14 })
+                                        };
+                                        let cap_ink = if is_sel {
+                                            tokens.text_primary()
+                                        } else {
+                                            tokens.text_secondary()
+                                        };
+                                        for cap_l in &hk_caps {
+                                            let cw = (cap_l.size.x + 10.0).max(20.0);
+                                            let cap_r = rect(cursor_x, cy - 10.0, cw, 20.0);
+                                            p.fill(cap_r, Corner::Radius(4.5), cap_bg);
+                                            p.stroke(cap_r, Corner::Radius(4.5), 1.0, cap_stroke);
+                                            p.text_centered(cap_r, cap_l, cap_ink, 1.0);
+                                            cursor_x = cap_r.max.x + 3.5;
                                         }
-                                        p.text(
-                                            vec2(text_x, r.center().y - title_l.size.y * 0.5),
-                                            &title_l,
-                                            tokens.text_primary(),
-                                        );
                                     }
 
                                     if !is_split_mode {
                                         p.text(
                                             vec2(
                                                 r.max.x - 12.0 - kind_l.size.x,
-                                                r.center().y - kind_l.size.y * 0.5,
+                                                cy - kind_l.size.y * 0.5,
                                             ),
                                             &kind_l,
                                             tokens.text_secondary(),
@@ -4962,7 +6003,8 @@ impl App for AtlasApp {
                             og_fetched,
                         } => {
                             self.file_preview = None;
-                            if let Some(og_path) = og_image_path {
+                            let show_visual = self.settings.clipboard_show_link_previews;
+                            if show_visual && let Some(og_path) = og_image_path {
                                 self.ensure_static_stage_image(ctx, og_path);
                                 if let Some(&(img_id, iw, ih, _)) = self.gpu_media_frames.first() {
                                     let fitted = fit_aspect(stage_rect, iw as f32, ih as f32);
@@ -4984,12 +6026,16 @@ impl App for AtlasApp {
                                 if self.media_player.is_some() {
                                     self.stop_media(ctx);
                                 }
-                                let fav_img = favicon_path
-                                    .as_deref()
-                                    .and_then(|fp| self.load_small_gpu_image(ctx, fp));
+                                let fav_img = if show_visual {
+                                    favicon_path
+                                        .as_deref()
+                                        .and_then(|fp| self.load_small_gpu_image(ctx, fp))
+                                } else {
+                                    None
+                                };
                                 let head_text = title.as_deref().unwrap_or(url.as_str());
                                 let head_style = TextStyle::new(13.5).weight(Weight::Medium).wrap(stage_rect.width() - 32.0);
-                                let sub_text = if !*og_fetched {
+                                let sub_text = if show_visual && !*og_fetched {
                                     "Loading OpenGraph preview…".to_string()
                                 } else {
                                     truncate_middle(url, 56)
@@ -5254,6 +6300,7 @@ impl App for AtlasApp {
                 PaletteMode::Root => "Search for apps and commands...",
                 PaletteMode::FileSearch => "Search files...",
                 PaletteMode::ClipboardHistory => "Type to filter entries...",
+                PaletteMode::CalculatorHistory => "Calculate or search history...",
                 PaletteMode::EmojiPicker => "Search Emoji & Symbols...",
                 PaletteMode::Settings | PaletteMode::SendFeedback => "",
             };
@@ -5568,7 +6615,7 @@ impl App for AtlasApp {
                         );
                     }
                 }
-                PaletteMode::Settings | PaletteMode::SendFeedback => {}
+                PaletteMode::CalculatorHistory | PaletteMode::Settings | PaletteMode::SendFeedback => {}
             }
         }
 
@@ -5582,13 +6629,17 @@ impl App for AtlasApp {
         let filter_popup_id = Id::new(FILTER_POPUP_KEY);
         let media_overflow_id = Id::new(MEDIA_OVERFLOW_POPUP_KEY);
 
-        // Bottom-left control: Extension Pill (`Clipboard History` / `Search Files` / `Search Emoji & Symbols - <Name>`) or Root `=` Menu Button
+        // Bottom-left control: Extension Pill (`Clipboard History` / `Calculator History` / `Search Files` / `Search Emoji & Symbols - <Name>`) or Root `=` Menu Button
         let is_ext_mode = matches!(
             self.mode,
-            PaletteMode::ClipboardHistory | PaletteMode::FileSearch | PaletteMode::EmojiPicker
+            PaletteMode::ClipboardHistory
+                | PaletteMode::CalculatorHistory
+                | PaletteMode::FileSearch
+                | PaletteMode::EmojiPicker
         );
         let ext_label: Cow<'static, str> = match self.mode {
             PaletteMode::ClipboardHistory => Cow::Borrowed("Clipboard History"),
+            PaletteMode::CalculatorHistory => Cow::Borrowed("Calculator History"),
             PaletteMode::FileSearch => Cow::Borrowed("Search Files"),
             PaletteMode::EmojiPicker => {
                 if let Some(idx) = self.emoji_state.selected_item_idx()
@@ -5606,6 +6657,7 @@ impl App for AtlasApp {
         };
         let ext_icon_key = match self.mode {
             PaletteMode::ClipboardHistory => "nucleo:ClipboardHistory",
+            PaletteMode::CalculatorHistory => "nucleo:CalculatorHistory",
             PaletteMode::FileSearch => "nucleo:SearchFiles",
             PaletteMode::EmojiPicker => "nucleo:SearchEmoji",
             _ => "",
@@ -5685,27 +6737,42 @@ impl App for AtlasApp {
                         tokens.text_secondary().fade(fade),
                     );
                 } else {
-                    let c = tokens.text_primary().fade(fade);
-                    let cx = gel.rect.center().x;
-                    let cy = gel.rect.center().y;
-                    let half_w = 5.5 * gel.scale;
-                    let dy = 2.4 * gel.scale;
-                    p.line(vec2(cx - half_w, cy - dy), vec2(cx + half_w, cy - dy), 1.5, c);
-                    p.line(vec2(cx - half_w, cy + dy), vec2(cx + half_w, cy + dy), 1.5, c);
+                    let brand_key = if self.settings.dark { "brand:mark_dark" } else { "brand:mark_light" };
+                    if let Some(&img_id) = self.gpu_icons.get(brand_key) {
+                        let s = 18.0 * gel.scale;
+                        let ir = Rect::from_center_size(gel.rect.center(), vec2(s, s));
+                        p.image(
+                            ir,
+                            Corner::Radius(2.0),
+                            img_id,
+                            Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                            Color::WHITE.fade(fade),
+                        );
+                    } else {
+                        let c = tokens.text_primary().fade(fade);
+                        let cx = gel.rect.center().x;
+                        let cy = gel.rect.center().y;
+                        let half_w = 5.5 * gel.scale;
+                        let dy = 2.4 * gel.scale;
+                        p.line(vec2(cx - half_w, cy - dy), vec2(cx + half_w, cy - dy), 1.5, c);
+                        p.line(vec2(cx - half_w, cy + dy), vec2(cx + half_w, cy + dy), 1.5, c);
+                    }
                 }
             }
         }
 
         let primary_label = self.primary_action_label();
+        let has_primary = !primary_label.is_empty();
         let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
-        let primary_l = ctx.text.layout(primary_label.as_ref(), &lbl_style);
+        let primary_l = has_primary.then(|| ctx.text.layout(primary_label.as_ref(), &lbl_style));
         let actions_l = ctx.text.layout("Actions", &lbl_style);
 
-        let primary_btn_w = primary_l.size.x + 44.0;
+        let primary_btn_w = primary_l.as_ref().map(|l| l.size.x + 44.0).unwrap_or(0.0);
         let actions_btn_w = actions_l.size.x + 74.0;
         let capsule_h = 36.0;
         let capsule_pad = 4.0;
-        let capsule_w = primary_btn_w + actions_btn_w + capsule_pad * 2.0 + 4.0;
+        let sep_gap = if has_primary { 4.0 } else { 0.0 };
+        let capsule_w = primary_btn_w + actions_btn_w + capsule_pad * 2.0 + sep_gap;
         let capsule_rect = rect(
             screen.width() - 12.0 - capsule_w,
             center_y - capsule_h * 0.5,
@@ -5718,20 +6785,31 @@ impl App for AtlasApp {
             primary_btn_w,
             capsule_h - capsule_pad * 2.0,
         );
-        let actions_btn_rect = rect(
-            primary_btn_rect.max.x + 4.0,
-            capsule_rect.min.y + capsule_pad,
-            actions_btn_w,
-            capsule_h - capsule_pad * 2.0,
-        );
+        let actions_btn_rect = if has_primary {
+            rect(
+                primary_btn_rect.max.x + 4.0,
+                capsule_rect.min.y + capsule_pad,
+                actions_btn_w,
+                capsule_h - capsule_pad * 2.0,
+            )
+        } else {
+            rect(
+                capsule_rect.min.x + capsule_pad,
+                capsule_rect.min.y + capsule_pad,
+                actions_btn_w,
+                capsule_h - capsule_pad * 2.0,
+            )
+        };
 
-        let primary_resp = ctx.interact(
-            Id::new("footer_primary_btn"),
-            primary_btn_rect,
-            screen,
-            bar_layer,
-            Sense::Click,
-        );
+        let primary_resp = has_primary.then(|| {
+            ctx.interact(
+                Id::new("footer_primary_btn"),
+                primary_btn_rect,
+                screen,
+                bar_layer,
+                Sense::Click,
+            )
+        });
         let actions_resp = ctx.interact(
             Id::new("footer_actions_btn"),
             actions_btn_rect,
@@ -5739,10 +6817,18 @@ impl App for AtlasApp {
             bar_layer,
             Sense::Click,
         );
-        if primary_resp.hovered || actions_resp.hovered {
+        let p_hov = primary_resp.as_ref().is_some_and(|r| r.hovered);
+        let p_held = primary_resp.as_ref().is_some_and(|r| r.held);
+        let p_pressed = primary_resp.as_ref().is_some_and(|r| r.pressed);
+        let p_released = primary_resp.as_ref().is_some_and(|r| r.released);
+        let p_clicked = primary_resp.as_ref().is_some_and(|r| r.clicked);
+        let p_delta = primary_resp.as_ref().map(|r| r.delta).unwrap_or(Vec2::ZERO);
+        let p_ptr = primary_resp.as_ref().and_then(|r| r.pointer);
+
+        if p_hov || actions_resp.hovered {
             ctx.cursor = Cursor::Pointer;
         }
-        if primary_resp.clicked {
+        if p_clicked {
             self.execute_primary(ctx);
         }
         if actions_resp.clicked {
@@ -5757,20 +6843,23 @@ impl App for AtlasApp {
         let capsule_resp = Response {
             id: Id::new("footer_capsule_gel"),
             rect: capsule_rect,
-            hovered: primary_resp.hovered || actions_resp.hovered,
-            held: primary_resp.held || actions_resp.held,
-            pressed: primary_resp.pressed || actions_resp.pressed,
-            released: primary_resp.released || actions_resp.released,
+            hovered: p_hov || actions_resp.hovered,
+            held: p_held || actions_resp.held,
+            pressed: p_pressed || actions_resp.pressed,
+            released: p_released || actions_resp.released,
             clicked: false,
             double_clicked: false,
             secondary_clicked: false,
             focused: false,
             changed: false,
-            delta: if primary_resp.held { primary_resp.delta } else { actions_resp.delta },
-            pointer: primary_resp.pointer.or(actions_resp.pointer),
+            delta: if p_held { p_delta } else { actions_resp.delta },
+            pointer: p_ptr.or(actions_resp.pointer),
         };
         let cap_gel = PressEffect::update(ctx, &capsule_resp, 1.0);
-        let primary_hover = ctx.animate_bool(primary_resp.id, primary_resp.hovered, Tuning::SNAP);
+        let primary_hover = primary_resp
+            .as_ref()
+            .map(|r| ctx.animate_bool(r.id, r.hovered, Tuning::SNAP))
+            .unwrap_or(0.0);
         let actions_hover = ctx.animate_bool(
             actions_resp.id,
             actions_resp.hovered || ctx.popup_open(actions_popup_id),
@@ -5792,7 +6881,7 @@ impl App for AtlasApp {
             let mut p = ctx.painter(bar_layer, screen);
             p.glass(&g);
 
-            if primary_hover > 0.01 {
+            if has_primary && primary_hover > 0.01 {
                 p.fill(draw_primary, tokens.capsule_corner(), tokens.row_hover().fade(primary_hover));
             }
             if actions_hover > 0.01 {
@@ -5803,13 +6892,15 @@ impl App for AtlasApp {
                 );
             }
 
-            p.text_scaled(
-                vec2(draw_primary.min.x + 11.0, draw_primary.center().y - primary_l.size.y * 0.5),
-                &primary_l,
-                tokens.text_primary().fade(capsule_fade),
-                cap_gel.scale,
-                cap_gel.rect.center(),
-            );
+            if let Some(pl) = &primary_l {
+                p.text_scaled(
+                    vec2(draw_primary.min.x + 11.0, draw_primary.center().y - pl.size.y * 0.5),
+                    pl,
+                    tokens.text_primary().fade(capsule_fade),
+                    cap_gel.scale,
+                    cap_gel.rect.center(),
+                );
+            }
             p.text_scaled(
                 vec2(draw_actions.min.x + 9.0, draw_actions.center().y - actions_l.size.y * 0.5),
                 &actions_l,
@@ -5818,17 +6909,19 @@ impl App for AtlasApp {
                 cap_gel.rect.center(),
             );
         }
-        self.draw_keycap(
-            ctx,
-            bar_layer,
-            screen,
-            draw_primary.max.x - 5.0,
-            draw_primary.center().y,
-            "↵",
-            cap_gel.scale,
-            capsule_fade,
-            tokens,
-        );
+        if has_primary {
+            self.draw_keycap(
+                ctx,
+                bar_layer,
+                screen,
+                draw_primary.max.x - 5.0,
+                draw_primary.center().y,
+                "↵",
+                cap_gel.scale,
+                capsule_fade,
+                tokens,
+            );
+        }
         let k_left = self.draw_keycap(
             ctx,
             bar_layer,
@@ -6133,10 +7226,11 @@ impl App for AtlasApp {
         let filter_query = self.filter_search.clone();
         let ext_actions = self.ext_menu_actions();
         if is_ext_mode {
-            let ext_section_title = if self.mode == PaletteMode::ClipboardHistory {
-                "Clipboard History"
-            } else {
-                "File Search"
+            let ext_section_title = match self.mode {
+                PaletteMode::ClipboardHistory => "Clipboard History",
+                PaletteMode::CalculatorHistory => "Calculator History",
+                PaletteMode::EmojiPicker => "Emoji & Symbols",
+                _ => "File Search",
             };
             popup(ctx, ext_menu_popup_id, menu_btn_rect, 290.0, |ui| {
                 let hr = ui.allocate(vec2(ui.available_width(), 22.0));
@@ -6479,6 +7573,415 @@ impl AtlasApp {
                 );
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
+        }
+    }
+}
+
+fn calc_expr_font_size(chars: usize) -> f32 {
+    if chars <= 14 {
+        24.0
+    } else if chars <= 22 {
+        20.0
+    } else if chars <= 34 {
+        16.5
+    } else {
+        14.5
+    }
+}
+
+fn calc_ans_font_size(chars: usize) -> f32 {
+    if chars <= 14 {
+        25.0
+    } else if chars <= 22 {
+        21.0
+    } else if chars <= 34 {
+        17.5
+    } else {
+        15.0
+    }
+}
+
+fn draw_calc_arrow(p: &mut Painter, center: Vec2, col: Color) {
+    p.line(vec2(center.x - 8.5, center.y), vec2(center.x + 8.5, center.y), 1.6, col);
+    p.line(vec2(center.x + 3.5, center.y - 4.8), vec2(center.x + 8.5, center.y), 1.6, col);
+    p.line(vec2(center.x + 3.5, center.y + 4.8), vec2(center.x + 8.5, center.y), 1.6, col);
+}
+
+fn draw_calc_badge(
+    p: &mut Painter,
+    center: Vec2,
+    layout: &std::rc::Rc<rust_glass::text::TextLayout>,
+    tokens: PaletteTokens,
+) -> Rect {
+    let w = (layout.size.x + 16.0).max(32.0);
+    let h = (layout.size.y + 6.0).max(20.0);
+    let r = Rect::from_center_size(center, vec2(w, h));
+    let bg = if tokens.dark {
+        Color::rgba(0.0, 0.0, 0.0, 0.28)
+    } else {
+        Color::rgba(0.0, 0.0, 0.0, 0.06)
+    };
+    p.fill(r, Corner::Radius(5.5), bg);
+    p.stroke(r, Corner::Radius(5.5), 0.8, tokens.border().fade(0.65));
+    p.text_centered(r, layout, tokens.text_secondary(), 1.0);
+    r
+}
+
+fn draw_calc_checkerboard(p: &mut Painter, r: Rect) {
+    let cell = 8.0;
+    let inner = r.shrink(1.0);
+    let c_light = Color::rgba(0.86, 0.86, 0.88, 0.45);
+    let c_dark = Color::rgba(0.45, 0.45, 0.48, 0.45);
+    p.fill(r, Corner::Radius(9.0), c_dark);
+    let cols = (inner.width() / cell).ceil() as usize;
+    let rows = (inner.height() / cell).ceil() as usize;
+    for ry in 0..rows {
+        for rx in 0..cols {
+            if (rx + ry) % 2 == 1 {
+                continue;
+            }
+            if (rx == 0 || rx + 1 == cols) && (ry == 0 || ry + 1 == rows) {
+                continue;
+            }
+            let x0 = inner.min.x + rx as f32 * cell;
+            let y0 = inner.min.y + ry as f32 * cell;
+            let cw = (inner.max.x - x0).min(cell);
+            let ch = (inner.max.y - y0).min(cell);
+            p.fill(rect(x0, y0, cw, ch), Corner::Radius(0.0), c_light);
+        }
+    }
+}
+
+fn layout_calc_expr_spans(
+    ctx: &mut Context,
+    text: &str,
+    size: f32,
+    syntax_highlight: bool,
+    tokens: PaletteTokens,
+) -> (Vec<(std::rc::Rc<rust_glass::text::TextLayout>, Color)>, f32) {
+    if !syntax_highlight {
+        let l = ctx.text.layout(text, &TextStyle::new(size).weight(Weight::Semibold));
+        let w = l.size.x;
+        return (vec![(l, tokens.text_primary())], w);
+    }
+    let spans = calculator::highlight_spans(text);
+    let mut out = Vec::with_capacity(spans.len());
+    let mut total_w = 0.0_f32;
+    for sp in spans {
+        let (weight, col) = match sp.kind {
+            CalcTokenKind::Primary | CalcTokenKind::Number | CalcTokenKind::Unit => {
+                (Weight::Semibold, tokens.text_primary())
+            }
+            CalcTokenKind::Function => (
+                Weight::Semibold,
+                if tokens.dark { Color::hex(0x93C5FD) } else { Color::hex(0x2563EB) },
+            ),
+            CalcTokenKind::Operator | CalcTokenKind::Keyword | CalcTokenKind::Paren => (
+                Weight::Medium,
+                if tokens.dark {
+                    Color::rgba(0.60, 0.70, 0.84, 0.78)
+                } else {
+                    Color::rgba(0.26, 0.34, 0.48, 0.72)
+                },
+            ),
+        };
+        let l = ctx.text.layout(&sp.text, &TextStyle::new(size).weight(weight));
+        total_w += l.size.x;
+        out.push((l, col));
+    }
+    (out, total_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_calculator_card(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    mask: u32,
+    r: Rect,
+    calc: &CalcResult,
+    is_sel: bool,
+    syntax_highlight: bool,
+    tokens: PaletteTokens,
+) {
+    let bg = if is_sel { tokens.selection() } else { tokens.card_fill() };
+    let border = if is_sel { tokens.border() } else { tokens.card_stroke() };
+
+    match &calc.payload {
+        CalcPayload::Error(msg) => {
+            let msg_s = truncate_to_width(
+                ctx,
+                msg,
+                &TextStyle::new(13.5).weight(Weight::Medium),
+                (r.width() - 72.0).max(120.0),
+            );
+            let msg_l = ctx.text.layout(&msg_s, &TextStyle::new(13.5).weight(Weight::Medium));
+            let total_w = 24.0 + msg_l.size.x;
+            let start_x = r.center().x - total_w * 0.5;
+            let mut p = ctx.painter(layer, clip);
+            p.with_mask(mask, |p| {
+                p.fill(r, tokens.card_corner(), bg);
+                p.stroke(r, tokens.card_corner(), 1.0, border);
+                p.icon(
+                    vec2(start_x + 8.0, r.center().y),
+                    16.0,
+                    Icon::Info,
+                    tokens.text_secondary(),
+                );
+                p.text(
+                    vec2(start_x + 24.0, r.center().y - msg_l.size.y * 0.5),
+                    &msg_l,
+                    tokens.text_secondary(),
+                );
+            });
+        }
+        CalcPayload::Loading(msg) => {
+            let msg_l = ctx.text.layout(msg, &TextStyle::new(13.5).weight(Weight::Medium));
+            let pulse = ((ctx.time * 4.2).sin() * 0.5 + 0.5) as f32;
+            let total_w = 24.0 + msg_l.size.x;
+            let start_x = r.center().x - total_w * 0.5;
+            let mut p = ctx.painter(layer, clip);
+            p.with_mask(mask, |p| {
+                p.fill(r, tokens.card_corner(), bg);
+                p.stroke(r, tokens.card_corner(), 1.0, border);
+                let dc = vec2(start_x + 7.0, r.center().y);
+                let outer = 9.0 + pulse * 6.0;
+                p.fill(
+                    Rect::from_center_size(dc, vec2(outer, outer)),
+                    Corner::Capsule,
+                    Color::hex(0x60A5FA).fade(0.28 * (1.0 - pulse * 0.5)),
+                );
+                p.fill(
+                    Rect::from_center_size(dc, vec2(6.5, 6.5)),
+                    Corner::Capsule,
+                    Color::hex(0x60A5FA).fade(0.55 + pulse * 0.45),
+                );
+                p.text(
+                    vec2(start_x + 24.0, r.center().y - msg_l.size.y * 0.5),
+                    &msg_l,
+                    tokens.text_secondary(),
+                );
+            });
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        CalcPayload::Value { display, .. } => {
+            let left_rect = rect(r.min.x + 12.0, r.min.y, r.width() * 0.44 - 12.0, r.height());
+            let center_x = r.min.x + r.width() * 0.50;
+            let right_rect = rect(
+                r.min.x + r.width() * 0.56,
+                r.min.y,
+                r.width() * 0.44 - 12.0,
+                r.height(),
+            );
+            let badge_style = TextStyle::new(11.5).weight(Weight::Medium);
+            let has_fresh = calc.freshness.is_some();
+            let main_cy = r.min.y + if has_fresh { 39.0 } else { 42.0 };
+            let pill_cy = r.min.y + if has_fresh { 71.0 } else { 75.0 };
+
+            if let CalcKind::Color {
+                rgba,
+                swatch_card: true,
+                formats,
+            } = &calc.kind
+            {
+                let mut fs = calc_expr_font_size(display.chars().count()).min(22.0);
+                let max_lw = (left_rect.width() - 18.0).max(80.0);
+                let mut val_l = ctx.text.layout(display, &TextStyle::new(fs).weight(Weight::Semibold));
+                if val_l.size.x > max_lw {
+                    fs = (fs * (max_lw / val_l.size.x)).max(12.0);
+                    val_l = ctx.text.layout(display, &TextStyle::new(fs).weight(Weight::Semibold));
+                }
+                let src_badge_l = calc
+                    .source_badge
+                    .as_deref()
+                    .map(|b| ctx.text.layout(b, &badge_style));
+                let sec_caption = formats
+                    .iter()
+                    .find(|(_, v)| !v.eq_ignore_ascii_case(display))
+                    .map(|(_, v)| v.as_str())
+                    .or(calc.target_badge.as_deref());
+                let sec_l = sec_caption.map(|s| {
+                    let t = truncate_to_width(ctx, s, &badge_style, right_rect.width() - 16.0);
+                    ctx.text.layout(&t, &badge_style)
+                });
+
+                let swatch_r =
+                    Rect::from_center_size(vec2(right_rect.center().x, r.min.y + 42.0), vec2(112.0, 44.0));
+                let col = Color::rgba(
+                    rgba[0] as f32 / 255.0,
+                    rgba[1] as f32 / 255.0,
+                    rgba[2] as f32 / 255.0,
+                    rgba[3] as f32 / 255.0,
+                );
+                let mut p = ctx.painter(layer, clip);
+                p.with_mask(mask, |p| {
+                    p.fill(r, tokens.card_corner(), bg);
+                    p.stroke(r, tokens.card_corner(), 1.0, border);
+                    p.text(
+                        vec2(left_rect.center().x - val_l.size.x * 0.5, main_cy - val_l.size.y * 0.5),
+                        &val_l,
+                        tokens.text_primary(),
+                    );
+                    if let Some(bl) = &src_badge_l {
+                        draw_calc_badge(p, vec2(left_rect.center().x, pill_cy), bl, tokens);
+                    }
+                    draw_calc_arrow(p, vec2(center_x, r.center().y), tokens.text_tertiary());
+                    if rgba[3] < 255 {
+                        draw_calc_checkerboard(p, swatch_r);
+                    }
+                    p.fill(swatch_r, Corner::Radius(9.0), col);
+                    p.stroke(swatch_r.shrink(0.5), Corner::Radius(8.5), 1.0, Color::white(0.22));
+                    if let Some(sl) = &sec_l {
+                        p.text(
+                            vec2(right_rect.center().x - sl.size.x * 0.5, swatch_r.max.y + 10.0),
+                            sl,
+                            tokens.text_secondary(),
+                        );
+                    }
+                });
+                return;
+            }
+
+            let left_dot_rgba = match &calc.kind {
+                CalcKind::Color {
+                    rgba,
+                    swatch_card: false,
+                    ..
+                } => Some(*rgba),
+                _ => None,
+            };
+            let dot_reserve = if left_dot_rgba.is_some() { 24.0 } else { 0.0 };
+            let max_lw = (left_rect.width() - 18.0 - dot_reserve).max(70.0);
+            let mut expr_fs = calc_expr_font_size(calc.expression.chars().count());
+            let (mut expr_spans, mut expr_w) =
+                layout_calc_expr_spans(ctx, &calc.expression, expr_fs, syntax_highlight, tokens);
+            if expr_w > max_lw {
+                expr_fs = (expr_fs * (max_lw / expr_w)).max(12.0);
+                let res = layout_calc_expr_spans(ctx, &calc.expression, expr_fs, syntax_highlight, tokens);
+                expr_spans = res.0;
+                expr_w = res.1;
+            }
+            let src_badge_l = calc
+                .source_badge
+                .as_deref()
+                .map(|b| ctx.text.layout(b, &badge_style));
+
+            let max_rw = (right_rect.width() - 18.0).max(70.0);
+            let mut ans_fs = calc_ans_font_size(display.chars().count());
+            let mut ans_l = ctx.text.layout(display, &TextStyle::new(ans_fs).weight(Weight::Semibold));
+            if ans_l.size.x > max_rw {
+                ans_fs = (ans_fs * (max_rw / ans_l.size.x)).max(12.0);
+                ans_l = ctx.text.layout(display, &TextStyle::new(ans_fs).weight(Weight::Semibold));
+            }
+
+            let weather_badge_text = match &calc.kind {
+                CalcKind::Weather {
+                    condition,
+                    feels_like_c,
+                    wind_kmh,
+                    ..
+                } => Some(format!(
+                    "{condition} · Feels {:.0}°C · {:.0} km/h",
+                    feels_like_c, wind_kmh
+                )),
+                _ => None,
+            };
+            let target_badge_str = weather_badge_text
+                .as_deref()
+                .or(calc.target_badge.as_deref())
+                .map(|b| truncate_to_width(ctx, b, &badge_style, right_rect.width() - 28.0));
+            let tgt_badge_l = target_badge_str
+                .as_deref()
+                .map(|b| ctx.text.layout(b, &badge_style));
+
+            let stock_delta = match &calc.kind {
+                CalcKind::Stock { change_pct, .. } => {
+                    let s = format!("{:+.2}%", change_pct);
+                    let col = if *change_pct >= 0.0 {
+                        Color::hex(0x34D399)
+                    } else {
+                        Color::hex(0xF87171)
+                    };
+                    Some((
+                        ctx.text.layout(&s, &TextStyle::new(11.0).weight(Weight::Semibold)),
+                        col,
+                    ))
+                }
+                _ => None,
+            };
+
+            let fresh_l = calc
+                .freshness
+                .as_deref()
+                .map(|f| ctx.text.layout(f, &TextStyle::new(10.5).weight(Weight::Regular)));
+
+            let mut p = ctx.painter(layer, clip);
+            p.with_mask(mask, |p| {
+                p.fill(r, tokens.card_corner(), bg);
+                p.stroke(r, tokens.card_corner(), 1.0, border);
+
+                // Left expression (+ optional color dot)
+                let left_group_w = expr_w + dot_reserve;
+                let mut lx = left_rect.center().x - left_group_w * 0.5;
+                if let Some(rgba) = left_dot_rgba {
+                    let dr = Rect::from_center_size(vec2(lx + 8.0, main_cy), vec2(16.0, 16.0));
+                    let dc = Color::rgba(
+                        rgba[0] as f32 / 255.0,
+                        rgba[1] as f32 / 255.0,
+                        rgba[2] as f32 / 255.0,
+                        rgba[3] as f32 / 255.0,
+                    );
+                    p.fill(dr, Corner::Radius(4.5), dc);
+                    p.stroke(dr, Corner::Radius(4.5), 1.0, Color::white(0.25));
+                    lx += dot_reserve;
+                }
+                for (l, col) in &expr_spans {
+                    p.text(vec2(lx, main_cy - l.size.y * 0.5), l, *col);
+                    lx += l.size.x;
+                }
+                if let Some(bl) = &src_badge_l {
+                    draw_calc_badge(p, vec2(left_rect.center().x, pill_cy), bl, tokens);
+                }
+
+                // Center arrow + freshness caption
+                let arrow_y = if fresh_l.is_some() {
+                    r.center().y - 10.0
+                } else {
+                    r.center().y
+                };
+                draw_calc_arrow(p, vec2(center_x, arrow_y), tokens.text_tertiary());
+                if let Some(fl) = &fresh_l {
+                    p.text(
+                        vec2(center_x - fl.size.x * 0.5, r.max.y - 18.0),
+                        fl,
+                        tokens.text_tertiary(),
+                    );
+                }
+
+                // Right answer + badge (+ optional stock delta pill)
+                p.text(
+                    vec2(right_rect.center().x - ans_l.size.x * 0.5, main_cy - ans_l.size.y * 0.5),
+                    &ans_l,
+                    tokens.text_primary(),
+                );
+                if let Some((dl, dcol)) = &stock_delta {
+                    let bw = tgt_badge_l
+                        .as_ref()
+                        .map(|l| (l.size.x + 16.0).max(32.0))
+                        .unwrap_or(0.0);
+                    let dw = dl.size.x + 12.0;
+                    let gap = if bw > 0.0 { 6.0 } else { 0.0 };
+                    let start_x = right_rect.center().x - (bw + gap + dw) * 0.5;
+                    if let Some(bl) = &tgt_badge_l {
+                        draw_calc_badge(p, vec2(start_x + bw * 0.5, pill_cy), bl, tokens);
+                    }
+                    let dr = rect(start_x + bw + gap, pill_cy - 10.0, dw, 20.0);
+                    p.fill(dr, Corner::Radius(5.5), dcol.fade(0.16));
+                    p.text_centered(dr, dl, *dcol, 1.0);
+                } else if let Some(bl) = &tgt_badge_l {
+                    draw_calc_badge(p, vec2(right_rect.center().x, pill_cy), bl, tokens);
+                }
+            });
         }
     }
 }

@@ -1,15 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="558" viewBox="0 0 1040 558" role="img" aria-label="Atlas Raycast Port Progress: 101 of 233 complete, 2 in progress">
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="558" viewBox="0 0 1040 558" role="img" aria-label="Atlas Raycast Port Progress: 122 of 238 complete, 0 in progress">
   <style>text { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif; }</style>
   <rect width="1040" height="558" fill="#0d1117"/>
-  <text x="12" y="22" font-size="16" font-weight="700" fill="#f0f6fc">Raycast features*: 43.8% (101/233 done, 2 in progress)</text>
+  <text x="12" y="22" font-size="16" font-weight="700" fill="#f0f6fc">Raycast features*: 51.3% (122/238 done)</text>
   <rect x="932.0" y="11" width="10" height="10" fill="#505760" stroke="#090c10" stroke-width="0.6"/>
-  <text x="946.0" y="20" font-size="11" fill="#8b949e">Planned (130)</text>
+  <text x="946.0" y="20" font-size="11" fill="#8b949e">Planned (116)</text>
   <rect x="812.0" y="11" width="10" height="10" fill="#d29922" stroke="#090c10" stroke-width="0.6"/>
-  <text x="826.0" y="20" font-size="11" fill="#8b949e">In Progress (2)</text>
+  <text x="826.0" y="20" font-size="11" fill="#8b949e">In Progress (0)</text>
   <rect x="698.0" y="11" width="10" height="10" fill="#2ea043" stroke="#090c10" stroke-width="0.6"/>
-  <text x="712.0" y="20" font-size="11" fill="#8b949e">Complete (101)</text>
-  <text x="12" y="56" font-size="13.5" font-weight="700" fill="#f0f6fc">Large subsystems: 57.5% (61/106)</text>
-  <text x="534" y="56" font-size="13.5" font-weight="700" fill="#f0f6fc">Medium modules: 50.7% (34/69)</text>
+  <text x="712.0" y="20" font-size="11" fill="#8b949e">Complete (122)</text>
+  <text x="12" y="56" font-size="13.5" font-weight="700" fill="#f0f6fc">Large subsystems: 60.4% (64/106)</text>
+  <text x="534" y="56" font-size="13.5" font-weight="700" fill="#f0f6fc">Medium modules: 64.9% (48/74)</text>
   <rect x="12" y="65" width="508" height="330" fill="#11161d" stroke="#000000" stroke-width="1"/>
   <rect x="534" y="65" width="494" height="330" fill="#11161d" stroke="#000000" stroke-width="1"/>
   <rect x="12" y="430" width="1016" height="114" fill="#11161d" stroke="#000000" stroke-width="1"/>
@@ -49,7 +49,7 @@
   <rect x="89.0" y="222.0" width="32.6" height="32.6" fill="#2ea043"><title>FileSearch · Open in Terminal (Ctrl+T) &amp; searchable filter menu — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="core-launcher">
-  <title>CoreLauncher: 17/19 complete, 2 planned</title>
+  <title>CoreLauncher: 19/19 complete, 0 planned</title>
   <rect x="12" y="258.7" width="220.5" height="136.3" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
   <rect x="12.5" y="259.2" width="219.5" height="17.0" fill="#2b313a"/>
   <line x1="12" y1="275.7" x2="232.5" y2="275.7" stroke="#090c10" stroke-width="1"/>
@@ -72,8 +72,8 @@
   <rect x="16.6" y="351.4" width="29.2" height="29.2" fill="#2ea043"><title>CoreLauncher · Keyboard navigation &amp; Esc dismiss stack — Complete</title></rect>
   <rect x="47.0" y="351.4" width="29.2" height="29.2" fill="#2ea043"><title>CoreLauncher · Single-instance guard &amp; tray lifecycle — Complete</title></rect>
   <rect x="77.3" y="351.4" width="29.2" height="29.2" fill="#2ea043"><title>CoreLauncher · Extension pill menu &amp; Send Feedback (GitHub Issues) — Complete</title></rect>
-  <rect x="107.7" y="351.4" width="29.2" height="29.2" fill="#505760"><title>CoreLauncher · Custom per-command global hotkeys — Planned</title></rect>
-  <rect x="138.0" y="351.4" width="29.2" height="29.2" fill="#505760"><title>CoreLauncher · Short command aliases in root bar — Planned</title></rect>
+  <rect x="107.7" y="351.4" width="29.2" height="29.2" fill="#2ea043"><title>CoreLauncher · Custom per-command global hotkeys — Complete</title></rect>
+  <rect x="138.0" y="351.4" width="29.2" height="29.2" fill="#2ea043"><title>CoreLauncher · Short command aliases in root bar — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="window-mgmt">
   <title>WindowMgmt: 0/16 complete, 16 planned</title>
@@ -146,7 +146,7 @@
   <rect x="272.6" y="359.7" width="31.2" height="31.2" fill="#2ea043"><title>Actions · Clipboard pin / delete / clear actions — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="system-shell">
-  <title>SystemShell: 3/14 complete, 11 planned</title>
+  <title>SystemShell: 4/14 complete, 10 planned</title>
   <rect x="376.2" y="241.0" width="143.8" height="154.0" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
   <rect x="376.7" y="241.5" width="142.8" height="17.0" fill="#2b313a"/>
   <line x1="376.2" y1="258.0" x2="520.0" y2="258.0" stroke="#090c10" stroke-width="1"/>
@@ -155,152 +155,157 @@
   <rect x="384.0" y="262.6" width="31.2" height="31.2" fill="#2ea043"><title>SystemShell · Lock Screen command — Complete</title></rect>
   <rect x="416.3" y="262.6" width="31.2" height="31.2" fill="#2ea043"><title>SystemShell · Empty Recycle Bin command — Complete</title></rect>
   <rect x="448.7" y="262.6" width="31.2" height="31.2" fill="#2ea043"><title>SystemShell · Open Windows Settings command — Complete</title></rect>
-  <rect x="481.1" y="262.6" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Sleep command — Planned</title></rect>
-  <rect x="384.0" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Hibernate command — Planned</title></rect>
-  <rect x="416.3" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Restart command — Planned</title></rect>
-  <rect x="448.7" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Shut Down command — Planned</title></rect>
-  <rect x="481.1" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Sign Out command — Planned</title></rect>
-  <rect x="384.0" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · System volume &amp; mute controls — Planned</title></rect>
-  <rect x="416.3" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Display brightness control — Planned</title></rect>
-  <rect x="448.7" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Audio output device switcher — Planned</title></rect>
-  <rect x="481.1" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Quit / Force Quit running apps — Planned</title></rect>
-  <rect x="384.0" y="359.7" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Uninstall installed apps — Planned</title></rect>
-  <rect x="416.3" y="359.7" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Launch at Windows login toggle — Planned</title></rect>
+  <rect x="481.1" y="262.6" width="31.2" height="31.2" fill="#2ea043"><title>SystemShell · Launch at Windows login toggle — Complete</title></rect>
+  <rect x="384.0" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Sleep command — Planned</title></rect>
+  <rect x="416.3" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Hibernate command — Planned</title></rect>
+  <rect x="448.7" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Restart command — Planned</title></rect>
+  <rect x="481.1" y="295.0" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Shut Down command — Planned</title></rect>
+  <rect x="384.0" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Sign Out command — Planned</title></rect>
+  <rect x="416.3" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · System volume &amp; mute controls — Planned</title></rect>
+  <rect x="448.7" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Display brightness control — Planned</title></rect>
+  <rect x="481.1" y="327.4" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Audio output device switcher — Planned</title></rect>
+  <rect x="384.0" y="359.7" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Quit / Force Quit running apps — Planned</title></rect>
+  <rect x="416.3" y="359.7" width="31.2" height="31.2" fill="#505760"><title>SystemShell · Uninstall installed apps — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="clipboard">
   <title>Clipboard: 17/17 complete, 0 planned</title>
-  <rect x="534" y="65" width="193.3" height="207.8" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="534.5" y="65.5" width="192.3" height="17.0" fill="#2b313a"/>
-  <line x1="534" y1="82.0" x2="727.3" y2="82.0" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-clipboard"><rect x="537.0" y="65.0" width="187.3" height="17.0"/></clipPath>
+  <rect x="534" y="65" width="193.6" height="193.4" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="534.5" y="65.5" width="192.6" height="17.0" fill="#2b313a"/>
+  <line x1="534" y1="82.0" x2="727.6" y2="82.0" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-clipboard"><rect x="537.0" y="65.0" width="187.6" height="17.0"/></clipPath>
   <text x="538.5" y="77.2" clip-path="url(#clip-clipboard)" font-size="10.5" font-weight="600" fill="#f0f6fc">Clipboard</text>
-  <rect x="538.6" y="104.1" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · GetClipboardSequenceNumber watcher — Complete</title></rect>
-  <rect x="575.7" y="104.1" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Unlimited history store (optional retention) — Complete</title></rect>
-  <rect x="612.7" y="104.1" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Persistent disk history &amp; media cache — Complete</title></rect>
-  <rect x="649.8" y="104.1" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Searchable Clipboard History view — Complete</title></rect>
-  <rect x="686.8" y="104.1" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Type filter dropdown (7 Raycast filters) — Complete</title></rect>
-  <rect x="538.6" y="141.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Image, file-drop, link, email &amp; color types — Complete</title></rect>
-  <rect x="575.7" y="141.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Live OpenGraph cards &amp; favicons for links — Complete</title></rect>
-  <rect x="612.7" y="141.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Shared File Search media/code preview &amp; Information panel — Complete</title></rect>
-  <rect x="649.8" y="141.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Source app detection with native icons — Complete</title></rect>
-  <rect x="686.8" y="141.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Copy selected entry (text/image/files) — Complete</title></rect>
-  <rect x="538.6" y="178.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Paste directly into active app — Complete</title></rect>
-  <rect x="575.7" y="178.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Dynamic Paste to &lt;App&gt; label &amp; copy count metadata — Complete</title></rect>
-  <rect x="612.7" y="178.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Pin / unpin, rename &amp; edit entries — Complete</title></rect>
-  <rect x="649.8" y="178.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Auto background OCR &amp; searchable image text — Complete</title></rect>
-  <rect x="686.8" y="178.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Paste Sequentially &amp; Reset Paste Sequence — Complete</title></rect>
-  <rect x="538.6" y="215.3" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Save image as file &amp; Save as Snippet/Quicklink — Complete</title></rect>
-  <rect x="575.7" y="215.3" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Delete single, recent &amp; all with confirmations — Complete</title></rect>
+  <rect x="538.6" y="96.8" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · GetClipboardSequenceNumber watcher — Complete</title></rect>
+  <rect x="575.7" y="96.8" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Unlimited history store (optional retention) — Complete</title></rect>
+  <rect x="612.8" y="96.8" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Persistent disk history &amp; media cache — Complete</title></rect>
+  <rect x="650.0" y="96.8" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Searchable Clipboard History view — Complete</title></rect>
+  <rect x="687.1" y="96.8" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Type filter dropdown (7 Raycast filters) — Complete</title></rect>
+  <rect x="538.6" y="133.9" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Image, file-drop, link, email &amp; color types — Complete</title></rect>
+  <rect x="575.7" y="133.9" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Live OpenGraph cards &amp; favicons for links — Complete</title></rect>
+  <rect x="612.8" y="133.9" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Shared File Search media/code preview &amp; Information panel — Complete</title></rect>
+  <rect x="650.0" y="133.9" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Source app detection with native icons — Complete</title></rect>
+  <rect x="687.1" y="133.9" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Copy selected entry (text/image/files) — Complete</title></rect>
+  <rect x="538.6" y="171.0" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Paste directly into active app — Complete</title></rect>
+  <rect x="575.7" y="171.0" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Dynamic Paste to &lt;App&gt; label &amp; copy count metadata — Complete</title></rect>
+  <rect x="612.8" y="171.0" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Pin / unpin, rename &amp; edit entries — Complete</title></rect>
+  <rect x="650.0" y="171.0" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Auto background OCR &amp; searchable image text — Complete</title></rect>
+  <rect x="687.1" y="171.0" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Paste Sequentially &amp; Reset Paste Sequence — Complete</title></rect>
+  <rect x="538.6" y="208.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Save image as file &amp; Save as Snippet/Quicklink — Complete</title></rect>
+  <rect x="575.7" y="208.2" width="35.9" height="35.9" fill="#2ea043"><title>Clipboard · Delete single, recent &amp; all with confirmations — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="settings">
-  <title>Settings: 8/10 complete, 1 in progress, 1 planned</title>
-  <rect x="534" y="272.8" width="193.3" height="122.2" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="534.5" y="273.3" width="192.3" height="17.0" fill="#2b313a"/>
-  <line x1="534" y1="289.8" x2="727.3" y2="289.8" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-settings"><rect x="537.0" y="272.8" width="187.3" height="17.0"/></clipPath>
-  <text x="538.5" y="285.0" clip-path="url(#clip-settings)" font-size="10.5" font-weight="600" fill="#f0f6fc">Settings</text>
-  <rect x="538.6" y="306.2" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Atlas Settings view (Ctrl+,) — Complete</title></rect>
-  <rect x="575.7" y="306.2" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Dark / Light glass segmented toggle — Complete</title></rect>
-  <rect x="612.7" y="306.2" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Squircle / Rounded segmented toggle — Complete</title></rect>
-  <rect x="649.8" y="306.2" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Compact Bar Mode toggle — Complete</title></rect>
-  <rect x="686.8" y="306.2" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Auto-dismiss on blur toggle — Complete</title></rect>
-  <rect x="538.6" y="343.3" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Spring animations toggle — Complete</title></rect>
-  <rect x="575.7" y="343.3" width="35.9" height="35.9" fill="#2ea043"><title>Settings · Glass Tint live slider — Complete</title></rect>
-  <rect x="612.7" y="343.3" width="35.9" height="35.9" fill="#2ea043"><title>Settings · File indexer live telemetry status — Complete</title></rect>
-  <rect x="649.8" y="343.3" width="35.9" height="35.9" fill="#d29922"><title>Settings · Revamped multi-tab Settings window — In Progress</title></rect>
-  <rect x="686.8" y="343.3" width="35.9" height="35.9" fill="#505760"><title>Settings · Per-command hotkey &amp; alias editor — Planned</title></rect>
-</g>
-<g class="mod-box" data-mod="quicklinks">
-  <title>Quicklinks: 3/8 complete, 1 in progress, 4 planned</title>
-  <rect x="727.3" y="65" width="150.3" height="125.7" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="727.8" y="65.5" width="149.3" height="17.0" fill="#2b313a"/>
-  <line x1="727.3" y1="82.0" x2="877.6" y2="82.0" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-quicklinks"><rect x="730.3" y="65.0" width="144.3" height="17.0"/></clipPath>
-  <text x="731.8" y="77.2" clip-path="url(#clip-quicklinks)" font-size="10.5" font-weight="600" fill="#f0f6fc">Quicklinks</text>
-  <rect x="731.9" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Quicklinks · Save as Quicklink action (Ctrl+S) — Complete</title></rect>
-  <rect x="767.5" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Quicklinks · Persist entries in settings.json — Complete</title></rect>
-  <rect x="803.0" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Quicklinks · Search &amp; launch quicklinks in root bar — Complete</title></rect>
-  <rect x="838.6" y="101.6" width="34.4" height="34.4" fill="#d29922"><title>Quicklinks · Quicklinks management UI in Settings — In Progress</title></rect>
-  <rect x="731.9" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Quicklinks · Create / Edit / Delete quicklink form — Planned</title></rect>
-  <rect x="767.5" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Quicklinks · {argument} dynamic placeholders — Planned</title></rect>
-  <rect x="803.0" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Quicklinks · {clipboard} &amp; {selection} variables — Planned</title></rect>
-  <rect x="838.6" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Quicklinks · Custom app &amp; favicon picker — Planned</title></rect>
+  <title>Settings: 12/12 complete, 0 planned</title>
+  <rect x="534" y="258.4" width="193.6" height="136.6" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="534.5" y="258.9" width="192.6" height="17.0" fill="#2b313a"/>
+  <line x1="534" y1="275.4" x2="727.6" y2="275.4" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-settings"><rect x="537.0" y="258.4" width="187.6" height="17.0"/></clipPath>
+  <text x="538.5" y="270.6" clip-path="url(#clip-settings)" font-size="10.5" font-weight="600" fill="#f0f6fc">Settings</text>
+  <rect x="556.7" y="280.0" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Atlas Settings view (Ctrl+, &amp; Ctrl+Alt+,) — Complete</title></rect>
+  <rect x="594.0" y="280.0" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Dark / Light glass appearance selector — Complete</title></rect>
+  <rect x="631.4" y="280.0" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Squircle / Rounded corner style toggle — Complete</title></rect>
+  <rect x="668.8" y="280.0" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Visual Compact / Expanded Window Mode cards — Complete</title></rect>
+  <rect x="556.7" y="317.4" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Auto-dismiss on blur &amp; Pop to Root timeout — Complete</title></rect>
+  <rect x="594.0" y="317.4" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Spring animations &amp; Escape key behavior — Complete</title></rect>
+  <rect x="631.4" y="317.4" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Glass Tint live slider — Complete</title></rect>
+  <rect x="668.8" y="317.4" width="36.2" height="36.2" fill="#2ea043"><title>Settings · File indexer live telemetry &amp; Rebuild Index — Complete</title></rect>
+  <rect x="556.7" y="354.7" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Tinycast-ratio 10-pane sidebar with &lt; | &gt; history — Complete</title></rect>
+  <rect x="594.0" y="354.7" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Global Settings search (Ctrl+F) with animated reveal — Complete</title></rect>
+  <rect x="631.4" y="354.7" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Global ShortcutRecorder &amp; per-item alias/visibility editor — Complete</title></rect>
+  <rect x="668.8" y="354.7" width="36.2" height="36.2" fill="#2ea043"><title>Settings · Per-extension panes (Clipboard, File Search, Emoji) — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="calculator">
-  <title>Calculator: 6/8 complete, 2 planned</title>
-  <rect x="877.7" y="65" width="150.3" height="125.7" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="878.2" y="65.5" width="149.3" height="17.0" fill="#2b313a"/>
-  <line x1="877.7" y1="82.0" x2="1028.0" y2="82.0" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-calculator"><rect x="880.7" y="65.0" width="144.3" height="17.0"/></clipPath>
-  <text x="882.2" y="77.2" clip-path="url(#clip-calculator)" font-size="10.5" font-weight="600" fill="#f0f6fc">Calculator</text>
-  <rect x="882.3" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Arithmetic &amp; operator precedence — Complete</title></rect>
-  <rect x="917.9" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Powers, sqrt, trig, log &amp; rounding — Complete</title></rect>
-  <rect x="953.5" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Percentages &amp; X% of Y phrase — Complete</title></rect>
-  <rect x="989.0" y="101.6" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Constants (pi, e) — Complete</title></rect>
-  <rect x="882.3" y="137.2" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Hex (0x) &amp; binary (0b) evaluation — Complete</title></rect>
-  <rect x="917.9" y="137.2" width="34.4" height="34.4" fill="#2ea043"><title>Calculator · Copy result &amp; expression actions — Complete</title></rect>
-  <rect x="953.5" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Calculator · Unit &amp; currency conversion — Planned</title></rect>
-  <rect x="989.0" y="137.2" width="34.4" height="34.4" fill="#505760"><title>Calculator · Timezone &amp; natural date math — Planned</title></rect>
+  <title>Calculator: 11/11 complete, 0 planned</title>
+  <rect x="727.6" y="65" width="173.9" height="139.3" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="728.1" y="65.5" width="172.9" height="17.0" fill="#2b313a"/>
+  <line x1="727.6" y1="82.0" x2="901.5" y2="82.0" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-calculator"><rect x="730.6" y="65.0" width="167.9" height="17.0"/></clipPath>
+  <text x="732.1" y="77.2" clip-path="url(#clip-calculator)" font-size="10.5" font-weight="600" fill="#f0f6fc">Calculator</text>
+  <rect x="738.6" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Arithmetic &amp; operator precedence — Complete</title></rect>
+  <rect x="776.9" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Powers, sqrt, trig, log &amp; rounding — Complete</title></rect>
+  <rect x="815.1" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Percentages &amp; X% of Y phrase — Complete</title></rect>
+  <rect x="853.4" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Constants (pi, e) — Complete</title></rect>
+  <rect x="738.6" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Hex (0x) &amp; binary (0b) evaluation — Complete</title></rect>
+  <rect x="776.9" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Copy result &amp; expression actions — Complete</title></rect>
+  <rect x="815.1" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Unit &amp; currency conversion — Complete</title></rect>
+  <rect x="853.4" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Timezone &amp; natural date math — Complete</title></rect>
+  <rect x="738.6" y="163.1" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Color swatch &amp; format conversion (HEX/RGB/HSL/OKLCH) — Complete</title></rect>
+  <rect x="776.9" y="163.1" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Live Weather &amp; Stock quotes in Root Search — Complete</title></rect>
+  <rect x="815.1" y="163.1" width="37.1" height="37.1" fill="#2ea043"><title>Calculator · Syntax highlighting, Calculator History &amp; Settings — Complete</title></rect>
+</g>
+<g class="mod-box" data-mod="quicklinks">
+  <title>Quicklinks: 5/8 complete, 3 planned</title>
+  <rect x="901.5" y="65" width="126.5" height="139.3" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="902.0" y="65.5" width="125.5" height="17.0" fill="#2b313a"/>
+  <line x1="901.5" y1="82.0" x2="1028.0" y2="82.0" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-quicklinks"><rect x="904.5" y="65.0" width="120.5" height="17.0"/></clipPath>
+  <text x="906.0" y="77.2" clip-path="url(#clip-quicklinks)" font-size="10.5" font-weight="600" fill="#f0f6fc">Quicklinks</text>
+  <rect x="908.0" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Quicklinks · Save as Quicklink action (Ctrl+S) — Complete</title></rect>
+  <rect x="946.2" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Quicklinks · Persist entries in settings.json — Complete</title></rect>
+  <rect x="984.5" y="86.6" width="37.1" height="37.1" fill="#2ea043"><title>Quicklinks · Quicklinks management UI in Settings — Complete</title></rect>
+  <rect x="908.0" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Quicklinks · Search &amp; launch quicklinks in root bar — Complete</title></rect>
+  <rect x="946.2" y="124.9" width="37.1" height="37.1" fill="#2ea043"><title>Quicklinks · Create / Edit / Delete quicklink form — Complete</title></rect>
+  <rect x="984.5" y="124.9" width="37.1" height="37.1" fill="#505760"><title>Quicklinks · {argument} dynamic placeholders — Planned</title></rect>
+  <rect x="908.0" y="163.1" width="37.1" height="37.1" fill="#505760"><title>Quicklinks · {clipboard} &amp; {selection} variables — Planned</title></rect>
+  <rect x="946.2" y="163.1" width="37.1" height="37.1" fill="#505760"><title>Quicklinks · Custom app &amp; favicon picker — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="snippets">
-  <title>Snippets: 0/8 complete, 8 planned</title>
-  <rect x="727.3" y="190.7" width="161.9" height="116.7" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="727.8" y="191.2" width="160.9" height="17.0" fill="#2b313a"/>
-  <line x1="727.3" y1="207.7" x2="889.2" y2="207.7" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-snippets"><rect x="730.3" y="190.7" width="155.9" height="17.0"/></clipPath>
-  <text x="731.8" y="202.9" clip-path="url(#clip-snippets)" font-size="10.5" font-weight="600" fill="#f0f6fc">Snippets</text>
-  <rect x="731.9" y="219.9" width="37.3" height="37.3" fill="#505760"><title>Snippets · Snippet storage &amp; JSON persistence — Planned</title></rect>
-  <rect x="770.4" y="219.9" width="37.3" height="37.3" fill="#505760"><title>Snippets · Create / Edit / Delete snippet UI — Planned</title></rect>
-  <rect x="808.9" y="219.9" width="37.3" height="37.3" fill="#505760"><title>Snippets · Search &amp; paste snippet view — Planned</title></rect>
-  <rect x="847.3" y="219.9" width="37.3" height="37.3" fill="#505760"><title>Snippets · Global keyword auto-expansion — Planned</title></rect>
-  <rect x="731.9" y="258.4" width="37.3" height="37.3" fill="#505760"><title>Snippets · {clipboard} placeholder — Planned</title></rect>
-  <rect x="770.4" y="258.4" width="37.3" height="37.3" fill="#505760"><title>Snippets · {date}, {time} &amp; {cursor} placeholders — Planned</title></rect>
-  <rect x="808.9" y="258.4" width="37.3" height="37.3" fill="#505760"><title>Snippets · Collections &amp; duplicate detection — Planned</title></rect>
-  <rect x="847.3" y="258.4" width="37.3" height="37.3" fill="#505760"><title>Snippets · Import &amp; export snippet packs — Planned</title></rect>
+  <title>Snippets: 3/8 complete, 5 planned</title>
+  <rect x="727.6" y="204.3" width="161.8" height="109.0" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="728.1" y="204.8" width="160.8" height="17.0" fill="#2b313a"/>
+  <line x1="727.6" y1="221.3" x2="889.4" y2="221.3" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-snippets"><rect x="730.6" y="204.3" width="155.8" height="17.0"/></clipPath>
+  <text x="732.1" y="216.5" clip-path="url(#clip-snippets)" font-size="10.5" font-weight="600" fill="#f0f6fc">Snippets</text>
+  <rect x="732.2" y="229.7" width="37.2" height="37.2" fill="#2ea043"><title>Snippets · Snippet storage &amp; JSON persistence — Complete</title></rect>
+  <rect x="770.7" y="229.7" width="37.2" height="37.2" fill="#2ea043"><title>Snippets · Create / Edit / Delete snippet UI — Complete</title></rect>
+  <rect x="809.1" y="229.7" width="37.2" height="37.2" fill="#2ea043"><title>Snippets · Search &amp; paste snippet view — Complete</title></rect>
+  <rect x="847.6" y="229.7" width="37.2" height="37.2" fill="#505760"><title>Snippets · Global keyword auto-expansion — Planned</title></rect>
+  <rect x="732.2" y="268.2" width="37.2" height="37.2" fill="#505760"><title>Snippets · {clipboard} placeholder — Planned</title></rect>
+  <rect x="770.7" y="268.2" width="37.2" height="37.2" fill="#505760"><title>Snippets · {date}, {time} &amp; {cursor} placeholders — Planned</title></rect>
+  <rect x="809.1" y="268.2" width="37.2" height="37.2" fill="#505760"><title>Snippets · Collections &amp; duplicate detection — Planned</title></rect>
+  <rect x="847.6" y="268.2" width="37.2" height="37.2" fill="#505760"><title>Snippets · Import &amp; export snippet packs — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="scripts">
   <title>Scripts: 0/6 complete, 6 planned</title>
-  <rect x="727.3" y="307.4" width="161.9" height="87.6" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="727.8" y="307.9" width="160.9" height="17.0" fill="#2b313a"/>
-  <line x1="727.3" y1="324.4" x2="889.2" y2="324.4" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-scripts"><rect x="730.3" y="307.4" width="155.9" height="17.0"/></clipPath>
-  <text x="731.8" y="319.6" clip-path="url(#clip-scripts)" font-size="10.5" font-weight="600" fill="#f0f6fc">Scripts</text>
-  <rect x="761.5" y="329.0" width="30.3" height="30.3" fill="#505760"><title>Scripts · Script metadata header parser — Planned</title></rect>
-  <rect x="793.1" y="329.0" width="30.3" height="30.3" fill="#505760"><title>Scripts · PowerShell script runner — Planned</title></rect>
-  <rect x="824.6" y="329.0" width="30.3" height="30.3" fill="#505760"><title>Scripts · Python script runner — Planned</title></rect>
-  <rect x="761.5" y="360.6" width="30.3" height="30.3" fill="#505760"><title>Scripts · Batch / CMD &amp; Bash/WSL runners — Planned</title></rect>
-  <rect x="793.1" y="360.6" width="30.3" height="30.3" fill="#505760"><title>Scripts · Silent / inline / full output modes — Planned</title></rect>
-  <rect x="824.6" y="360.6" width="30.3" height="30.3" fill="#505760"><title>Scripts · Interactive argument prompts — Planned</title></rect>
+  <rect x="727.6" y="313.3" width="161.8" height="81.7" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="728.1" y="313.8" width="160.8" height="17.0" fill="#2b313a"/>
+  <line x1="727.6" y1="330.3" x2="889.4" y2="330.3" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-scripts"><rect x="730.6" y="313.3" width="155.8" height="17.0"/></clipPath>
+  <text x="732.1" y="325.5" clip-path="url(#clip-scripts)" font-size="10.5" font-weight="600" fill="#f0f6fc">Scripts</text>
+  <rect x="766.2" y="334.9" width="27.4" height="27.4" fill="#505760"><title>Scripts · Script metadata header parser — Planned</title></rect>
+  <rect x="794.8" y="334.9" width="27.4" height="27.4" fill="#505760"><title>Scripts · PowerShell script runner — Planned</title></rect>
+  <rect x="823.4" y="334.9" width="27.4" height="27.4" fill="#505760"><title>Scripts · Python script runner — Planned</title></rect>
+  <rect x="766.2" y="363.5" width="27.4" height="27.4" fill="#505760"><title>Scripts · Batch / CMD &amp; Bash/WSL runners — Planned</title></rect>
+  <rect x="794.8" y="363.5" width="27.4" height="27.4" fill="#505760"><title>Scripts · Silent / inline / full output modes — Planned</title></rect>
+  <rect x="823.4" y="363.5" width="27.4" height="27.4" fill="#505760"><title>Scripts · Interactive argument prompts — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="browser">
   <title>Browser: 0/6 complete, 6 planned</title>
-  <rect x="889.2" y="190.7" width="138.8" height="102.1" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="889.7" y="191.2" width="137.8" height="17.0" fill="#2b313a"/>
-  <line x1="889.2" y1="207.7" x2="1028.0" y2="207.7" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-browser"><rect x="892.2" y="190.7" width="132.8" height="17.0"/></clipPath>
-  <text x="893.7" y="202.9" clip-path="url(#clip-browser)" font-size="10.5" font-weight="600" fill="#f0f6fc">Browser</text>
-  <rect x="901.0" y="212.3" width="37.6" height="37.6" fill="#505760"><title>Browser · Edge bookmarks &amp; history — Planned</title></rect>
-  <rect x="939.8" y="212.3" width="37.6" height="37.6" fill="#505760"><title>Browser · Chrome bookmarks &amp; history — Planned</title></rect>
-  <rect x="978.6" y="212.3" width="37.6" height="37.6" fill="#505760"><title>Browser · Firefox bookmarks &amp; history — Planned</title></rect>
-  <rect x="901.0" y="251.1" width="37.6" height="37.6" fill="#505760"><title>Browser · Open tab search — Planned</title></rect>
-  <rect x="939.8" y="251.1" width="37.6" height="37.6" fill="#505760"><title>Browser · Quick focus / switch tab — Planned</title></rect>
-  <rect x="978.6" y="251.1" width="37.6" height="37.6" fill="#505760"><title>Browser · Favicon caching — Planned</title></rect>
+  <rect x="889.4" y="204.3" width="138.6" height="95.3" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="889.9" y="204.8" width="137.6" height="17.0" fill="#2b313a"/>
+  <line x1="889.4" y1="221.3" x2="1028.0" y2="221.3" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-browser"><rect x="892.4" y="204.3" width="132.6" height="17.0"/></clipPath>
+  <text x="893.9" y="216.5" clip-path="url(#clip-browser)" font-size="10.5" font-weight="600" fill="#f0f6fc">Browser</text>
+  <rect x="906.2" y="225.9" width="34.2" height="34.2" fill="#505760"><title>Browser · Edge bookmarks &amp; history — Planned</title></rect>
+  <rect x="941.6" y="225.9" width="34.2" height="34.2" fill="#505760"><title>Browser · Chrome bookmarks &amp; history — Planned</title></rect>
+  <rect x="977.0" y="225.9" width="34.2" height="34.2" fill="#505760"><title>Browser · Firefox bookmarks &amp; history — Planned</title></rect>
+  <rect x="906.2" y="261.3" width="34.2" height="34.2" fill="#505760"><title>Browser · Open tab search — Planned</title></rect>
+  <rect x="941.6" y="261.3" width="34.2" height="34.2" fill="#505760"><title>Browser · Quick focus / switch tab — Planned</title></rect>
+  <rect x="977.0" y="261.3" width="34.2" height="34.2" fill="#505760"><title>Browser · Favicon caching — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="devtools">
   <title>DevTools: 0/6 complete, 6 planned</title>
-  <rect x="889.2" y="292.9" width="138.8" height="102.1" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
-  <rect x="889.7" y="293.4" width="137.8" height="17.0" fill="#2b313a"/>
-  <line x1="889.2" y1="309.9" x2="1028.0" y2="309.9" stroke="#090c10" stroke-width="1"/>
-  <clipPath id="clip-devtools"><rect x="892.2" y="292.9" width="132.8" height="17.0"/></clipPath>
-  <text x="893.7" y="305.1" clip-path="url(#clip-devtools)" font-size="10.5" font-weight="600" fill="#f0f6fc">DevTools</text>
-  <rect x="901.0" y="314.5" width="37.6" height="37.6" fill="#505760"><title>DevTools · VS Code recent workspaces — Planned</title></rect>
-  <rect x="939.8" y="314.5" width="37.6" height="37.6" fill="#505760"><title>DevTools · Localhost port inspect &amp; kill — Planned</title></rect>
-  <rect x="978.6" y="314.5" width="37.6" height="37.6" fill="#505760"><title>DevTools · GitHub PRs &amp; issues search — Planned</title></rect>
-  <rect x="901.0" y="353.3" width="37.6" height="37.6" fill="#505760"><title>DevTools · UUID &amp; hash generator — Planned</title></rect>
-  <rect x="939.8" y="353.3" width="37.6" height="37.6" fill="#505760"><title>DevTools · JSON / Base64 / URL formatter — Planned</title></rect>
-  <rect x="978.6" y="353.3" width="37.6" height="37.6" fill="#505760"><title>DevTools · Inline regex tester — Planned</title></rect>
+  <rect x="889.4" y="299.7" width="138.6" height="95.3" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
+  <rect x="889.9" y="300.2" width="137.6" height="17.0" fill="#2b313a"/>
+  <line x1="889.4" y1="316.7" x2="1028.0" y2="316.7" stroke="#090c10" stroke-width="1"/>
+  <clipPath id="clip-devtools"><rect x="892.4" y="299.7" width="132.6" height="17.0"/></clipPath>
+  <text x="893.9" y="311.9" clip-path="url(#clip-devtools)" font-size="10.5" font-weight="600" fill="#f0f6fc">DevTools</text>
+  <rect x="906.2" y="321.3" width="34.2" height="34.2" fill="#505760"><title>DevTools · VS Code recent workspaces — Planned</title></rect>
+  <rect x="941.6" y="321.3" width="34.2" height="34.2" fill="#505760"><title>DevTools · Localhost port inspect &amp; kill — Planned</title></rect>
+  <rect x="977.0" y="321.3" width="34.2" height="34.2" fill="#505760"><title>DevTools · GitHub PRs &amp; issues search — Planned</title></rect>
+  <rect x="906.2" y="356.7" width="34.2" height="34.2" fill="#505760"><title>DevTools · UUID &amp; hash generator — Planned</title></rect>
+  <rect x="941.6" y="356.7" width="34.2" height="34.2" fill="#505760"><title>DevTools · JSON / Base64 / URL formatter — Planned</title></rect>
+  <rect x="977.0" y="356.7" width="34.2" height="34.2" fill="#505760"><title>DevTools · Inline regex tester — Planned</title></rect>
 </g>
-  <text x="12" y="421" font-size="13.5" font-weight="700" fill="#f0f6fc">Small features: 10.3% (6/58)</text>
+  <text x="12" y="421" font-size="13.5" font-weight="700" fill="#f0f6fc">Small features: 17.2% (10/58)</text>
 <g class="mod-box" data-mod="emoji">
   <title>Emoji: 6/6 complete, 0 planned</title>
   <rect x="12.0" y="430" width="143.4" height="56" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
@@ -388,16 +393,16 @@
   <rect x="988.4" y="451.6" width="30.3" height="30.3" fill="#505760"><title>Themes · Live theme preview — Planned</title></rect>
 </g>
 <g class="mod-box" data-mod="backup">
-  <title>Backup: 0/4 complete, 4 planned</title>
+  <title>Backup: 4/4 complete, 0 planned</title>
   <rect x="12.0" y="488" width="143.4" height="56" fill="#1b2129" stroke="#090c10" stroke-width="1"/>
   <rect x="12.5" y="488.5" width="142.4" height="17.0" fill="#2b313a"/>
   <line x1="12.0" y1="505.0" x2="155.4" y2="505.0" stroke="#090c10" stroke-width="1"/>
   <clipPath id="clip-backup"><rect x="15.0" y="488.0" width="137.4" height="17.0"/></clipPath>
   <text x="16.5" y="500.2" clip-path="url(#clip-backup)" font-size="10.5" font-weight="600" fill="#f0f6fc">Backup</text>
-  <rect x="21.3" y="509.6" width="30.3" height="30.3" fill="#505760"><title>Backup · Export settings JSON — Planned</title></rect>
-  <rect x="52.8" y="509.6" width="30.3" height="30.3" fill="#505760"><title>Backup · Import settings JSON — Planned</title></rect>
-  <rect x="84.3" y="509.6" width="30.3" height="30.3" fill="#505760"><title>Backup · Bundle quicklinks &amp; snippets — Planned</title></rect>
-  <rect x="115.8" y="509.6" width="30.3" height="30.3" fill="#505760"><title>Backup · Factory reset defaults — Planned</title></rect>
+  <rect x="21.3" y="509.6" width="30.3" height="30.3" fill="#2ea043"><title>Backup · Export settings JSON — Complete</title></rect>
+  <rect x="52.8" y="509.6" width="30.3" height="30.3" fill="#2ea043"><title>Backup · Import settings JSON — Complete</title></rect>
+  <rect x="84.3" y="509.6" width="30.3" height="30.3" fill="#2ea043"><title>Backup · Bundle quicklinks &amp; snippets — Complete</title></rect>
+  <rect x="115.8" y="509.6" width="30.3" height="30.3" fill="#2ea043"><title>Backup · Factory reset defaults — Complete</title></rect>
 </g>
 <g class="mod-box" data-mod="deep-links">
   <title>DeepLinks: 0/4 complete, 4 planned</title>

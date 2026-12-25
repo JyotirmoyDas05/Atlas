@@ -430,6 +430,20 @@ impl EmojiStore {
         removed
     }
 
+    pub fn clear_all_usage(&mut self) {
+        self.persist.usage.clear();
+        self.save();
+    }
+
+    pub fn reload_from_disk(&mut self, data_dir: &Path) {
+        let path = data_dir.join("emoji_state.json");
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(persist) = serde_json::from_str::<EmojiPersistData>(&raw)
+        {
+            self.persist = persist;
+        }
+    }
+
     pub fn custom_keywords_string(&self, idx: usize) -> String {
         self.items
             .get(idx)
@@ -453,6 +467,21 @@ impl EmojiStore {
             self.persist.custom_keywords.insert(glyph, parsed);
         }
         self.save();
+    }
+
+    pub fn append_custom_keyword(&mut self, idx: usize, term: &str) {
+        let clean = term.trim();
+        if clean.len() < 2 {
+            return;
+        }
+        let Some(glyph) = self.items.get(idx).map(|i| i.glyph.clone()) else {
+            return;
+        };
+        let list = self.persist.custom_keywords.entry(glyph).or_default();
+        if !list.iter().any(|k| k.eq_ignore_ascii_case(clean)) {
+            list.push(clean.to_string());
+            self.save();
+        }
     }
 
     fn save(&self) {
