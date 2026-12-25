@@ -58,6 +58,7 @@ impl FileSearchFilter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn empty_message(self) -> &'static str {
         match self {
             Self::All => "No files found",

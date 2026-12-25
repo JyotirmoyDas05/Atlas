@@ -5,7 +5,7 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 ## Raycast Port Progress
 
 <!-- PROGRESS_SUMMARY:START -->
-> **Overall Parity:** **36.8%** (`80` complete · `2` in progress · `138` planned — `220` tracked non-AI Raycast features across `28` modules)*
+> **Overall Parity:** **43.8%** (`101` complete · `2` in progress · `130` planned — `233` tracked non-AI Raycast features across `28` modules)*
 >
 > Interactive map: [Live Progress Map](https://jyotirmoydas05.github.io/Atlas/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
 
@@ -13,44 +13,44 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />
-  <img alt="Atlas Raycast Port Progress: 80/220 complete, 2 in progress (36.8% parity)" src="docs/progress-dark.svg" width="100%" />
+  <img alt="Atlas Raycast Port Progress: 101/233 complete, 2 in progress (43.8% parity)" src="docs/progress-dark.svg" width="100%" />
 </picture>
 </a>
 
 <sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>
 
 <details>
-<summary><strong>Detailed Feature Breakdown (220 Tracked Features across 28 Modules)</strong></summary>
+<summary><strong>Detailed Feature Breakdown (233 Tracked Features across 28 Modules)</strong></summary>
 
-### Large subsystems (`57/102` done · `55.9%`)
+### Large subsystems (`61/106` done · `57.5%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
-| `FileSearch` | 100% | 24 | 0 | 0 | Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions. |
-| `CoreLauncher` | 88.9% | 16 | 0 | 2 | Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics. |
+| `FileSearch` | 100% | 27 | 0 | 0 | Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions. |
+| `CoreLauncher` | 89.5% | 17 | 0 | 2 | Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics. |
 | `WindowMgmt` | 0% | 0 | 0 | 16 | Raycast-style keyboard window snapping, multi-display movement, and saved workspace layouts. |
 | `Extensions` | 0% | 0 | 0 | 16 | Sandboxed plugin runtime, declarative UI components, store browser, and developer tooling. |
 | `Actions` | 100% | 14 | 0 | 0 | Scrollable, searchable Ctrl+K context action menu with keycap chips and live chord dispatch. |
 | `SystemShell` | 21.4% | 3 | 0 | 11 | Windows power, audio, display, startup, and installed app lifecycle controls. |
 
-### Medium modules (`23/62` done · `38.7%`)
+### Medium modules (`34/69` done · `50.7%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
-| `Clipboard` | 70% | 7 | 0 | 3 | Background clipboard history capture, pinning, filtering, and rich content support. |
+| `Clipboard` | 100% | 17 | 0 | 0 | Unlimited disk-persisted clipboard history with rich types, OpenGraph link previews, filters, and media playback. |
 | `Settings` | 85% | 8 | 1 | 1 | Preferences UI, appearance controls, corner style modes, and per-command customization. |
-| `Quicklinks` | 31.2% | 2 | 1 | 5 | Saved URL/file shortcuts with dynamic placeholders and management UI. |
+| `Quicklinks` | 43.8% | 3 | 1 | 4 | Saved URL/file shortcuts with dynamic placeholders and management UI. |
 | `Calculator` | 75% | 6 | 0 | 2 | Inline math evaluator with scientific functions, radix literals, and natural conversions. |
 | `Snippets` | 0% | 0 | 0 | 8 | Reusable text snippets with keyword auto-expansion and dynamic placeholders. |
 | `Scripts` | 0% | 0 | 0 | 6 | Local script commands in PowerShell, Python, Batch, and Bash/WSL. |
 | `Browser` | 0% | 0 | 0 | 6 | Search bookmarks, history, and open tabs across desktop browsers. |
 | `DevTools` | 0% | 0 | 0 | 6 | Everyday developer utilities built directly into the launcher. |
 
-### Small features (`0/56` done · `0%`)
+### Small features (`6/58` done · `10.3%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
-| `Emoji` | 0% | 0 | 0 | 4 | Searchable emoji & symbol grid picker. |
+| `Emoji` | 100% | 6 | 0 | 0 | Searchable 8-column Windows 11 Fluent color emoji & Unicode symbol grid picker with offline natural-language semantic search. |
 | `Notes` | 0% | 0 | 0 | 4 | Floating scratchpad notes window. |
 | `ColorPick` | 0% | 0 | 0 | 4 | Screen eyedropper and color format converter. |
 | `Schedule` | 0% | 0 | 0 | 4 | Calendar events and quick meeting join. |
@@ -100,9 +100,12 @@ cargo test --workspace --lib
 | Shortcut | Action |
 |---|---|
 | `Alt + Space` | Toggle Atlas on the monitor under the cursor |
-| `Tab` | Jump directly into full-drive File Search |
+| `Tab` | Jump directly into File Search / trigger Smart AI search in Emoji & Symbols |
 | `Ctrl + K` | Open the searchable Liquid Glass Actions menu |
+| `Ctrl + P` | Open category/type Filter dropdown in File Search, Clipboard History, and Emoji & Symbols |
 | `Ctrl + ,` | Open Atlas Settings |
+| `Ctrl + E` | Edit Custom Keywords (Emoji & Symbols) / Edit Text (Clipboard History) |
+| `Ctrl + T` | Skin Tone Variant picker (Emoji & Symbols) / Open in Terminal (File Search) |
 | `Ctrl + Shift + I` | Toggle File Search Information Panel |
 | `Ctrl + Shift + .` | Toggle hidden files in File Search |
 | `Esc` | Clear query / close popup / exit fullscreen / dismiss palette |

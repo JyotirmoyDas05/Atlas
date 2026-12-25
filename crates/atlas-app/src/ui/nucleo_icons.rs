@@ -158,6 +158,28 @@ pub fn render_command_icon(id: BuiltinCommandId) -> (u32, u32, Vec<u8>) {
             c.glass_layer(card, hex3(0xC084FC));
             c.stroke_grad("M10.5 13.0 L18.0 13.0 M10.5 16.5 L16.2 16.5", 1.5, [1.0, 1.0, 1.0, 0.92], [1.0, 1.0, 1.0, 0.72]);
         }
+        BuiltinCommandId::SearchEmoji => {
+            // Raycast-inspired frosted glass squircle tile with 2x2 mini-glyphs (Heart, Gold Orb, Star, Eyes)
+            let bg = "M6 2.0 C3.8 2.0 2.0 3.8 2.0 6 L2.0 18 C2.0 20.2 3.8 22.0 6 22.0 L18 22.0 C20.2 22.0 22.0 20.2 22.0 18 L22.0 6 C22.0 3.8 20.2 2.0 18 2.0 Z";
+            c.fill_grad(bg, [0.95, 0.96, 0.98, 0.96], [0.80, 0.83, 0.88, 0.94]);
+            c.stroke_grad(bg, 0.75, [1.0, 1.0, 1.0, 0.65], [1.0, 1.0, 1.0, 0.14]);
+            // Top-left: vibrant rose-red rounded badge + crisp heart
+            let tl_bg = "M5.8 4.4 L10.2 4.4 C11.0 4.4 11.6 5.0 11.6 5.8 L11.6 10.2 C11.6 11.0 11.0 11.6 10.2 11.6 L5.8 11.6 C5.0 11.6 4.4 11.0 4.4 10.2 L4.4 5.8 C4.4 5.0 5.0 4.4 5.8 4.4 Z";
+            c.fill_grad(tl_bg, hex(0xFB7185, 1.0), hex(0xE11D48, 1.0));
+            let heart = "M8.0 10.1 C7.8 10.1 5.9 8.8 5.9 7.3 C5.9 6.5 6.5 5.9 7.2 5.9 C7.6 5.9 7.9 6.1 8.0 6.4 C8.1 6.1 8.4 5.9 8.8 5.9 C9.5 5.9 10.1 6.5 10.1 7.3 C10.1 8.8 8.2 10.1 8.0 10.1 Z";
+            c.fill_grad(heart, [1.0, 1.0, 1.0, 0.98], [1.0, 0.92, 0.94, 0.94]);
+            // Top-right: glossy golden yellow emoji circle
+            let orb = "M19.3 8.0 A3.3 3.3 0 1 1 12.7 8.0 A3.3 3.3 0 1 1 19.3 8.0 Z";
+            c.fill_grad(orb, hex(0xFDE047, 1.0), hex(0xF59E0B, 1.0));
+            // Bottom-left: crisp warm amber 5-point star
+            let star = "M8.0 12.8 L9.0 14.9 L11.3 15.2 L9.6 16.8 L10.0 19.1 L8.0 18.0 L6.0 19.1 L6.4 16.8 L4.7 15.2 L7.0 14.9 Z";
+            c.fill_grad(star, hex(0xFBBF24, 1.0), hex(0xEA580C, 1.0));
+            // Bottom-right: two crisp dark-slate rounded eyes (matching Raycast's iconic eyes glyph)
+            let eye_l = "M14.3 13.7 C15.0 13.7 15.5 14.3 15.5 15.0 L15.5 17.4 C15.5 18.1 15.0 18.7 14.3 18.7 C13.6 18.7 13.1 18.1 13.1 17.4 L13.1 15.0 C13.1 14.3 13.6 13.7 14.3 13.7 Z";
+            let eye_r = "M17.7 13.7 C18.4 13.7 18.9 14.3 18.9 15.0 L18.9 17.4 C18.9 18.1 18.4 18.7 17.7 18.7 C17.0 18.7 16.5 18.1 16.5 17.4 L16.5 15.0 C16.5 14.3 17.0 13.7 17.7 13.7 Z";
+            c.fill_grad(eye_l, hex(0x334155, 1.0), hex(0x0F172A, 1.0));
+            c.fill_grad(eye_r, hex(0x334155, 1.0), hex(0x0F172A, 1.0));
+        }
         BuiltinCommandId::SearchFiles => {
             // Back sky-blue folder tab + body
             let back = "M4 5.2 C2.8 5.2 2 6.0 2 7.2 L2 18.2 C2 19.8 3.2 21 4.8 21 L18.2 21 C19.8 21 21 19.8 21 18.2 L21 9.6 C21 8.1 19.8 7.0 18.3 7.0 L11.4 7.0 L9.6 5.6 C9.1 5.3 8.5 5.2 7.9 5.2 Z";
@@ -225,18 +247,40 @@ pub fn render_command_icon(id: BuiltinCommandId) -> (u32, u32, Vec<u8>) {
             c.stroke_grad("M10.2 11.8 L10.5 18.0 M13.8 11.8 L13.5 18.0", 1.4, [1.0, 1.0, 1.0, 0.9], [1.0, 1.0, 1.0, 0.65]);
         }
         BuiltinCommandId::WindowsSettings => {
-            // Sleek silver-slate gear body
-            let outer = "M20.8 12 A8.8 8.8 0 1 1 3.2 12 A8.8 8.8 0 1 1 20.8 12 Z";
-            c.fill_grad(outer, hex(0x94A3B8, 1.0), hex(0x334155, 1.0));
-            // Frosted glass inner gear ring
-            let ring = "M17.4 12 A5.4 5.4 0 1 1 6.6 12 A5.4 5.4 0 1 1 17.4 12 Z";
-            c.glass_layer(ring, hex3(0xCBD5E1));
-            let core = "M14.2 12 A2.2 2.2 0 1 1 9.8 12 A2.2 2.2 0 1 1 14.2 12 Z";
-            c.fill_grad(core, hex(0x1E293B, 0.85), hex(0x0F172A, 0.92));
+            // Authentic Windows 11 Settings icon: 6-tooth sculpted slate gear + white ring + royal-blue core
+            let mut gear = String::new();
+            let cx = 12.0_f32;
+            let cy = 12.0_f32;
+            let teeth = 6usize;
+            let pts_per_tooth = 12usize;
+            let total = teeth * pts_per_tooth;
+            for i in 0..total {
+                let ang = (i as f32 / total as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let wave = (ang * teeth as f32).cos();
+                // Smooth sculpted rounded teeth matching Windows 11 Fluent gear silhouette
+                let tooth_profile = (wave * 2.2).clamp(-1.0, 1.0);
+                let r = 8.45 + 1.85 * tooth_profile;
+                let x = cx + ang.cos() * r;
+                let y = cy + ang.sin() * r;
+                if i == 0 {
+                    gear.push_str(&format!("M{x:.2} {y:.2}"));
+                } else {
+                    gear.push_str(&format!(" L{x:.2} {y:.2}"));
+                }
+            }
+            gear.push_str(" Z");
+            c.fill_grad(&gear, hex(0x9CA3AF, 1.0), hex(0x64748B, 1.0));
+            c.stroke_grad(&gear, 0.55, [1.0, 1.0, 1.0, 0.36], [1.0, 1.0, 1.0, 0.08]);
+            // Crisp white inner collar
+            let collar = "M17.3 12 A5.3 5.3 0 1 1 6.7 12 A5.3 5.3 0 1 1 17.3 12 Z";
+            c.fill_grad(collar, [0.98, 0.99, 1.0, 0.96], [0.86, 0.89, 0.94, 0.94]);
+            // Deep Windows Fluent royal-blue center hub
+            let core = "M15.6 12 A3.6 3.6 0 1 1 8.4 12 A3.6 3.6 0 1 1 15.6 12 Z";
+            c.fill_grad(core, hex(0x2563EB, 1.0), hex(0x1D4ED8, 1.0));
         }
         BuiltinCommandId::QuitAtlas => {
             // Crimson squircle base
-            let base = "M6 2.5 C4.1 2.5 2.5 4.1 2.5 6 L2.5 18 C2.5 19.9 4.1 21.5 6 21.5 L18 21.5 C19.9 21.5 21.5 19.9 21.5 18 L21.5 6 C21.5 4.1 19.9 2.5 18 2.5 Z";
+            let base = "M6 2.5 C4.1 2.5 2.5 4.1 2.5 6 L2.5 18 C2.5 19.9 4.1 21.5 6 21.5 L18 21.5 C19.9 21.5 21.5 19.9 21.5 18 L21.5 6 C2.5 4.1 19.9 2.5 18 2.5 Z";
             c.fill_grad(base, hex(0xF87171, 1.0), hex(0xB91C1C, 1.0));
             // Frosted glass circle badge
             let disc = "M18.2 12 A6.2 6.2 0 1 1 5.8 12 A6.2 6.2 0 1 1 18.2 12 Z";
@@ -244,7 +288,42 @@ pub fn render_command_icon(id: BuiltinCommandId) -> (u32, u32, Vec<u8>) {
             // Power/close mark
             c.stroke_grad("M9.3 9.3 L14.7 14.7 M14.7 9.3 L9.3 14.7", 1.8, [1.0, 1.0, 1.0, 0.96], [1.0, 1.0, 1.0, 0.82]);
         }
+        BuiltinCommandId::SendFeedback => {
+            return render_feedback_badge_icon();
+        }
+        BuiltinCommandId::PasteSequentially | BuiltinCommandId::ResetPasteSequence => {
+            // Back stacked card (rich violet/amber gradient)
+            let back = "M5.5 4.2 C4.1 4.2 3 5.3 3 6.7 L3 17.5 C3 18.9 4.1 20 5.5 20 L15.5 20 C16.9 20 18 18.9 18 17.5 L18 6.7 C18 5.3 16.9 4.2 15.5 4.2 Z";
+            let (t, b) = if id == BuiltinCommandId::PasteSequentially {
+                (hex(0xFB923C, 1.0), hex(0xEA580C, 1.0))
+            } else {
+                (hex(0xA78BFA, 1.0), hex(0x6D28D9, 1.0))
+            };
+            c.fill_grad(back, t, b);
+            // Front frosted glass card
+            let front = "M8.5 7.5 C7.1 7.5 6 8.6 6 10 L6 19.5 C6 20.9 7.1 22 8.5 22 L18.5 22 C19.9 22 21 20.9 21 19.5 L21 10 C21 8.6 19.9 7.5 18.5 7.5 Z";
+            c.glass_layer(front, hex3(0xFDBA74));
+            c.stroke_grad("M10 13.0 L17 13.0 M14.2 10.4 L17 13.0 L14.2 15.6", 1.5, [1.0, 1.0, 1.0, 0.95], [1.0, 1.0, 1.0, 0.78]);
+        }
     }
+    c.into_rgba()
+}
+
+/// Raycast-lookalike Send Feedback header badge: glossy metallic slate squircle with
+/// centered white speech bubble containing an exclamation mark (`!`), rasterized at 128x128.
+pub fn render_feedback_badge_icon() -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new();
+    // Rounded glossy slate squircle backdrop
+    let bg = "M6 1.5 C3.5 1.5 1.5 3.5 1.5 6 L1.5 18 C1.5 20.5 3.5 22.5 6 22.5 L18 22.5 C20.5 22.5 22.5 20.5 22.5 18 L22.5 6 C22.5 3.5 20.5 1.5 18 1.5 Z";
+    c.fill_grad(bg, hex(0x7B8390, 1.0), hex(0x3D434D, 1.0));
+    c.stroke_grad(bg, 0.7, [1.0, 1.0, 1.0, 0.34], [1.0, 1.0, 1.0, 0.06]);
+    // White speech bubble body + bottom-left tail
+    let bubble = "M7.5 5.4 L16.5 5.4 C17.9 5.4 19.0 6.5 19.0 7.9 L19.0 14.3 C19.0 15.7 17.9 16.8 16.5 16.8 L11.4 16.8 L8.4 19.4 L8.4 16.8 L7.5 16.8 C6.1 16.8 5.0 15.7 5.0 14.3 L5.0 7.9 C5.0 6.5 6.1 5.4 7.5 5.4 Z";
+    c.fill_grad(bubble, [0.98, 0.99, 1.0, 0.97], [0.85, 0.87, 0.91, 0.94]);
+    // Dark exclamation mark inside bubble
+    c.stroke_grad("M12.0 8.2 L12.0 11.7", 1.85, hex(0x2B3038, 1.0), hex(0x1E2228, 1.0));
+    let dot = "M13.05 14.1 A1.05 1.05 0 1 1 10.95 14.1 A1.05 1.05 0 1 1 13.05 14.1 Z";
+    c.fill_grad(dot, hex(0x2B3038, 1.0), hex(0x1E2228, 1.0));
     c.into_rgba()
 }
 
@@ -265,4 +344,140 @@ pub fn render_outlined_file_preview() -> (u32, u32, Vec<u8>) {
     c.stroke_grad(doc, 1.35, [1.0, 1.0, 1.0, 0.90], [1.0, 1.0, 1.0, 0.75]);
     c.stroke_grad("M14.0 3.4 L14.0 7.7 L18.3 7.7", 1.25, [1.0, 1.0, 1.0, 0.75], [1.0, 1.0, 1.0, 0.65]);
     c.into_rgba()
+}
+
+/// 6 crisp white silhouettes (orb, heart, star, cloud, sparkle diamond, soft hexagon) used by
+/// Raycast's cycling Emoji Smart Search skeleton loader (tinted & crossfaded at draw time).
+pub fn render_emoji_skeleton_shapes() -> Vec<(u32, u32, Vec<u8>)> {
+    let paths = [
+        // 0. Circle / Emoji orb
+        "M19.2 12 A7.2 7.2 0 1 1 4.8 12 A7.2 7.2 0 1 1 19.2 12 Z",
+        // 1. Heart
+        "M12 19.3 C11.6 19.3 4.8 14.9 4.8 9.6 C4.8 6.9 6.9 5.0 9.2 5.0 C10.6 5.0 11.5 5.7 12.0 6.6 C12.5 5.7 13.4 5.0 14.8 5.0 C17.1 5.0 19.2 6.9 19.2 9.6 C19.2 14.9 12.4 19.3 12 19.3 Z",
+        // 2. Soft 5-point star
+        "M12.0 4.5 L14.3 9.2 L19.5 9.9 L15.7 13.5 L16.6 18.7 L12.0 16.2 L7.4 18.7 L8.3 13.5 L4.5 9.9 L9.7 9.2 Z",
+        // 3. Thought cloud
+        "M8.0 17.5 L16.4 17.5 C18.5 17.5 20.0 16.0 20.0 14.1 C20.0 12.4 18.8 11.0 17.1 10.7 C16.7 8.1 14.5 6.3 11.9 6.3 C9.5 6.3 7.5 7.9 6.9 10.1 C5.2 10.5 4.0 12.0 4.0 13.8 C4.0 15.9 5.8 17.5 8.0 17.5 Z",
+        // 4. 4-point AI sparkle diamond
+        "M12.0 4.2 C12.6 8.9 15.1 11.4 19.8 12.0 C15.1 12.6 12.6 15.1 12.0 19.8 C11.4 15.1 8.9 12.6 4.2 12.0 C8.9 11.4 11.4 8.9 12.0 4.2 Z",
+        // 5. Soft squircle / gem
+        "M7.8 4.8 L16.2 4.8 C17.8 4.8 19.2 6.2 19.2 7.8 L19.2 16.2 C19.2 17.8 17.8 19.2 16.2 19.2 L7.8 19.2 C6.2 19.2 4.8 17.8 4.8 16.2 L4.8 7.8 C4.8 6.2 6.2 4.8 7.8 4.8 Z",
+    ];
+    paths
+        .iter()
+        .map(|d| {
+            let mut c = Canvas::new();
+            c.fill_grad(d, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.92]);
+            c.into_rgba()
+        })
+        .collect()
+}
+
+/// Raycast-style empty-state illustration (rounded window with top bar & 3 dots + overlapping
+/// magnifying glass on top-left). Rasterized at 2x DPI (250x196) on a 125x98 logical grid.
+pub fn render_empty_results_illustration(dark: bool) -> (u32, u32, Vec<u8>) {
+    const W: u32 = 250;
+    const H: u32 = 196;
+    let scale = Transform::scale(2.0, 2.0);
+    let mut buf = vec![[0.0f32; 4]; (W * H) as usize];
+
+    let blend = |buf: &mut [[f32; 4]], mask: &[u8], col: [f32; 4]| {
+        for (dst, &m) in buf.iter_mut().zip(mask.iter()) {
+            let cov = m as f32 / 255.0;
+            if cov <= 0.001 {
+                continue;
+            }
+            let sa = col[3] * cov;
+            let inv = 1.0 - sa;
+            dst[0] = col[0] * sa + dst[0] * inv;
+            dst[1] = col[1] * sa + dst[1] * inv;
+            dst[2] = col[2] * sa + dst[2] * inv;
+            dst[3] = sa + dst[3] * inv;
+        }
+    };
+
+    let fill_path = |path: &str| -> Vec<u8> {
+        let mut mask = vec![0u8; (W * H) as usize];
+        Mask::new(path)
+            .size(W, H)
+            .transform(Some(scale))
+            .style(Fill::NonZero)
+            .render_into(&mut mask, None);
+        mask
+    };
+    let stroke_path = |path: &str, width: f32| -> Vec<u8> {
+        let mut mask = vec![0u8; (W * H) as usize];
+        Mask::new(path)
+            .size(W, H)
+            .transform(Some(scale))
+            .style(Stroke::new(width).cap(Cap::Round).join(Join::Round))
+            .render_into(&mut mask, None);
+        mask
+    };
+
+    let (body_col, bar_col, dot_col, lens_tint, glass_col) = if dark {
+        (
+            [0.62, 0.66, 0.72, 0.16],
+            [0.72, 0.76, 0.82, 0.14],
+            [0.78, 0.82, 0.88, 0.24],
+            [0.75, 0.79, 0.85, 0.08],
+            [0.82, 0.85, 0.90, 0.62],
+        )
+    } else {
+        (
+            [0.18, 0.22, 0.28, 0.11],
+            [0.18, 0.22, 0.28, 0.10],
+            [0.18, 0.22, 0.28, 0.22],
+            [0.18, 0.22, 0.28, 0.05],
+            [0.20, 0.24, 0.30, 0.52],
+        )
+    };
+
+    // 1. Rounded window body (x: 20..118, y: 20..92, r: 7)
+    let win_body = "M27 20 L111 20 C114.9 20 118 23.1 118 27 L118 85 C118 88.9 114.9 92 111 92 L27 92 C23.1 92 20 88.9 20 85 L20 27 C20 23.1 23.1 20 27 20 Z";
+    blend(&mut buf, &fill_path(win_body), body_col);
+
+    // 2. Top titlebar strip (x: 20..118, y: 20..35)
+    let title_bar = "M27 20 L111 20 C114.9 20 118 23.1 118 27 L118 35 L20 35 L20 27 C20 23.1 23.1 20 27 20 Z";
+    blend(&mut buf, &fill_path(title_bar), bar_col);
+
+    // 3. Three window dots inside titlebar
+    for cx in [30.0f32, 38.5, 47.0] {
+        let dot = format!(
+            "M{} 27.5 A2.4 2.4 0 1 1 {} 27.5 A2.4 2.4 0 1 1 {} 27.5 Z",
+            cx + 2.4,
+            cx - 2.4,
+            cx + 2.4
+        );
+        blend(&mut buf, &fill_path(&dot), dot_col);
+    }
+
+    // 4. Magnifying glass overlapping top-left corner (center 36, 31, radius 20)
+    let lens = "M56 31 A20 20 0 1 1 16 31 A20 20 0 1 1 56 31 Z";
+    blend(&mut buf, &fill_path(lens), lens_tint);
+    blend(&mut buf, &stroke_path(lens, 5.2), glass_col);
+
+    // 5. Magnifying glass handle
+    let handle = "M51.5 46.5 L67.5 62.5";
+    blend(&mut buf, &stroke_path(handle, 5.8), glass_col);
+
+    // Convert premultiplied RGBA -> straight RGBA8
+    let mut out = Vec::with_capacity((W * H * 4) as usize);
+    for px in buf {
+        let a = px[3].clamp(0.0, 1.0);
+        let (r, g, b) = if a > 0.001 {
+            (
+                (px[0] / a).clamp(0.0, 1.0),
+                (px[1] / a).clamp(0.0, 1.0),
+                (px[2] / a).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        out.push((r * 255.0).round() as u8);
+        out.push((g * 255.0).round() as u8);
+        out.push((b * 255.0).round() as u8);
+        out.push((a * 255.0).round() as u8);
+    }
+    (W, H, out)
 }

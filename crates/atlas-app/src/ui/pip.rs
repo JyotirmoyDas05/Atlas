@@ -18,6 +18,9 @@ pub const PIP_WIDTH: f32 = 432.0;
 pub const PIP_HEIGHT: f32 = 252.0;
 
 const PIP_SPEED_POPUP: &str = "atlas_pip_speed_popup";
+const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Regular.otf");
+const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
+const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Semibold.otf");
 
 pub fn run_pip_window(path: String, start_pos: f64, dark: bool) -> Result<(), String> {
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -78,6 +81,9 @@ impl PipApp {
 impl App for PipApp {
     fn setup(&mut self, ctx: &mut Context) {
         ctx.capture_tab = false;
+        ctx.add_font(SF_PRO_REGULAR.to_vec());
+        ctx.add_font(SF_PRO_MEDIUM.to_vec());
+        ctx.add_font(SF_PRO_SEMIBOLD.to_vec());
     }
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {

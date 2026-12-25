@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub mod emoji_render;
 pub mod media_player;
 pub mod preview_media;
 #[cfg(windows)]

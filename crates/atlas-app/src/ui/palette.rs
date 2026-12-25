@@ -2,6 +2,7 @@
 //! frecency ranking, Compact Bar mode, live Liquid Glass Settings, and authentic
 //! rust-glass PressEffect + morphing Liquid Glass popups.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,21 +19,38 @@ use rust_glass::widgets::press::PressEffect;
 use rust_glass::{Painter, Waker};
 
 use crate::platform::SystemActionKind;
+#[cfg(windows)]
+use crate::platform::emoji_render::EmojiRasterCache;
 use crate::platform::media_player::{InlineMediaPlayer, format_duration};
 use crate::platform::preview_media::{MediaKind, MediaPreviewCache, PreviewMedia};
 #[cfg(windows)]
 use crate::platform::shell_icons::ShellIconCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
 use crate::services::calculator::{self, CalcResult};
-use crate::services::clipboard::{ClipboardEntry, ClipboardStore};
+use crate::services::clipboard::{
+    ClipboardEntry, ClipboardFilter, ClipboardKind, ClipboardStore, copy_entry_to_clipboard,
+    date_group_label, format_color_hex, format_color_hsl, format_color_rgb,
+    format_copied_timestamp,
+};
 use crate::services::commands::{BuiltinCommand, BuiltinCommandId, builtin_commands};
-use crate::services::file_search::{FilePreviewData, FileSearchFilter, split_parent_folder};
+use crate::services::emoji::{EmojiCategory, EmojiStore, SkinTone};
+use crate::services::file_search::{
+    FilePreviewData, FileSearchFilter, format_byte_count, split_parent_folder,
+};
 use crate::services::frecency::FrecencyStore;
-use crate::services::settings::{AtlasSettings, CornerStyle, QuicklinkEntry};
+use crate::services::settings::{AtlasSettings, CornerStyle, QuicklinkEntry, SnippetEntry};
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LIST_INSET_X,
     MENU_BUTTON_SIZE, MENU_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PaletteTokens, ROW_HEIGHT,
     SECTION_HEADER_HEIGHT, WINDOW_RADIUS,
+};
+use crate::ui::emoji_picker::{
+    EmojiPickerState, EmojiSubViewOutcome, GridInteraction, draw_edit_keywords_view,
+    draw_emoji_grid, draw_shortcut_tooltip, draw_skin_tone_overlay, handle_emoji_subview_keyboard,
+};
+use crate::ui::feedback::{
+    FEEDBACK_HEIGHT, FEEDBACK_WIDTH, FeedbackOutcome, FeedbackState, draw_feedback_view,
+    handle_feedback_keyboard,
 };
 use crate::ui::nucleo_icons;
 
@@ -46,7 +64,9 @@ enum PaletteMode {
     Root,
     FileSearch,
     ClipboardHistory,
+    EmojiPicker,
     Settings,
+    SendFeedback,
 }
 
 #[derive(Clone)]
@@ -54,6 +74,7 @@ enum PaletteItemKind {
     Calculator(CalcResult),
     App(AppEntry),
     Command(BuiltinCommand),
+    Quicklink(QuicklinkEntry),
     File(SearchHit),
     Clipboard(ClipboardEntry),
 }
@@ -92,6 +113,7 @@ enum ActionEffect {
     CopyText(String),
     CopyFile(String),
     RevealInExplorer(String),
+    OpenInTerminal(String),
     QuickLook,
     OpenWith(String),
     ShowProperties(String),
@@ -104,6 +126,38 @@ enum ActionEffect {
     IndexFilesInfo,
     ExcludeFromIndex(String),
     SelectFileFilter(FileSearchFilter),
+    SelectClipboardFilter(ClipboardFilter),
+    SelectEmojiFilter(EmojiCategory),
+    PasteEmoji {
+        item_idx: usize,
+        keep_open: bool,
+        tone_override: Option<SkinTone>,
+    },
+    CopyEmoji {
+        item_idx: usize,
+        tone_override: Option<SkinTone>,
+    },
+    SearchEmojiSmart,
+    CopyEmojiUnicode(usize),
+    CopyEmojiName(usize),
+    OpenEmojiSkinTone,
+    TogglePinEmoji(usize),
+    ResetEmojiRanking(usize),
+    EditEmojiKeywords,
+    RefreshLinkPreview(u64),
+    OpenUrl(String),
+    PasteClipboard(ClipboardEntry),
+    CopyClipboard(ClipboardEntry),
+    PasteClipboardKeepOpen(ClipboardEntry),
+    PasteClipboardPlainText(String),
+    RenameClipboard(u64, String),
+    EditClipboard(u64, String),
+    SaveAsSnippet(String, String),
+    SaveImageAsFile(String, String),
+    OcrImageToClipboard(String, Option<String>),
+    PromptDeleteRecentClipboard,
+    PromptDeleteAllClipboard,
+    OpenFeedback,
     SetPlaybackSpeed(f32),
     TogglePreviewFullscreen,
     OpenPictureInPicture,
@@ -118,15 +172,26 @@ enum ActionEffect {
     Quit,
 }
 
+#[derive(Clone, Debug)]
+enum ClipboardModal {
+    Rename { entry_id: u64, draft: String },
+    EditText { entry_id: u64, draft: String },
+    DeleteRecent { selected: usize },
+    ConfirmDeleteAll,
+}
+
 struct ToastHud {
     message: String,
-    icon: Icon,
+    accent: Color,
     until: f64,
 }
 
 const MENU_POPUP_KEY: &str = "atlas_main_menu_popup";
+const EXT_MENU_POPUP_KEY: &str = "atlas_ext_menu_popup";
 const ACTIONS_POPUP_KEY: &str = "atlas_actions_popup";
 const FILTER_POPUP_KEY: &str = "atlas_file_filter_popup";
+const CLIP_FILTER_POPUP_KEY: &str = "atlas_clip_filter_popup";
+const EMOJI_FILTER_POPUP_KEY: &str = "atlas_emoji_filter_popup";
 const MEDIA_OVERFLOW_POPUP_KEY: &str = "atlas_media_overflow_popup";
 
 pub struct AtlasApp {
@@ -136,6 +201,7 @@ pub struct AtlasApp {
 
     mode: PaletteMode,
     compact_collapsed: bool,
+    current_window_width: f32,
     current_window_height: f32,
 
     query: String,
@@ -147,6 +213,7 @@ pub struct AtlasApp {
     popover_selected: usize,
     action_search: String,
     action_scroll: f32,
+    filter_search: String,
     hover_armed: bool,
     disarm_pointer: Option<Vec2>,
 
@@ -163,11 +230,28 @@ pub struct AtlasApp {
 
     // GPU-uploaded native Windows Shell icons (key -> ImageId)
     gpu_icons: HashMap<String, ImageId>,
+    clip_thumbs: HashMap<String, Option<ImageId>>,
     outlined_folder_img: Option<ImageId>,
     outlined_file_img: Option<ImageId>,
+    empty_results_dark_img: Option<ImageId>,
+    empty_results_light_img: Option<ImageId>,
+    feedback_badge_img: Option<ImageId>,
 
-    // File Search filter + cached metadata/preview for the selected file
+    feedback_state: FeedbackState,
+    feedback_return_mode: PaletteMode,
+    was_file_dialog_open: bool,
+
+    // Emoji & Symbols Picker state + native Windows DirectWrite color emoji cache
+    emoji_store: EmojiStore,
+    emoji_state: EmojiPickerState,
+    #[cfg(windows)]
+    emoji_raster: EmojiRasterCache,
+    gpu_emojis: HashMap<String, ImageId>,
+    emoji_skeleton_imgs: Vec<ImageId>,
+
+    // File Search & Clipboard filters + cached metadata/preview for the selected item
     file_filter: FileSearchFilter,
+    clip_filter: ClipboardFilter,
     file_preview: Option<FilePreviewData>,
     media_cache: MediaPreviewCache,
     gpu_media_path: Option<String>,
@@ -187,6 +271,7 @@ pub struct AtlasApp {
     rows: Vec<RowEntry>,
 
     toast: Option<ToastHud>,
+    modal: Option<ClipboardModal>,
     caret_blink_anchor: f64,
     waker_registered: bool,
     waker_slot: Arc<Mutex<Option<Waker>>>,
@@ -207,12 +292,24 @@ impl AtlasApp {
         let compact_collapsed = settings.compact_mode;
         let current_window_height = if compact_collapsed { COMPACT_HEIGHT } else { PANEL_HEIGHT };
         let media_cache = MediaPreviewCache::new(waker_slot.clone());
+        let feedback_state = FeedbackState::load_draft(&data_dir);
+        let emoji_store = EmojiStore::load(&data_dir);
+        #[cfg(windows)]
+        let emoji_raster = {
+            let slot = waker_slot.clone();
+            EmojiRasterCache::new(Arc::new(move || {
+                if let Some(w) = slot.lock().unwrap().as_ref() {
+                    w.wake();
+                }
+            }))
+        };
         Self {
             data_dir,
             settings,
             frecency,
             mode: PaletteMode::Root,
             compact_collapsed,
+            current_window_width: PANEL_WIDTH,
             current_window_height,
             query: String::new(),
             selected: 0,
@@ -223,6 +320,7 @@ impl AtlasApp {
             popover_selected: 0,
             action_search: String::new(),
             action_scroll: 0.0,
+            filter_search: String::new(),
             hover_armed: false,
             disarm_pointer: None,
             apps,
@@ -235,9 +333,23 @@ impl AtlasApp {
             pending_chrome_sync: false,
             suppress_blur_until: Instant::now() + Duration::from_millis(800),
             gpu_icons: HashMap::new(),
+            clip_thumbs: HashMap::new(),
             outlined_folder_img: None,
             outlined_file_img: None,
+            empty_results_dark_img: None,
+            empty_results_light_img: None,
+            feedback_badge_img: None,
+            feedback_state,
+            feedback_return_mode: PaletteMode::Root,
+            was_file_dialog_open: false,
+            emoji_store,
+            emoji_state: EmojiPickerState::default(),
+            #[cfg(windows)]
+            emoji_raster,
+            gpu_emojis: HashMap::new(),
+            emoji_skeleton_imgs: Vec::new(),
             file_filter: FileSearchFilter::All,
+            clip_filter: ClipboardFilter::All,
             file_preview: None,
             media_cache,
             gpu_media_path: None,
@@ -254,6 +366,7 @@ impl AtlasApp {
             items: Vec::new(),
             rows: Vec::new(),
             toast: None,
+            modal: None,
             caret_blink_anchor: 0.0,
             waker_registered: false,
             waker_slot,
@@ -265,11 +378,19 @@ impl AtlasApp {
     }
 
     fn sync_window_height(&mut self, ctx: &mut Context) {
-        let want = if self.is_compact_active() { COMPACT_HEIGHT } else { PANEL_HEIGHT };
-        if (self.current_window_height - want).abs() > 0.5 {
-            self.current_window_height = want;
-            ctx.resize_window(PANEL_WIDTH, want);
-            // Re-apply squircle region after height change (compact <-> expanded)
+        let (want_w, want_h) = if self.mode == PaletteMode::SendFeedback {
+            (FEEDBACK_WIDTH, FEEDBACK_HEIGHT)
+        } else if self.is_compact_active() {
+            (PANEL_WIDTH, COMPACT_HEIGHT)
+        } else {
+            (PANEL_WIDTH, PANEL_HEIGHT)
+        };
+        if (self.current_window_width - want_w).abs() > 0.5
+            || (self.current_window_height - want_h).abs() > 0.5
+        {
+            self.current_window_width = want_w;
+            self.current_window_height = want_h;
+            ctx.resize_window(want_w, want_h);
             self.pending_chrome_sync = true;
         }
     }
@@ -285,11 +406,19 @@ impl AtlasApp {
         self.settings.save(&self.data_dir);
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>, icon: Icon, now: f64) {
+    fn show_toast(&mut self, msg: impl Into<String>, _icon: Icon, now: f64) {
         self.toast = Some(ToastHud {
             message: msg.into(),
-            icon,
-            until: now + 1.8,
+            accent: Color::hex(0x34D399),
+            until: now + 2.2,
+        });
+    }
+
+    fn show_error_toast(&mut self, msg: impl Into<String>, now: f64) {
+        self.toast = Some(ToastHud {
+            message: msg.into(),
+            accent: Color::hex(0xF87171),
+            until: now + 2.2,
         });
     }
 
@@ -330,12 +459,17 @@ impl AtlasApp {
     fn switch_mode(&mut self, mode: PaletteMode, ctx: &mut Context) {
         self.stop_media(ctx);
         self.mode = mode;
+        if mode == PaletteMode::EmojiPicker {
+            self.emoji_state.reset_view();
+        }
         if mode != PaletteMode::Root {
             self.compact_collapsed = false;
         }
         self.query.clear();
         self.action_search.clear();
         self.action_scroll = 0.0;
+        self.filter_search.clear();
+        self.modal = None;
         self.selected = 0;
         self.scroll_offset = 0.0;
         self.scroll_target = 0.0;
@@ -347,16 +481,67 @@ impl AtlasApp {
 
     fn any_popup_open(ctx: &Context) -> bool {
         ctx.popup_open(Id::new(MENU_POPUP_KEY))
+            || ctx.popup_open(Id::new(EXT_MENU_POPUP_KEY))
             || ctx.popup_open(Id::new(ACTIONS_POPUP_KEY))
             || ctx.popup_open(Id::new(FILTER_POPUP_KEY))
+            || ctx.popup_open(Id::new(CLIP_FILTER_POPUP_KEY))
+            || ctx.popup_open(Id::new(EMOJI_FILTER_POPUP_KEY))
             || ctx.popup_open(Id::new(MEDIA_OVERFLOW_POPUP_KEY))
     }
 
     fn close_all_popups(ctx: &mut Context) {
         ctx.set_popup(Id::new(MENU_POPUP_KEY), false);
+        ctx.set_popup(Id::new(EXT_MENU_POPUP_KEY), false);
         ctx.set_popup(Id::new(ACTIONS_POPUP_KEY), false);
         ctx.set_popup(Id::new(FILTER_POPUP_KEY), false);
+        ctx.set_popup(Id::new(CLIP_FILTER_POPUP_KEY), false);
+        ctx.set_popup(Id::new(EMOJI_FILTER_POPUP_KEY), false);
         ctx.set_popup(Id::new(MEDIA_OVERFLOW_POPUP_KEY), false);
+    }
+
+    fn load_small_gpu_image(&mut self, ctx: &mut Context, path: &str) -> Option<ImageId> {
+        if let Some(&cached) = self.clip_thumbs.get(path) {
+            return cached;
+        }
+        if self.clip_thumbs.len() > 96 {
+            for (_, v) in self.clip_thumbs.drain() {
+                if let Some(id) = v {
+                    ctx.remove_image(id);
+                }
+            }
+        }
+        let uploaded = image::open(path).ok().and_then(|img| {
+            let thumb = if img.width() > 64 || img.height() > 64 {
+                img.resize(64, 64, image::imageops::FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let rgba = thumb.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w > 0 && h > 0 {
+                Some(ctx.add_image(w, h, rgba.into_raw()))
+            } else {
+                None
+            }
+        });
+        self.clip_thumbs.insert(path.to_string(), uploaded);
+        uploaded
+    }
+
+    fn resolve_source_app_icon(&mut self, ctx: &mut Context, exe_path: &str) -> Option<ImageId> {
+        let key = format!("src:{}", exe_path.to_ascii_lowercase());
+        if let Some(&id) = self.gpu_icons.get(&key) {
+            return Some(id);
+        }
+        #[cfg(windows)]
+        if let Some(px) = self.shell_icons.get_or_request_app(&key, exe_path, Some(exe_path)) {
+            let id = ctx.add_image(px.width, px.height, px.rgba);
+            self.gpu_icons.insert(key, id);
+            return Some(id);
+        }
+        #[cfg(not(windows))]
+        let _ = (ctx, exe_path);
+        None
     }
 
     fn resolve_native_icon(&mut self, ctx: &mut Context, item: &PaletteItem) -> Option<ImageId> {
@@ -374,6 +559,14 @@ impl AtlasApp {
             PaletteItemKind::File(hit) => {
                 self.shell_icons.get_or_request_file(&hit.path, hit.is_dir)
             }
+            PaletteItemKind::Clipboard(entry) => match &entry.kind {
+                ClipboardKind::Files { paths } if !paths.is_empty() => {
+                    let p = &paths[0];
+                    let is_dir = std::path::Path::new(p).is_dir();
+                    self.shell_icons.get_or_request_file(p, is_dir)
+                }
+                _ => None,
+            },
             PaletteItemKind::Command(cmd) => {
                 let (w, h, rgba) = nucleo_icons::render_command_icon(cmd.id);
                 let id = ctx.add_image(w, h, rgba);
@@ -397,19 +590,22 @@ impl AtlasApp {
     }
 
     fn rebuild_results(&mut self) {
-        if self.mode == PaletteMode::Settings {
+        if matches!(
+            self.mode,
+            PaletteMode::Settings | PaletteMode::SendFeedback | PaletteMode::EmojiPicker
+        ) {
             return;
         }
-        let clip_count = if self.mode == PaletteMode::ClipboardHistory {
-            self.clipboard.snapshot().len()
+        let clip_gen = if self.mode == PaletteMode::ClipboardHistory {
+            self.clipboard.generation()
         } else {
             0
         };
         let app_count = self.apps.lock().unwrap().len();
         let idx_gen = atlas_indexer::status().generation;
         let key = format!(
-            "{:?}|{:?}|{}|{}|{}|{}",
-            self.mode, self.file_filter, self.query, app_count, idx_gen, clip_count
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}",
+            self.mode, self.file_filter, self.clip_filter, self.query, app_count, idx_gen, clip_gen
         );
         if key == self.last_query_key {
             return;
@@ -517,6 +713,38 @@ impl AtlasApp {
                     }
                 }
 
+                // Saved Quicklinks (matching query)
+                if !self.settings.quicklinks.is_empty() {
+                    let matched_ql: Vec<QuicklinkEntry> = self
+                        .settings
+                        .quicklinks
+                        .iter()
+                        .filter(|ql| {
+                            q.is_empty()
+                                || fuzzy_score(q, &ql.name).is_some()
+                                || fuzzy_score(q, &ql.target).is_some()
+                        })
+                        .cloned()
+                        .collect();
+                    if !matched_ql.is_empty() && !q.is_empty() {
+                        self.rows.push(RowEntry::Section("Quicklinks".into()));
+                        for ql in matched_ql {
+                            let idx = self.items.len();
+                            self.items.push(PaletteItem {
+                                id: format!("ql:{}", ql.target),
+                                title: ql.name.clone(),
+                                subtitle: shorten_path(&ql.target),
+                                kind_label: "Quicklink".into(),
+                                fallback_icon: Icon::Link,
+                                tint_index: 4,
+                                native_icon_key: None,
+                                kind: PaletteItemKind::Quicklink(ql),
+                            });
+                            self.rows.push(RowEntry::Item(idx));
+                        }
+                    }
+                }
+
                 // Inline NTFS File Search hits
                 if q.len() >= 2 {
                     let hits = atlas_indexer::search(q, 10);
@@ -544,22 +772,52 @@ impl AtlasApp {
                 }
             }
             PaletteMode::FileSearch => {
-                let raw_hits = if q.is_empty() {
-                    atlas_indexer::recent_files(60)
+                let is_disk_browse = is_disk_path_query(q);
+                let (section_title, hits): (&str, Vec<SearchHit>) = if is_disk_browse {
+                    let disk_hits = browse_disk_path(
+                        q,
+                        self.file_filter,
+                        self.settings.show_hidden_files,
+                        &self.settings.excluded_paths,
+                    );
+                    ("Results (Disk)", disk_hits)
+                } else if q.starts_with('.') && q.len() >= 2 && !q.contains(['\\', '/']) {
+                    // Dot-extension filter (e.g. `.png`, `.rs`) matching Raycast File Search
+                    let ext_q = q[1..].to_ascii_lowercase();
+                    let raw = atlas_indexer::search(&ext_q, 300);
+                    let filtered = raw
+                        .into_iter()
+                        .filter(|h| {
+                            !h.is_dir
+                                && std::path::Path::new(&h.path)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.to_ascii_lowercase().starts_with(&ext_q))
+                                && self.file_filter.matches(&h.path, false)
+                                && (self.settings.show_hidden_files || !h.title.starts_with('.'))
+                                && !self.settings.excluded_paths.iter().any(|ex| h.path.eq_ignore_ascii_case(ex))
+                        })
+                        .take(80)
+                        .collect();
+                    ("Results (Index)", filtered)
                 } else {
-                    atlas_indexer::search(q, 160)
+                    let raw_hits = if q.is_empty() {
+                        atlas_indexer::recent_files(60)
+                    } else {
+                        atlas_indexer::search(q, 160)
+                    };
+                    let filtered = raw_hits
+                        .into_iter()
+                        .filter(|h| {
+                            self.file_filter.matches(&h.path, h.is_dir)
+                                && (self.settings.show_hidden_files || !h.title.starts_with('.'))
+                                && !self.settings.excluded_paths.iter().any(|ex| h.path.eq_ignore_ascii_case(ex))
+                        })
+                        .take(60)
+                        .collect();
+                    (if q.is_empty() { "Recently Used" } else { "Results (Index)" }, filtered)
                 };
-                let hits: Vec<SearchHit> = raw_hits
-                    .into_iter()
-                    .filter(|h| {
-                        self.file_filter.matches(&h.path, h.is_dir)
-                            && (self.settings.show_hidden_files || !h.title.starts_with('.'))
-                            && !self.settings.excluded_paths.iter().any(|ex| h.path.eq_ignore_ascii_case(ex))
-                    })
-                    .take(60)
-                    .collect();
                 if !hits.is_empty() {
-                    let section_title = if q.is_empty() { "Recent" } else { "Results" };
                     self.rows.push(RowEntry::Section(section_title.into()));
                     for hit in hits {
                         let idx = self.items.len();
@@ -583,43 +841,67 @@ impl AtlasApp {
             }
             PaletteMode::ClipboardHistory => {
                 let entries = self.clipboard.snapshot();
-                let mut matched: Vec<ClipboardEntry> = entries
+                let matched: Vec<ClipboardEntry> = entries
                     .into_iter()
-                    .filter(|e| q.is_empty() || fuzzy_score(q, &e.text).is_some())
+                    .filter(|e| {
+                        self.clip_filter.matches(&e.kind)
+                            && (q.is_empty()
+                                || fuzzy_score(q, &e.text).is_some()
+                                || fuzzy_score(q, &e.preview).is_some()
+                                || e.custom_title.as_deref().is_some_and(|ct| fuzzy_score(q, ct).is_some())
+                                || e.ocr_text.as_deref().is_some_and(|ot| fuzzy_score(q, ot).is_some())
+                                || matches!(&e.kind, ClipboardKind::Link { title: Some(t), .. } if fuzzy_score(q, t).is_some()))
+                    })
                     .collect();
                 if !matched.is_empty() {
-                    let pinned_any = matched.iter().any(|e| e.pinned);
-                    let mut in_pinned = false;
-                    let mut in_recent = false;
-                    for entry in matched.drain(..) {
-                        if entry.pinned && !in_pinned {
-                            self.rows.push(RowEntry::Section("Pinned".into()));
-                            in_pinned = true;
-                        } else if !entry.pinned && !in_recent {
-                            self.rows.push(RowEntry::Section(if pinned_any {
-                                "Recent".into()
-                            } else {
-                                "Clipboard History".into()
-                            }));
-                            in_recent = true;
+                    let mut current_section: Option<&'static str> = None;
+                    for entry in matched {
+                        let sec = if entry.pinned {
+                            "Pinned"
+                        } else {
+                            date_group_label(entry.copied_at)
+                        };
+                        if current_section != Some(sec) {
+                            self.rows.push(RowEntry::Section(sec.into()));
+                            current_section = Some(sec);
                         }
                         let idx = self.items.len();
-                        let title = truncate_chars(&entry.preview, 44);
+                        let (fallback_icon, native_icon_key) = match &entry.kind {
+                            ClipboardKind::Text => (Icon::Copy, None),
+                            ClipboardKind::Image { .. } => (Icon::Photo, None),
+                            ClipboardKind::Files { paths } => {
+                                #[cfg(windows)]
+                                let key = paths.first().map(|p| {
+                                    ShellIconCache::key_for_file(p, std::path::Path::new(p).is_dir())
+                                });
+                                #[cfg(not(windows))]
+                                let key = None;
+                                (Icon::Layers, key)
+                            }
+                            ClipboardKind::Link { .. } => (Icon::Link, None),
+                            ClipboardKind::Email { .. } => (Icon::Mail, None),
+                            ClipboardKind::Color { .. } => (Icon::Palette, None),
+                        };
+                        let kind_label = entry.kind.type_label().to_string();
+                        let display_title = entry
+                            .custom_title
+                            .clone()
+                            .unwrap_or_else(|| entry.preview.clone());
                         self.items.push(PaletteItem {
                             id: format!("clip:{}", entry.id),
-                            title,
-                            subtitle: format!("{} chars", entry.chars),
-                            kind_label: if entry.pinned { "Pinned" } else { "Text" }.into(),
-                            fallback_icon: if entry.pinned { Icon::Star } else { Icon::Copy },
+                            title: display_title,
+                            subtitle: String::new(),
+                            kind_label,
+                            fallback_icon,
                             tint_index: if entry.pinned { 6 } else { 2 },
-                            native_icon_key: None,
+                            native_icon_key,
                             kind: PaletteItemKind::Clipboard(entry),
                         });
                         self.rows.push(RowEntry::Item(idx));
                     }
                 }
             }
-            PaletteMode::Settings => {}
+            PaletteMode::Settings | PaletteMode::SendFeedback | PaletteMode::EmojiPicker => {}
         }
 
         if self.selected >= self.items.len() {
@@ -627,23 +909,40 @@ impl AtlasApp {
         }
     }
 
-    fn primary_action_label(&self) -> &'static str {
+    fn primary_action_label(&self) -> Cow<'static, str> {
+        if self.mode == PaletteMode::EmojiPicker {
+            #[cfg(windows)]
+            if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+                && !app.eq_ignore_ascii_case("Atlas")
+            {
+                return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
+            }
+            return Cow::Borrowed("Paste");
+        }
         let Some(item) = self.items.get(self.selected) else {
-            return match self.mode {
+            return Cow::Borrowed(match self.mode {
                 PaletteMode::Root => "Open",
-                PaletteMode::FileSearch => "Open File",
-                PaletteMode::ClipboardHistory => "Copy",
-                PaletteMode::Settings => "Done",
-            };
+                PaletteMode::FileSearch => "Open",
+                PaletteMode::ClipboardHistory => "Paste",
+                PaletteMode::EmojiPicker => "Paste",
+                PaletteMode::Settings | PaletteMode::SendFeedback => "Done",
+            });
         };
         match &item.kind {
-            PaletteItemKind::Calculator(_) => "Copy Answer",
-            PaletteItemKind::App(_) => "Open Application",
-            PaletteItemKind::Command(_) => "Run Command",
-            PaletteItemKind::File(f) => {
-                if f.is_dir { "Open Folder" } else { "Open File" }
+            PaletteItemKind::Calculator(_) => Cow::Borrowed("Copy Answer"),
+            PaletteItemKind::App(_) => Cow::Borrowed("Open Application"),
+            PaletteItemKind::Command(_) => Cow::Borrowed("Open Command"),
+            PaletteItemKind::Quicklink(_) => Cow::Borrowed("Open Quicklink"),
+            PaletteItemKind::File(f) => Cow::Borrowed(if f.is_dir { "Open Folder" } else { "Open" }),
+            PaletteItemKind::Clipboard(_) => {
+                #[cfg(windows)]
+                if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+                    && !app.eq_ignore_ascii_case("Atlas")
+                {
+                    return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
+                }
+                Cow::Borrowed("Paste")
             }
-            PaletteItemKind::Clipboard(_) => "Copy to Clipboard",
         }
     }
 
@@ -672,6 +971,14 @@ impl AtlasApp {
                 destructive: false,
                 starts_section: false,
                 effect: ActionEffect::OpenMode(PaletteMode::ClipboardHistory),
+            },
+            ContextAction {
+                title: "Search Emoji & Symbols".into(),
+                shortcut: "",
+                icon: Icon::Star,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::OpenMode(PaletteMode::EmojiPicker),
             },
             ContextAction {
                 title: "Atlas Settings".into(),
@@ -728,9 +1035,46 @@ impl AtlasApp {
         ]
     }
 
+    fn ext_menu_actions(&self) -> Vec<ContextAction> {
+        let all = vec![
+            ContextAction {
+                title: "Configure Command...".into(),
+                shortcut: "Ctrl Shift ,",
+                icon: Icon::Gear,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::OpenMode(PaletteMode::Settings),
+            },
+            ContextAction {
+                title: "Configure Extension".into(),
+                shortcut: "Ctrl Alt ,",
+                icon: Icon::Gear,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::OpenMode(PaletteMode::Settings),
+            },
+            ContextAction {
+                title: "Send Feedback".into(),
+                shortcut: "",
+                icon: Icon::Info,
+                destructive: false,
+                starts_section: true,
+                effect: ActionEffect::OpenFeedback,
+            },
+        ];
+        let q = self.filter_search.trim();
+        if q.is_empty() {
+            all
+        } else {
+            all.into_iter().filter(|a| fuzzy_score(q, &a.title).is_some()).collect()
+        }
+    }
+
     fn filter_menu_actions(&self) -> Vec<ContextAction> {
+        let q = self.filter_search.trim();
         FileSearchFilter::ALL
             .iter()
+            .filter(|f| q.is_empty() || fuzzy_score(q, f.title()).is_some())
             .map(|&f| ContextAction {
                 title: f.title().into(),
                 shortcut: if f == self.file_filter { "✓" } else { "" },
@@ -738,6 +1082,39 @@ impl AtlasApp {
                 destructive: false,
                 starts_section: false,
                 effect: ActionEffect::SelectFileFilter(f),
+            })
+            .collect()
+    }
+
+    fn clip_filter_menu_actions(&self) -> Vec<ContextAction> {
+        let q = self.filter_search.trim();
+        ClipboardFilter::ALL
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| q.is_empty() || fuzzy_score(q, f.title()).is_some())
+            .map(|(i, &f)| ContextAction {
+                title: f.title().into(),
+                shortcut: if f == self.clip_filter { "✓" } else { "" },
+                icon: f.icon(),
+                destructive: false,
+                starts_section: q.is_empty() && i == 1,
+                effect: ActionEffect::SelectClipboardFilter(f),
+            })
+            .collect()
+    }
+
+    fn emoji_filter_menu_actions(&self) -> Vec<ContextAction> {
+        let q = self.filter_search.trim();
+        EmojiCategory::ALL
+            .iter()
+            .filter(|c| q.is_empty() || fuzzy_score(q, c.title()).is_some())
+            .map(|&cat| ContextAction {
+                title: cat.title().into(),
+                shortcut: if cat == self.emoji_state.filter { "✓" } else { "" },
+                icon: cat.icon(),
+                destructive: false,
+                starts_section: q.is_empty() && cat.starts_dropdown_group(),
+                effect: ActionEffect::SelectEmojiFilter(cat),
             })
             .collect()
     }
@@ -802,11 +1179,128 @@ impl AtlasApp {
     }
 
     fn item_actions(&self) -> Vec<ContextAction> {
+        if self.mode == PaletteMode::EmojiPicker {
+            let Some(item_idx) = self.emoji_state.selected_item_idx() else {
+                return vec![ContextAction {
+                    title: "Search with Smart AI".into(),
+                    shortcut: "Tab",
+                    icon: Icon::Search,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::SearchEmojiSmart,
+                }];
+            };
+            let is_pinned = self.emoji_store.is_pinned(item_idx);
+            let has_skin = self
+                .emoji_store
+                .get(item_idx)
+                .is_some_and(|it| it.has_skin_tones);
+            let mut actions = vec![
+                ContextAction {
+                    title: self.primary_action_label().into_owned(),
+                    shortcut: "↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::PasteEmoji {
+                        item_idx,
+                        keep_open: false,
+                        tone_override: None,
+                    },
+                },
+                ContextAction {
+                    title: "Copy to Clipboard".into(),
+                    shortcut: "Ctrl ↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyEmoji {
+                        item_idx,
+                        tone_override: None,
+                    },
+                },
+                ContextAction {
+                    title: "Paste and Keep Window Open".into(),
+                    shortcut: "Ctrl Shift ↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::PasteEmoji {
+                        item_idx,
+                        keep_open: true,
+                        tone_override: None,
+                    },
+                },
+                ContextAction {
+                    title: "Search with Smart AI".into(),
+                    shortcut: "Tab",
+                    icon: Icon::Star,
+                    destructive: false,
+                    starts_section: true,
+                    effect: ActionEffect::SearchEmojiSmart,
+                },
+                ContextAction {
+                    title: "Copy Unicode".into(),
+                    shortcut: "Ctrl Shift U",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyEmojiUnicode(item_idx),
+                },
+                ContextAction {
+                    title: "Copy Name".into(),
+                    shortcut: "Ctrl Shift N",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyEmojiName(item_idx),
+                },
+            ];
+            if has_skin {
+                actions.push(ContextAction {
+                    title: "Skin Tone Variant...".into(),
+                    shortcut: "Ctrl T",
+                    icon: Icon::Palette,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::OpenEmojiSkinTone,
+                });
+            }
+            actions.push(ContextAction {
+                title: if is_pinned {
+                    "Unpin Emoji".into()
+                } else {
+                    "Pin Emoji".into()
+                },
+                shortcut: "Ctrl Shift P",
+                icon: Icon::Star,
+                destructive: false,
+                starts_section: true,
+                effect: ActionEffect::TogglePinEmoji(item_idx),
+            });
+            actions.push(ContextAction {
+                title: "Reset Ranking".into(),
+                shortcut: "",
+                icon: Icon::Sliders,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::ResetEmojiRanking(item_idx),
+            });
+            actions.push(ContextAction {
+                title: "Edit Custom Keywords".into(),
+                shortcut: "Ctrl E",
+                icon: Icon::Pencil,
+                destructive: false,
+                starts_section: true,
+                effect: ActionEffect::EditEmojiKeywords,
+            });
+            return actions;
+        }
         let Some(item) = self.items.get(self.selected) else {
             return Vec::new();
         };
         let mut actions = vec![ContextAction {
-            title: self.primary_action_label().into(),
+            title: self.primary_action_label().into_owned(),
             shortcut: "↵",
             icon: match &item.kind {
                 PaletteItemKind::File(f) if f.is_dir => Icon::Folder,
@@ -873,6 +1367,14 @@ impl AtlasApp {
                     destructive: false,
                     starts_section: false,
                     effect: ActionEffect::QuickLook,
+                });
+                actions.push(ContextAction {
+                    title: "Open in Terminal".into(),
+                    shortcut: "Ctrl T",
+                    icon: Icon::Keyboard,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::OpenInTerminal(f.path.clone()),
                 });
                 actions.push(ContextAction {
                     title: "Open With...".into(),
@@ -993,29 +1495,401 @@ impl AtlasApp {
                 });
             }
             PaletteItemKind::Clipboard(e) => {
+                // Replace default primary row icon with crisp clipboard icon
+                if let Some(first) = actions.first_mut() {
+                    first.icon = Icon::Copy;
+                }
                 actions.push(ContextAction {
-                    title: if e.pinned { "Unpin Item".into() } else { "Pin Item".into() },
-                    shortcut: "",
-                    icon: Icon::Star,
+                    title: "Copy to Clipboard".into(),
+                    shortcut: "Ctrl ↵",
+                    icon: Icon::Copy,
                     destructive: false,
                     starts_section: false,
-                    effect: ActionEffect::TogglePinClipboard(e.id),
+                    effect: ActionEffect::CopyClipboard(e.clone()),
                 });
                 actions.push(ContextAction {
+                    title: "Paste and Keep Window Open".into(),
+                    shortcut: "Ctrl Shift ↵",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::PasteClipboardKeepOpen(e.clone()),
+                });
+                if !matches!(e.kind, ClipboardKind::Image { .. } | ClipboardKind::Files { .. }) {
+                    actions.push(ContextAction {
+                        title: "Paste as Plain Text".into(),
+                        shortcut: "Alt Shift ↵",
+                        icon: Icon::Copy,
+                        destructive: false,
+                        starts_section: false,
+                        effect: ActionEffect::PasteClipboardPlainText(e.text.clone()),
+                    });
+                }
+
+                let cur_title = e
+                    .custom_title
+                    .clone()
+                    .unwrap_or_else(|| e.preview.clone());
+
+                match &e.kind {
+                    ClipboardKind::Link { url, title, .. } => {
+                        actions.push(ContextAction {
+                            title: "Open in Browser".into(),
+                            shortcut: "Ctrl O",
+                            icon: Icon::Link,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::OpenUrl(url.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Refresh Link Preview".into(),
+                            shortcut: "",
+                            icon: Icon::Photo,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RefreshLinkPreview(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Edit".into(),
+                            shortcut: "Ctrl E",
+                            icon: Icon::Pencil,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::EditClipboard(e.id, e.text.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Rename Entry...".into(),
+                            shortcut: "Ctrl Shift E",
+                            icon: Icon::Grid,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                            shortcut: "Ctrl .",
+                            icon: Icon::Star,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::TogglePinClipboard(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as Snippet".into(),
+                            shortcut: "Ctrl S",
+                            icon: Icon::Sliders,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::SaveAsSnippet(
+                                title.clone().unwrap_or_else(|| cur_title.clone()),
+                                url.clone(),
+                            ),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as Quicklink".into(),
+                            shortcut: "Ctrl Shift S",
+                            icon: Icon::Link,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::SaveQuicklink(
+                                title.clone().unwrap_or_else(|| cur_title.clone()),
+                                url.clone(),
+                            ),
+                        });
+                    }
+                    ClipboardKind::Image { image_path, .. } => {
+                        actions.push(ContextAction {
+                            title: "Rename Entry...".into(),
+                            shortcut: "Ctrl Shift E",
+                            icon: Icon::Grid,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Open With...".into(),
+                            shortcut: "Ctrl O",
+                            icon: Icon::Share,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::OpenWith(image_path.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Show in File Explorer".into(),
+                            shortcut: "Ctrl Shift O",
+                            icon: Icon::Folder,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RevealInExplorer(image_path.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Quick Look".into(),
+                            shortcut: "Ctrl Y",
+                            icon: Icon::Eye,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::QuickLook,
+                        });
+                        actions.push(ContextAction {
+                            title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                            shortcut: "Ctrl .",
+                            icon: Icon::Star,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::TogglePinClipboard(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as File...".into(),
+                            shortcut: "Ctrl Alt Shift S",
+                            icon: Icon::Download,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::SaveImageAsFile(
+                                image_path.clone(),
+                                format!("{}.png", sanitize_filename(&cur_title)),
+                            ),
+                        });
+                        actions.push(ContextAction {
+                            title: "Copy Text from Image".into(),
+                            shortcut: "Ctrl Alt C",
+                            icon: Icon::Copy,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::OcrImageToClipboard(
+                                image_path.clone(),
+                                e.ocr_text.clone(),
+                            ),
+                        });
+                    }
+                    ClipboardKind::Files { paths } => {
+                        if let Some(first) = paths.first().cloned() {
+                            actions.push(ContextAction {
+                                title: "Open With...".into(),
+                                shortcut: "Ctrl O",
+                                icon: Icon::Share,
+                                destructive: false,
+                                starts_section: true,
+                                effect: ActionEffect::OpenWith(first.clone()),
+                            });
+                            actions.push(ContextAction {
+                                title: "Show in File Explorer".into(),
+                                shortcut: "Ctrl Shift O",
+                                icon: Icon::Folder,
+                                destructive: false,
+                                starts_section: false,
+                                effect: ActionEffect::RevealInExplorer(first.clone()),
+                            });
+                            actions.push(ContextAction {
+                                title: "Quick Look".into(),
+                                shortcut: "Ctrl Y",
+                                icon: Icon::Eye,
+                                destructive: false,
+                                starts_section: false,
+                                effect: ActionEffect::QuickLook,
+                            });
+                            actions.push(ContextAction {
+                                title: "Copy Path".into(),
+                                shortcut: "Alt Shift C",
+                                icon: Icon::Copy,
+                                destructive: false,
+                                starts_section: false,
+                                effect: ActionEffect::CopyText(first.clone()),
+                            });
+                            actions.push(ContextAction {
+                                title: "Rename Entry...".into(),
+                                shortcut: "Ctrl Shift E",
+                                icon: Icon::Grid,
+                                destructive: false,
+                                starts_section: false,
+                                effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                            });
+                            actions.push(ContextAction {
+                                title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                                shortcut: "Ctrl .",
+                                icon: Icon::Star,
+                                destructive: false,
+                                starts_section: false,
+                                effect: ActionEffect::TogglePinClipboard(e.id),
+                            });
+                            actions.push(ContextAction {
+                                title: "Save as Quicklink".into(),
+                                shortcut: "Ctrl Shift S",
+                                icon: Icon::Link,
+                                destructive: false,
+                                starts_section: true,
+                                effect: ActionEffect::SaveQuicklink(cur_title.clone(), first),
+                            });
+                        }
+                    }
+                    ClipboardKind::Email { address } => {
+                        actions.push(ContextAction {
+                            title: "Send Email".into(),
+                            shortcut: "Ctrl O",
+                            icon: Icon::Mail,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::OpenUrl(format!("mailto:{address}")),
+                        });
+                        actions.push(ContextAction {
+                            title: "Edit".into(),
+                            shortcut: "Ctrl E",
+                            icon: Icon::Pencil,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::EditClipboard(e.id, e.text.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Rename Entry...".into(),
+                            shortcut: "Ctrl Shift E",
+                            icon: Icon::Grid,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                            shortcut: "Ctrl .",
+                            icon: Icon::Star,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::TogglePinClipboard(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as Snippet".into(),
+                            shortcut: "Ctrl S",
+                            icon: Icon::Sliders,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::SaveAsSnippet(cur_title.clone(), address.clone()),
+                        });
+                    }
+                    ClipboardKind::Color { r, g, b, a, .. } => {
+                        actions.push(ContextAction {
+                            title: "Copy HEX".into(),
+                            shortcut: "",
+                            icon: Icon::Copy,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::CopyText(format_color_hex(*r, *g, *b, *a)),
+                        });
+                        actions.push(ContextAction {
+                            title: "Copy RGB".into(),
+                            shortcut: "",
+                            icon: Icon::Copy,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::CopyText(format_color_rgb(*r, *g, *b, *a)),
+                        });
+                        actions.push(ContextAction {
+                            title: "Copy HSL".into(),
+                            shortcut: "",
+                            icon: Icon::Copy,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::CopyText(format_color_hsl(*r, *g, *b)),
+                        });
+                        actions.push(ContextAction {
+                            title: "Edit".into(),
+                            shortcut: "Ctrl E",
+                            icon: Icon::Pencil,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::EditClipboard(e.id, e.text.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Rename Entry...".into(),
+                            shortcut: "Ctrl Shift E",
+                            icon: Icon::Grid,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                            shortcut: "Ctrl .",
+                            icon: Icon::Star,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::TogglePinClipboard(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as Snippet".into(),
+                            shortcut: "Ctrl S",
+                            icon: Icon::Sliders,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::SaveAsSnippet(cur_title.clone(), e.text.clone()),
+                        });
+                    }
+                    ClipboardKind::Text => {
+                        actions.push(ContextAction {
+                            title: "Edit".into(),
+                            shortcut: "Ctrl E",
+                            icon: Icon::Pencil,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::EditClipboard(e.id, e.text.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: "Rename Entry...".into(),
+                            shortcut: "Ctrl Shift E",
+                            icon: Icon::Grid,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::RenameClipboard(e.id, cur_title.clone()),
+                        });
+                        actions.push(ContextAction {
+                            title: if e.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                            shortcut: "Ctrl .",
+                            icon: Icon::Star,
+                            destructive: false,
+                            starts_section: false,
+                            effect: ActionEffect::TogglePinClipboard(e.id),
+                        });
+                        actions.push(ContextAction {
+                            title: "Save as Snippet".into(),
+                            shortcut: "Ctrl S",
+                            icon: Icon::Sliders,
+                            destructive: false,
+                            starts_section: true,
+                            effect: ActionEffect::SaveAsSnippet(cur_title.clone(), e.text.clone()),
+                        });
+                    }
+                }
+
+                // Destructive section (exact Raycast order & shortcuts)
+                actions.push(ContextAction {
                     title: "Delete Entry".into(),
-                    shortcut: "",
+                    shortcut: "Ctrl D",
                     icon: Icon::Trash,
                     destructive: true,
                     starts_section: true,
                     effect: ActionEffect::DeleteClipboard(e.id),
                 });
                 actions.push(ContextAction {
-                    title: "Clear Unpinned".into(),
-                    shortcut: "",
+                    title: "Delete Recent Entries...".into(),
+                    shortcut: "Ctrl Shift D",
+                    icon: Icon::Calendar,
+                    destructive: true,
+                    starts_section: false,
+                    effect: ActionEffect::PromptDeleteRecentClipboard,
+                });
+                actions.push(ContextAction {
+                    title: "Delete All Entries".into(),
+                    shortcut: "Ctrl Alt D",
                     icon: Icon::Trash,
                     destructive: true,
                     starts_section: false,
-                    effect: ActionEffect::ClearUnpinnedClipboard,
+                    effect: ActionEffect::PromptDeleteAllClipboard,
+                });
+            }
+            PaletteItemKind::Quicklink(ql) => {
+                actions.push(ContextAction {
+                    title: "Copy Target".into(),
+                    shortcut: "Ctrl Shift C",
+                    icon: Icon::Copy,
+                    destructive: false,
+                    starts_section: false,
+                    effect: ActionEffect::CopyText(ql.target.clone()),
                 });
             }
             PaletteItemKind::Command(_) => {}
@@ -1035,6 +1909,19 @@ impl AtlasApp {
     }
 
     fn execute_primary(&mut self, ctx: &mut Context) {
+        if self.mode == PaletteMode::EmojiPicker {
+            if let Some(item_idx) = self.emoji_state.selected_item_idx() {
+                self.execute_action(
+                    ActionEffect::PasteEmoji {
+                        item_idx,
+                        keep_open: false,
+                        tone_override: None,
+                    },
+                    ctx,
+                );
+            }
+            return;
+        }
         let Some(item) = self.items.get(self.selected).cloned() else {
             return;
         };
@@ -1057,8 +1944,12 @@ impl AtlasApp {
                 self.hide(ctx);
             }
             PaletteItemKind::Clipboard(entry) => {
-                ctx.copy_text(&entry.text);
-                self.show_toast("Copied to Clipboard", Icon::Check, ctx.time);
+                self.execute_action(ActionEffect::PasteClipboard(entry), ctx);
+            }
+            PaletteItemKind::Quicklink(ql) => {
+                #[cfg(windows)]
+                crate::platform::win32::open_path_or_app(&ql.target);
+                self.hide(ctx);
             }
             PaletteItemKind::Command(cmd) => {
                 self.frecency.record(&format!("cmd:{:?}", cmd.id));
@@ -1066,8 +1957,37 @@ impl AtlasApp {
                     BuiltinCommandId::ClipboardHistory => {
                         self.switch_mode(PaletteMode::ClipboardHistory, ctx)
                     }
+                    BuiltinCommandId::PasteSequentially => {
+                        if let Some((entry, pos, total)) = self.clipboard.paste_sequentially_next() {
+                            if !copy_entry_to_clipboard(&entry) {
+                                ctx.copy_text(&entry.text);
+                            }
+                            self.hide(ctx);
+                            #[cfg(windows)]
+                            crate::platform::win32::paste_into_previous_window();
+                            self.show_toast(
+                                format!("Pasted item {pos} of {total}"),
+                                Icon::Check,
+                                ctx.time,
+                            );
+                        } else {
+                            self.show_error_toast("Clipboard history is empty", ctx.time);
+                        }
+                    }
+                    BuiltinCommandId::ResetPasteSequence => {
+                        self.clipboard.reset_paste_sequence();
+                        self.show_toast("Paste sequence reset", Icon::Check, ctx.time);
+                    }
+                    BuiltinCommandId::SearchEmoji => {
+                        self.switch_mode(PaletteMode::EmojiPicker, ctx)
+                    }
                     BuiltinCommandId::SearchFiles => self.switch_mode(PaletteMode::FileSearch, ctx),
                     BuiltinCommandId::AtlasSettings => self.switch_mode(PaletteMode::Settings, ctx),
+                    BuiltinCommandId::SendFeedback => {
+                        self.feedback_return_mode = self.mode;
+                        self.feedback_state.prepare_open(None);
+                        self.switch_mode(PaletteMode::SendFeedback, ctx);
+                    }
                     BuiltinCommandId::ToggleCompactMode => self.toggle_compact_mode(ctx),
                     BuiltinCommandId::ToggleAppearance => self.toggle_appearance(ctx),
                     BuiltinCommandId::QuitAtlas => ctx.close_window(),
@@ -1122,6 +2042,7 @@ impl AtlasApp {
         Self::close_all_popups(ctx);
         self.action_search.clear();
         self.action_scroll = 0.0;
+        self.filter_search.clear();
         match effect {
             ActionEffect::RunPrimary => self.execute_primary(ctx),
             ActionEffect::CopyText(t) => {
@@ -1140,6 +2061,11 @@ impl AtlasApp {
             ActionEffect::RevealInExplorer(p) => {
                 #[cfg(windows)]
                 crate::platform::win32::reveal_in_explorer(&p);
+                self.hide(ctx);
+            }
+            ActionEffect::OpenInTerminal(p) => {
+                #[cfg(windows)]
+                crate::platform::win32::open_in_terminal(&p);
                 self.hide(ctx);
             }
             ActionEffect::QuickLook | ActionEffect::TogglePreviewFullscreen => {
@@ -1235,6 +2161,206 @@ impl AtlasApp {
                 self.scroll_target = 0.0;
                 self.last_query_key.push('!');
             }
+            ActionEffect::SelectClipboardFilter(f) => {
+                self.clip_filter = f;
+                self.selected = 0;
+                self.scroll_target = 0.0;
+                self.last_query_key.push('!');
+            }
+            ActionEffect::SelectEmojiFilter(cat) => {
+                self.emoji_state.filter = cat;
+                self.emoji_state.selected_sec = 0;
+                self.emoji_state.selected_idx = 0;
+                self.emoji_state.scroll_target = 0.0;
+                self.emoji_state.dirty = true;
+            }
+            ActionEffect::PasteEmoji {
+                item_idx,
+                keep_open,
+                tone_override,
+            } => {
+                let tone = tone_override.unwrap_or_else(|| SkinTone::from_u8(self.settings.emoji_skin_tone));
+                if let Some(item) = self.emoji_store.get(item_idx).cloned() {
+                    let glyph = item.glyph_with_tone(tone);
+                    ctx.copy_text(&glyph);
+                    self.emoji_store.record_use(item_idx);
+                    self.emoji_state.dirty = true;
+                    if !keep_open {
+                        self.hide(ctx);
+                    }
+                    #[cfg(windows)]
+                    crate::platform::win32::paste_into_previous_window();
+                    if keep_open {
+                        self.show_toast(format!("Pasted {glyph}"), Icon::Check, ctx.time);
+                    }
+                }
+            }
+            ActionEffect::CopyEmoji {
+                item_idx,
+                tone_override,
+            } => {
+                let tone = tone_override.unwrap_or_else(|| SkinTone::from_u8(self.settings.emoji_skin_tone));
+                if let Some(item) = self.emoji_store.get(item_idx).cloned() {
+                    let glyph = item.glyph_with_tone(tone);
+                    ctx.copy_text(&glyph);
+                    self.emoji_store.record_use(item_idx);
+                    self.emoji_state.dirty = true;
+                    self.show_toast(format!("Copied {glyph} to Clipboard"), Icon::Check, ctx.time);
+                }
+            }
+            ActionEffect::SearchEmojiSmart => {
+                if self.query.trim().is_empty() {
+                    self.show_toast("Type a description to run Smart Search", Icon::Search, ctx.time);
+                } else {
+                    self.emoji_state.trigger_smart_search(&self.query, &self.emoji_store);
+                }
+            }
+            ActionEffect::CopyEmojiUnicode(item_idx) => {
+                if let Some(item) = self.emoji_store.get(item_idx) {
+                    let hex = item.unicode_hex.clone();
+                    ctx.copy_text(&hex);
+                    self.show_toast(format!("Copied {hex}"), Icon::Check, ctx.time);
+                }
+            }
+            ActionEffect::CopyEmojiName(item_idx) => {
+                if let Some(item) = self.emoji_store.get(item_idx) {
+                    let name = item.name.clone();
+                    ctx.copy_text(&name);
+                    self.show_toast(format!("Copied \"{name}\""), Icon::Check, ctx.time);
+                }
+            }
+            ActionEffect::OpenEmojiSkinTone => {
+                let tone = SkinTone::from_u8(self.settings.emoji_skin_tone);
+                if !self.emoji_state.open_skin_tone_picker(&self.emoji_store, tone) {
+                    self.show_toast("No skin tones for this item", Icon::Info, ctx.time);
+                }
+            }
+            ActionEffect::TogglePinEmoji(item_idx) => {
+                let pinned = self.emoji_store.toggle_pin(item_idx);
+                self.emoji_state.dirty = true;
+                self.show_toast(
+                    if pinned { "Pinned emoji" } else { "Unpinned emoji" },
+                    Icon::Star,
+                    ctx.time,
+                );
+            }
+            ActionEffect::ResetEmojiRanking(item_idx) => {
+                self.emoji_store.reset_ranking(item_idx);
+                self.emoji_state.dirty = true;
+                self.show_toast("Reset emoji ranking", Icon::Check, ctx.time);
+            }
+            ActionEffect::EditEmojiKeywords => {
+                self.emoji_state.open_keywords_editor(&self.emoji_store);
+            }
+            ActionEffect::RefreshLinkPreview(id) => {
+                self.clipboard.request_og_refresh(id);
+                self.show_toast("Refreshing Link Preview", Icon::Link, ctx.time);
+            }
+            ActionEffect::OpenUrl(url) => {
+                #[cfg(windows)]
+                crate::platform::win32::open_path_or_app(&url);
+                self.hide(ctx);
+            }
+            ActionEffect::PasteClipboard(entry) => {
+                if !copy_entry_to_clipboard(&entry) {
+                    ctx.copy_text(&entry.text);
+                }
+                self.hide(ctx);
+                #[cfg(windows)]
+                crate::platform::win32::paste_into_previous_window();
+            }
+            ActionEffect::CopyClipboard(entry) => {
+                if !copy_entry_to_clipboard(&entry) {
+                    ctx.copy_text(&entry.text);
+                }
+                self.clipboard.touch_copied(entry.id);
+                self.last_query_key.push('!');
+                self.show_toast("Copied to Clipboard", Icon::Check, ctx.time);
+            }
+            ActionEffect::PasteClipboardKeepOpen(entry) => {
+                if !copy_entry_to_clipboard(&entry) {
+                    ctx.copy_text(&entry.text);
+                }
+                #[cfg(windows)]
+                crate::platform::win32::paste_into_previous_window();
+                self.show_toast("Pasted to active app", Icon::Check, ctx.time);
+            }
+            ActionEffect::PasteClipboardPlainText(text) => {
+                let plain = text.replace("\r\n", "\n").trim().to_string();
+                ctx.copy_text(&plain);
+                self.hide(ctx);
+                #[cfg(windows)]
+                crate::platform::win32::paste_into_previous_window();
+            }
+            ActionEffect::RenameClipboard(id, current) => {
+                self.modal = Some(ClipboardModal::Rename {
+                    entry_id: id,
+                    draft: current,
+                });
+                self.caret_blink_anchor = ctx.time;
+            }
+            ActionEffect::EditClipboard(id, current) => {
+                self.modal = Some(ClipboardModal::EditText {
+                    entry_id: id,
+                    draft: current,
+                });
+                self.caret_blink_anchor = ctx.time;
+            }
+            ActionEffect::SaveAsSnippet(name, content) => {
+                let title = truncate_chars(&name, 48);
+                if !self.settings.snippets.iter().any(|s| s.content == content) {
+                    self.settings.snippets.push(SnippetEntry {
+                        name: title.clone(),
+                        content,
+                        keyword: String::new(),
+                    });
+                    self.save_settings();
+                }
+                self.show_toast("Saved as Snippet", Icon::Check, ctx.time);
+            }
+            ActionEffect::SaveImageAsFile(src, default_name) => {
+                #[cfg(windows)]
+                crate::platform::win32::save_file_as_dialog(src, default_name);
+                #[cfg(not(windows))]
+                let _ = (src, default_name);
+                self.show_toast("Opened Save Dialog", Icon::Download, ctx.time);
+            }
+            ActionEffect::OcrImageToClipboard(img_path, cached_ocr) => {
+                let extracted = cached_ocr.or_else(|| {
+                    #[cfg(windows)]
+                    {
+                        crate::platform::win32::ocr_image_file(&img_path)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = img_path;
+                        None
+                    }
+                });
+                if let Some(text) = extracted {
+                    ctx.copy_text(&text);
+                    self.show_toast("Copied text from image", Icon::Check, ctx.time);
+                } else {
+                    self.show_error_toast("No text recognized in image", ctx.time);
+                }
+            }
+            ActionEffect::PromptDeleteRecentClipboard => {
+                self.modal = Some(ClipboardModal::DeleteRecent { selected: 0 });
+            }
+            ActionEffect::PromptDeleteAllClipboard => {
+                self.modal = Some(ClipboardModal::ConfirmDeleteAll);
+            }
+            ActionEffect::OpenFeedback => {
+                self.feedback_return_mode = self.mode;
+                let default_feat = match self.mode {
+                    PaletteMode::ClipboardHistory => Some("Clipboard History"),
+                    PaletteMode::FileSearch => Some("File Search"),
+                    PaletteMode::EmojiPicker => Some("Emoji & Symbols"),
+                    _ => None,
+                };
+                self.feedback_state.prepare_open(default_feat);
+                self.switch_mode(PaletteMode::SendFeedback, ctx);
+            }
             ActionEffect::SetPlaybackSpeed(spd) => {
                 if let Some(p) = &self.media_player {
                     p.set_speed(spd);
@@ -1260,17 +2386,33 @@ impl AtlasApp {
                 }
             }
             ActionEffect::TogglePinClipboard(id) => {
-                self.clipboard.toggle_pin(id);
-                self.last_query_key.push('!');
+                if let Some(pinned) = self.clipboard.toggle_pin(id) {
+                    self.last_query_key.push('!');
+                    self.show_toast(
+                        if pinned { "Pinned entry" } else { "Unpinned entry" },
+                        Icon::Star,
+                        ctx.time,
+                    );
+                }
             }
             ActionEffect::DeleteClipboard(id) => {
-                self.clipboard.delete(id);
-                self.last_query_key.push('!');
+                if self.clipboard.delete(id) {
+                    self.last_query_key.push('!');
+                    self.show_toast("Deleted entry", Icon::Trash, ctx.time);
+                }
             }
             ActionEffect::ClearUnpinnedClipboard => {
-                self.clipboard.clear_unpinned();
+                let n = self.clipboard.clear_unpinned();
                 self.last_query_key.push('!');
-                self.show_toast("Cleared Unpinned", Icon::Trash, ctx.time);
+                self.show_toast(
+                    if n == 1 {
+                        "Deleted 1 entry".to_string()
+                    } else {
+                        format!("Deleted {n} entries")
+                    },
+                    Icon::Trash,
+                    ctx.time,
+                );
             }
             ActionEffect::OpenMode(mode) => self.switch_mode(mode, ctx),
             ActionEffect::ToggleCompactMode => self.toggle_compact_mode(ctx),
@@ -1293,9 +2435,13 @@ impl AtlasApp {
     }
 
     fn hide(&mut self, ctx: &mut Context) {
+        if self.mode == PaletteMode::SendFeedback {
+            self.feedback_state.save_draft(&self.data_dir);
+        }
         self.stop_media(ctx);
         self.visible = false;
         self.action_search.clear();
+        self.modal = None;
         Self::close_all_popups(ctx);
         ctx.hide_window();
     }
@@ -1318,15 +2464,166 @@ impl AtlasApp {
     fn handle_keyboard(&mut self, ctx: &mut Context) {
         let mods = ctx.input.modifiers;
         let menu_id = Id::new(MENU_POPUP_KEY);
+        let ext_menu_id = Id::new(EXT_MENU_POPUP_KEY);
         let actions_id = Id::new(ACTIONS_POPUP_KEY);
         let filter_id = Id::new(FILTER_POPUP_KEY);
+        let clip_filter_id = Id::new(CLIP_FILTER_POPUP_KEY);
+        let emoji_filter_id = Id::new(EMOJI_FILTER_POPUP_KEY);
 
         if mods.command && ctx.input.take_key(Key::Char('q')) {
             ctx.close_window();
             return;
         }
 
-        // Ctrl+, opens Atlas Settings
+        // Inline Liquid Glass Modal keyboard handling (Rename / Edit / Delete Recent / Confirm Delete All)
+        if let Some(modal) = self.modal.clone() {
+            if ctx.input.take_key(Key::Escape) {
+                self.modal = None;
+                return;
+            }
+            match modal {
+                ClipboardModal::Rename { entry_id, mut draft } => {
+                    if ctx.input.take_key(Key::Enter) {
+                        self.clipboard.rename_entry(entry_id, draft);
+                        self.last_query_key.push('!');
+                        self.modal = None;
+                        self.show_toast("Renamed entry", Icon::Check, ctx.time);
+                        return;
+                    }
+                    if ctx.input.take_key(Key::Backspace) {
+                        if mods.command {
+                            draft.clear();
+                        } else {
+                            draft.pop();
+                        }
+                        self.caret_blink_anchor = ctx.time;
+                    }
+                    if !ctx.input.text.is_empty() {
+                        let typed = std::mem::take(&mut ctx.input.text);
+                        let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            draft.push_str(&clean);
+                            self.caret_blink_anchor = ctx.time;
+                        }
+                    }
+                    self.modal = Some(ClipboardModal::Rename { entry_id, draft });
+                }
+                ClipboardModal::EditText { entry_id, mut draft } => {
+                    if ctx.input.take_key(Key::Enter) {
+                        if !draft.trim().is_empty() {
+                            self.clipboard.edit_text(entry_id, draft);
+                            self.last_query_key.push('!');
+                            self.show_toast("Updated entry", Icon::Check, ctx.time);
+                        }
+                        self.modal = None;
+                        return;
+                    }
+                    if ctx.input.take_key(Key::Backspace) {
+                        if mods.command {
+                            draft.clear();
+                        } else {
+                            draft.pop();
+                        }
+                        self.caret_blink_anchor = ctx.time;
+                    }
+                    if !ctx.input.text.is_empty() {
+                        let typed = std::mem::take(&mut ctx.input.text);
+                        let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            draft.push_str(&clean);
+                            self.caret_blink_anchor = ctx.time;
+                        }
+                    }
+                    self.modal = Some(ClipboardModal::EditText { entry_id, draft });
+                }
+                ClipboardModal::DeleteRecent { mut selected } => {
+                    const OPTIONS: [u64; 3] = [15 * 60, 60 * 60, 24 * 60 * 60];
+                    if ctx.input.take_key(Key::Down) {
+                        selected = (selected + 1) % OPTIONS.len();
+                    } else if ctx.input.take_key(Key::Up) {
+                        selected = if selected == 0 { OPTIONS.len() - 1 } else { selected - 1 };
+                    } else if ctx.input.take_key(Key::Enter) {
+                        let secs = OPTIONS[selected.min(OPTIONS.len() - 1)];
+                        let n = self.clipboard.delete_recent_secs(secs);
+                        self.last_query_key.push('!');
+                        self.modal = None;
+                        self.show_toast(
+                            if n == 1 {
+                                "Deleted 1 entry".to_string()
+                            } else {
+                                format!("Deleted {n} entries")
+                            },
+                            Icon::Trash,
+                            ctx.time,
+                        );
+                        return;
+                    }
+                    self.modal = Some(ClipboardModal::DeleteRecent { selected });
+                }
+                ClipboardModal::ConfirmDeleteAll => {
+                    if ctx.input.take_key(Key::Enter) {
+                        self.modal = None;
+                        self.execute_action(ActionEffect::ClearUnpinnedClipboard, ctx);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Send Feedback view handles its own keyboard inputs
+        if self.mode == PaletteMode::SendFeedback {
+            match handle_feedback_keyboard(ctx, &mut self.feedback_state, &mut self.caret_blink_anchor) {
+                FeedbackOutcome::Cancel => {
+                    self.feedback_state.save_draft(&self.data_dir);
+                    let back = self.feedback_return_mode;
+                    self.switch_mode(back, ctx);
+                }
+                FeedbackOutcome::Minimize => {
+                    self.feedback_state.save_draft(&self.data_dir);
+                    self.hide(ctx);
+                }
+                FeedbackOutcome::Submit(url) => {
+                    #[cfg(windows)]
+                    crate::platform::win32::open_path_or_app(&url);
+                    self.feedback_state.clear_draft(&self.data_dir);
+                    let back = self.feedback_return_mode;
+                    self.switch_mode(back, ctx);
+                    self.show_toast("Opened GitHub Issue", Icon::Check, ctx.time);
+                }
+                FeedbackOutcome::None => {}
+            }
+            return;
+        }
+
+        // Emoji Picker inline sub-views (`Edit Custom Keywords` / `Skin Tone Picker`)
+        if self.mode == PaletteMode::EmojiPicker && self.emoji_state.is_subview_open() {
+            match handle_emoji_subview_keyboard(
+                ctx,
+                &mut self.emoji_state,
+                &mut self.caret_blink_anchor,
+            ) {
+                EmojiSubViewOutcome::SavedKeywords { item_idx, csv } => {
+                    self.emoji_store.set_custom_keywords(item_idx, &csv);
+                    self.emoji_state.dirty = true;
+                    self.show_toast("Updated custom keywords", Icon::Check, ctx.time);
+                }
+                EmojiSubViewOutcome::PickedSkinTone { item_idx, tone } => {
+                    self.execute_action(
+                        ActionEffect::PasteEmoji {
+                            item_idx,
+                            keep_open: false,
+                            tone_override: Some(tone),
+                        },
+                        ctx,
+                    );
+                }
+                EmojiSubViewOutcome::Closed | EmojiSubViewOutcome::None => {}
+            }
+            return;
+        }
+
+        // Ctrl+, (or Ctrl+Shift+, / Ctrl+Alt+,) opens Atlas Settings
         if mods.command && ctx.input.take_key(Key::Char(',')) {
             if self.mode == PaletteMode::Settings {
                 self.switch_mode(PaletteMode::Root, ctx);
@@ -1355,15 +2652,44 @@ impl AtlasApp {
             return;
         }
 
-        // Ctrl+P in File Search opens the All Types filter popup (matches Tinycast Cmd+P)
+        // Ctrl+P in File Search or Clipboard History opens the searchable All Types filter popup
         if mods.command && self.mode == PaletteMode::FileSearch && ctx.input.take_key(Key::Char('p'))
         {
             let next = !ctx.popup_open(filter_id);
             Self::close_all_popups(ctx);
             ctx.set_popup(filter_id, next);
+            self.filter_search.clear();
             self.popover_selected = FileSearchFilter::ALL
                 .iter()
                 .position(|&f| f == self.file_filter)
+                .unwrap_or(0);
+            return;
+        }
+        if mods.command
+            && self.mode == PaletteMode::ClipboardHistory
+            && ctx.input.take_key(Key::Char('p'))
+        {
+            let next = !ctx.popup_open(clip_filter_id);
+            Self::close_all_popups(ctx);
+            ctx.set_popup(clip_filter_id, next);
+            self.filter_search.clear();
+            self.popover_selected = ClipboardFilter::ALL
+                .iter()
+                .position(|&f| f == self.clip_filter)
+                .unwrap_or(0);
+            return;
+        }
+        if mods.command
+            && self.mode == PaletteMode::EmojiPicker
+            && ctx.input.take_key(Key::Char('p'))
+        {
+            let next = !ctx.popup_open(emoji_filter_id);
+            Self::close_all_popups(ctx);
+            ctx.set_popup(emoji_filter_id, next);
+            self.filter_search.clear();
+            self.popover_selected = EmojiCategory::ALL
+                .iter()
+                .position(|&c| c == self.emoji_state.filter)
                 .unwrap_or(0);
             return;
         }
@@ -1371,10 +2697,20 @@ impl AtlasApp {
         let media_overflow_id = Id::new(MEDIA_OVERFLOW_POPUP_KEY);
         if Self::any_popup_open(ctx) {
             let in_actions = ctx.popup_open(actions_id);
+            let in_searchable_filter = ctx.popup_open(filter_id)
+                || ctx.popup_open(clip_filter_id)
+                || ctx.popup_open(emoji_filter_id)
+                || ctx.popup_open(ext_menu_id);
             let actions = if ctx.popup_open(menu_id) {
                 self.main_menu_actions()
+            } else if ctx.popup_open(ext_menu_id) {
+                self.ext_menu_actions()
             } else if ctx.popup_open(filter_id) {
                 self.filter_menu_actions()
+            } else if ctx.popup_open(clip_filter_id) {
+                self.clip_filter_menu_actions()
+            } else if ctx.popup_open(emoji_filter_id) {
+                self.emoji_filter_menu_actions()
             } else if ctx.popup_open(media_overflow_id) {
                 self.media_overflow_actions(false)
             } else {
@@ -1385,9 +2721,13 @@ impl AtlasApp {
                     self.action_search.clear();
                     self.popover_selected = 0;
                     self.action_scroll = 0.0;
+                } else if in_searchable_filter && !self.filter_search.is_empty() {
+                    self.filter_search.clear();
+                    self.popover_selected = 0;
                 } else {
                     Self::close_all_popups(ctx);
                     self.action_search.clear();
+                    self.filter_search.clear();
                 }
                 return;
             }
@@ -1428,7 +2768,7 @@ impl AtlasApp {
                 }
                 return;
             }
-            // Live "Search for actions..." typing inside Actions popup
+            // Live "Search for actions..." / "Search..." typing inside popups
             if in_actions {
                 if ctx.input.take_key(Key::Backspace) {
                     self.action_search.pop();
@@ -1442,6 +2782,19 @@ impl AtlasApp {
                         self.action_search.push_str(&clean);
                         self.popover_selected = 0;
                         self.action_scroll = 0.0;
+                    }
+                }
+            } else if in_searchable_filter {
+                if ctx.input.take_key(Key::Backspace) {
+                    self.filter_search.pop();
+                    self.popover_selected = 0;
+                }
+                if !ctx.input.text.is_empty() {
+                    let typed = std::mem::take(&mut ctx.input.text);
+                    let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.filter_search.push_str(&clean);
+                        self.popover_selected = 0;
                     }
                 }
             }
@@ -1483,6 +2836,25 @@ impl AtlasApp {
             return;
         }
 
+        // Root Search: Ctrl+Down jumps straight to the Files section (exact Raycast tip!)
+        if self.mode == PaletteMode::Root && mods.command {
+            if ctx.input.take_key(Key::Down)
+                && let Some(first_file) = self
+                    .items
+                    .iter()
+                    .position(|i| matches!(i.kind, PaletteItemKind::File(_)))
+            {
+                self.selected = first_file;
+                self.ensure_selected_visible(ctx.screen.height());
+                return;
+            }
+            if ctx.input.take_key(Key::Up) && !self.items.is_empty() {
+                self.selected = 0;
+                self.ensure_selected_visible(ctx.screen.height());
+                return;
+            }
+        }
+
         // Direct File Search shortcuts (matching Raycast & Tinycast)
         if self.mode == PaletteMode::FileSearch
             && let Some(PaletteItem {
@@ -1492,6 +2864,10 @@ impl AtlasApp {
         {
             if mods.command && ctx.input.take_key(Key::Enter) {
                 self.execute_action(ActionEffect::RevealInExplorer(hit.path), ctx);
+                return;
+            }
+            if mods.command && ctx.input.take_key(Key::Char('t')) {
+                self.execute_action(ActionEffect::OpenInTerminal(hit.path), ctx);
                 return;
             }
             if mods.command && ctx.input.take_key(Key::Char('y')) {
@@ -1542,14 +2918,265 @@ impl AtlasApp {
             }
         }
 
-        // Tab rings Launcher -> File Search -> Clipboard History -> Launcher (carrying query)
+        // Direct Clipboard History shortcuts (exact Raycast chords)
+        if self.mode == PaletteMode::ClipboardHistory
+            && let Some(PaletteItem {
+                kind: PaletteItemKind::Clipboard(entry),
+                ..
+            }) = self.items.get(self.selected).cloned()
+        {
+            if mods.command && mods.shift && ctx.input.take_key(Key::Enter) {
+                self.execute_action(ActionEffect::PasteClipboardKeepOpen(entry), ctx);
+                return;
+            }
+            if mods.alt && mods.shift && ctx.input.take_key(Key::Enter)
+                && !matches!(entry.kind, ClipboardKind::Image { .. } | ClipboardKind::Files { .. })
+            {
+                self.execute_action(ActionEffect::PasteClipboardPlainText(entry.text), ctx);
+                return;
+            }
+            if mods.command && ctx.input.take_key(Key::Enter) {
+                self.execute_action(ActionEffect::CopyClipboard(entry), ctx);
+                return;
+            }
+            if mods.command && mods.shift && ctx.input.take_key(Key::Char('o')) {
+                match &entry.kind {
+                    ClipboardKind::Image { image_path, .. } => {
+                        self.execute_action(ActionEffect::RevealInExplorer(image_path.clone()), ctx);
+                        return;
+                    }
+                    ClipboardKind::Files { paths } if !paths.is_empty() => {
+                        self.execute_action(ActionEffect::RevealInExplorer(paths[0].clone()), ctx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if mods.command && ctx.input.take_key(Key::Char('o')) {
+                match &entry.kind {
+                    ClipboardKind::Link { url, .. } => {
+                        self.execute_action(ActionEffect::OpenUrl(url.clone()), ctx);
+                        return;
+                    }
+                    ClipboardKind::Email { address } => {
+                        self.execute_action(ActionEffect::OpenUrl(format!("mailto:{address}")), ctx);
+                        return;
+                    }
+                    ClipboardKind::Image { image_path, .. } => {
+                        self.execute_action(ActionEffect::OpenWith(image_path.clone()), ctx);
+                        return;
+                    }
+                    ClipboardKind::Files { paths } if !paths.is_empty() => {
+                        self.execute_action(ActionEffect::OpenWith(paths[0].clone()), ctx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if mods.command
+                && ctx.input.take_key(Key::Char('y'))
+                && matches!(
+                    entry.kind,
+                    ClipboardKind::Image { .. }
+                        | ClipboardKind::Files { .. }
+                        | ClipboardKind::Link { og_image_path: Some(_), .. }
+                )
+            {
+                self.execute_action(ActionEffect::QuickLook, ctx);
+                return;
+            }
+            if mods.command && mods.shift && ctx.input.take_key(Key::Char('e')) {
+                let cur = entry
+                    .custom_title
+                    .clone()
+                    .unwrap_or_else(|| entry.preview.clone());
+                self.execute_action(ActionEffect::RenameClipboard(entry.id, cur), ctx);
+                return;
+            }
+            if mods.command
+                && ctx.input.take_key(Key::Char('e'))
+                && !matches!(entry.kind, ClipboardKind::Image { .. } | ClipboardKind::Files { .. })
+            {
+                self.execute_action(ActionEffect::EditClipboard(entry.id, entry.text), ctx);
+                return;
+            }
+            if mods.command && ctx.input.take_key(Key::Char('.')) {
+                self.execute_action(ActionEffect::TogglePinClipboard(entry.id), ctx);
+                return;
+            }
+            if mods.command
+                && mods.alt
+                && mods.shift
+                && ctx.input.take_key(Key::Char('s'))
+                && let ClipboardKind::Image { image_path, .. } = &entry.kind
+            {
+                let cur = entry
+                    .custom_title
+                    .clone()
+                    .unwrap_or_else(|| entry.preview.clone());
+                self.execute_action(
+                    ActionEffect::SaveImageAsFile(
+                        image_path.clone(),
+                        format!("{}.png", sanitize_filename(&cur)),
+                    ),
+                    ctx,
+                );
+                return;
+            }
+            if mods.command && mods.shift && ctx.input.take_key(Key::Char('s')) {
+                match &entry.kind {
+                    ClipboardKind::Link { url, title, .. } => {
+                        let nm = title.clone().unwrap_or_else(|| entry.preview.clone());
+                        self.execute_action(ActionEffect::SaveQuicklink(nm, url.clone()), ctx);
+                        return;
+                    }
+                    ClipboardKind::Files { paths } if !paths.is_empty() => {
+                        self.execute_action(
+                            ActionEffect::SaveQuicklink(entry.preview.clone(), paths[0].clone()),
+                            ctx,
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if mods.command
+                && ctx.input.take_key(Key::Char('s'))
+                && !matches!(entry.kind, ClipboardKind::Image { .. } | ClipboardKind::Files { .. })
+            {
+                self.execute_action(
+                    ActionEffect::SaveAsSnippet(entry.preview.clone(), entry.text.clone()),
+                    ctx,
+                );
+                return;
+            }
+            if mods.command
+                && mods.alt
+                && ctx.input.take_key(Key::Char('c'))
+                && let ClipboardKind::Image { image_path, .. } = &entry.kind
+            {
+                self.execute_action(
+                    ActionEffect::OcrImageToClipboard(image_path.clone(), entry.ocr_text.clone()),
+                    ctx,
+                );
+                return;
+            }
+            if mods.command && mods.alt && ctx.input.take_key(Key::Char('d')) {
+                self.execute_action(ActionEffect::PromptDeleteAllClipboard, ctx);
+                return;
+            }
+            if mods.command && mods.shift && ctx.input.take_key(Key::Char('d')) {
+                self.execute_action(ActionEffect::PromptDeleteRecentClipboard, ctx);
+                return;
+            }
+            if mods.command
+                && (ctx.input.take_key(Key::Char('d')) || ctx.input.take_key(Key::Char('x')))
+            {
+                self.execute_action(ActionEffect::DeleteClipboard(entry.id), ctx);
+                return;
+            }
+        }
+
+        // Emoji Picker: direct Raycast keyboard shortcuts & 2D grid navigation
+        if self.mode == PaletteMode::EmojiPicker {
+            if let Some(item_idx) = self.emoji_state.selected_item_idx() {
+                if mods.command && mods.shift && ctx.input.take_key(Key::Enter) {
+                    self.execute_action(
+                        ActionEffect::PasteEmoji {
+                            item_idx,
+                            keep_open: true,
+                            tone_override: None,
+                        },
+                        ctx,
+                    );
+                    return;
+                }
+                if mods.command && ctx.input.take_key(Key::Enter) {
+                    self.execute_action(
+                        ActionEffect::CopyEmoji {
+                            item_idx,
+                            tone_override: None,
+                        },
+                        ctx,
+                    );
+                    return;
+                }
+                if mods.command && mods.shift && ctx.input.take_key(Key::Char('u')) {
+                    self.execute_action(ActionEffect::CopyEmojiUnicode(item_idx), ctx);
+                    return;
+                }
+                if mods.command && mods.shift && ctx.input.take_key(Key::Char('n')) {
+                    self.execute_action(ActionEffect::CopyEmojiName(item_idx), ctx);
+                    return;
+                }
+                if mods.command && mods.shift && ctx.input.take_key(Key::Char('p')) {
+                    self.execute_action(ActionEffect::TogglePinEmoji(item_idx), ctx);
+                    return;
+                }
+                if mods.command && ctx.input.take_key(Key::Char('e')) {
+                    self.execute_action(ActionEffect::EditEmojiKeywords, ctx);
+                    return;
+                }
+                if mods.command && ctx.input.take_key(Key::Char('t')) {
+                    self.execute_action(ActionEffect::OpenEmojiSkinTone, ctx);
+                    return;
+                }
+            }
+            if ctx.input.take_key(Key::Tab) {
+                if !self.query.trim().is_empty() {
+                    self.execute_action(ActionEffect::SearchEmojiSmart, ctx);
+                } else {
+                    self.switch_mode(PaletteMode::Root, ctx);
+                }
+                return;
+            }
+            let view_h = (ctx.screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT).max(100.0);
+            for k in [
+                Key::Left,
+                Key::Right,
+                Key::Up,
+                Key::Down,
+                Key::Home,
+                Key::End,
+                Key::PageUp,
+                Key::PageDown,
+            ] {
+                if ctx.input.take_key(k) {
+                    self.emoji_state.move_selection(k, view_h);
+                    return;
+                }
+            }
+        }
+
+        // Tab in File Search: if browsing a folder path (or folder selected with non-empty query),
+        // Tab dives into that folder just like Raycast! Otherwise Tab cycles launcher modes.
         if ctx.input.take_key(Key::Tab) {
+            if self.mode == PaletteMode::FileSearch
+                && !self.query.is_empty()
+                && let Some(PaletteItem {
+                    kind: PaletteItemKind::File(hit),
+                    ..
+                }) = self.items.get(self.selected)
+                && hit.is_dir
+            {
+                let mut next_path = hit.path.clone();
+                if !next_path.ends_with('\\') && !next_path.ends_with('/') {
+                    next_path.push('\\');
+                }
+                self.query = next_path;
+                self.selected = 0;
+                self.scroll_target = 0.0;
+                self.caret_blink_anchor = ctx.time;
+                return;
+            }
             let carried = self.query.clone();
             let next = match self.mode {
                 PaletteMode::Root => PaletteMode::FileSearch,
                 PaletteMode::FileSearch => PaletteMode::ClipboardHistory,
-                PaletteMode::ClipboardHistory => PaletteMode::Root,
-                PaletteMode::Settings => PaletteMode::Root,
+                PaletteMode::ClipboardHistory => PaletteMode::EmojiPicker,
+                PaletteMode::EmojiPicker | PaletteMode::Settings | PaletteMode::SendFeedback => {
+                    PaletteMode::Root
+                }
             };
             self.switch_mode(next, ctx);
             self.query = carried;
@@ -1714,7 +3341,7 @@ impl AtlasApp {
         tokens: PaletteTokens,
     ) -> f32 {
         let is_vector_glyph = matches!(label, "↵" | "⇥");
-        let style = TextStyle::new(11.0).weight(Weight::Medium);
+        let style = TextStyle::new(11.5).weight(Weight::Medium);
         let layout = if is_vector_glyph {
             None
         } else {
@@ -1789,7 +3416,7 @@ impl AtlasApp {
         }
 
         let field_x = 50.0;
-        let search_style = TextStyle::new(19.0).weight(Weight::Regular);
+        let search_style = TextStyle::new(18.5).weight(Weight::Medium);
         let text_layout = ctx.text.layout("Search for apps and commands...", &search_style);
         let text_y = cy - text_layout.size.y * 0.5;
         let focused = ctx.input.focused;
@@ -1872,7 +3499,7 @@ impl AtlasApp {
             ctx.cursor = Cursor::Pointer;
         }
         let bh = ctx.animate_bool(back_resp.id, back_resp.hovered, Tuning::SNAP);
-        let title_style = TextStyle::new(17.0).weight(Weight::Semibold);
+        let title_style = TextStyle::new(18.0).weight(Weight::Semibold);
         let title_l = ctx.text.layout("Atlas Settings", &title_style);
         {
             let mut p = ctx.painter(bar_layer, header_rect);
@@ -1910,11 +3537,19 @@ impl AtlasApp {
         let mut compact = self.settings.compact_mode;
         let mut dismiss_blur = self.settings.dismiss_on_blur;
         let mut animations = self.settings.animations_enabled;
+        let mut clip_ocr = self.settings.clipboard_ocr_enabled;
+        let mut retention_idx = match self.settings.clipboard_retention_days {
+            Some(7) => 0,
+            Some(30) => 1,
+            Some(90) => 2,
+            _ => 3,
+        };
+        let mut skin_tone_idx = (self.settings.emoji_skin_tone as usize).min(5);
         let mut glass_tint = self.settings.glass_tint;
         let idx_status = atlas_indexer::status();
 
         region(ctx, "atlas_settings_body", body_rect, |ui| {
-            ui.spacing = 12.0;
+            ui.spacing = 11.0;
 
             ui.horizontal(|ui| {
                 ui.label("Appearance");
@@ -1938,6 +3573,40 @@ impl AtlasApp {
                 }
             });
 
+            ui.horizontal(|ui| {
+                ui.label("Keep Clipboard");
+                ui.space(12.0);
+                if ui
+                    .add(Segmented::new(
+                        &mut retention_idx,
+                        &["1 Week", "1 Month", "3 Months", "Unlimited"],
+                    ))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Emoji Skin Tone");
+                ui.space(12.0);
+                if ui
+                    .add(Segmented::new(
+                        &mut skin_tone_idx,
+                        &["Default", "Light", "Med-Light", "Medium", "Med-Dark", "Dark"],
+                    ))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+            if ui
+                .toggle(&mut clip_ocr, "Clipboard Image Text Recognition (OCR)")
+                .changed()
+            {
+                changed = true;
+            }
             if ui
                 .toggle(&mut compact, "Compact Bar Mode (start as floating pill bar)")
                 .changed()
@@ -1957,7 +3626,7 @@ impl AtlasApp {
                 changed = true;
             }
 
-            ui.space(4.0);
+            ui.space(2.0);
             ui.horizontal(|ui| {
                 let tint_lbl = format!("Glass Tint  ({:.0}%)", glass_tint * 100.0);
                 ui.label(&tint_lbl);
@@ -1967,7 +3636,7 @@ impl AtlasApp {
                 }
             });
 
-            ui.space(12.0);
+            ui.space(6.0);
             let idx_text = format!(
                 "File Indexer: {} files · source: {} · build: {} ms · watch: {}",
                 format_count(idx_status.file_count),
@@ -1976,7 +3645,6 @@ impl AtlasApp {
                 if idx_status.watch.is_empty() { "pending" } else { &idx_status.watch },
             );
             ui.caption(&idx_text);
-            ui.caption("Hotkey: Alt + Space  ·  Actions: Ctrl + K  ·  File Search: Tab");
         });
 
         if changed {
@@ -1998,7 +3666,376 @@ impl AtlasApp {
             self.settings.dismiss_on_blur = dismiss_blur;
             self.settings.animations_enabled = animations;
             self.settings.glass_tint = glass_tint;
+            self.settings.clipboard_ocr_enabled = clip_ocr;
+            let new_ret = match retention_idx {
+                0 => Some(7),
+                1 => Some(30),
+                2 => Some(90),
+                _ => None,
+            };
+            self.settings.clipboard_retention_days = new_ret;
+            self.settings.emoji_skin_tone = skin_tone_idx as u8;
+            self.clipboard.set_retention_days(new_ret);
+            self.clipboard.set_ocr_enabled(clip_ocr);
             self.save_settings();
+        }
+    }
+    /// Shared File / Media / Code / Video / Audio preview stage used by both File Search
+    /// and Clipboard History (for copied files). Returns `(overflow_anchor, overflow_narrow)`.
+    fn render_file_preview_stage(
+        &mut self,
+        ctx: &mut Context,
+        content_layer: usize,
+        stage_rect: Rect,
+        meta: &FilePreviewData,
+        tokens: PaletteTokens,
+    ) -> (Rect, bool) {
+        let mut media_overflow_anchor = Rect::default();
+        let mut media_overflow_narrow = false;
+
+        if meta.is_dir {
+            if self.media_player.is_some() {
+                self.stop_media(ctx);
+            }
+            if let Some(img) = self.outlined_folder_img {
+                let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
+                let mut p = ctx.painter(content_layer, stage_rect);
+                p.image(
+                    icon_r,
+                    Corner::Radius(0.0),
+                    img,
+                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                    tokens.text_tertiary(),
+                );
+            }
+        } else if let Some(mkind) = meta.media_kind {
+            if matches!(mkind, MediaKind::Video | MediaKind::Audio) {
+                let same = self
+                    .media_player
+                    .as_ref()
+                    .map(|p| p.path() == meta.path)
+                    .unwrap_or(false);
+                if !same {
+                    self.stop_media(ctx);
+                    self.media_player = Some(InlineMediaPlayer::open(
+                        &meta.path,
+                        mkind == MediaKind::Video,
+                        self.waker_slot.clone(),
+                    ));
+                }
+                if let Some(player) = &self.media_player
+                    && let Some((seq, fw, fh, rgba)) = player.take_new_frame(self.live_video_seq)
+                {
+                    if let Some((old_id, _, _)) = self.live_video_frame.take() {
+                        ctx.remove_image(old_id);
+                    }
+                    let id = ctx.add_image(fw, fh, rgba);
+                    self.live_video_frame = Some((id, fw, fh));
+                    self.live_video_seq = seq;
+                }
+            } else if self.media_player.is_some() {
+                self.stop_media(ctx);
+            }
+
+            if self.gpu_media_path.as_deref() != Some(&meta.path) {
+                for (old_id, _, _, _) in self.gpu_media_frames.drain(..) {
+                    ctx.remove_image(old_id);
+                }
+                self.gpu_media_path = Some(meta.path.clone());
+                self.gpu_media_is_video = mkind == MediaKind::Video;
+                self.gpu_media_transparent = mkind == MediaKind::Svg;
+                self.gif_start_time = ctx.time;
+                self.gif_paused = false;
+            }
+            if mkind != MediaKind::Audio
+                && self.gpu_media_frames.is_empty()
+                && let Some(loaded) = self.media_cache.get_or_request(&meta.path, mkind)
+            {
+                match loaded {
+                    PreviewMedia::Static(f) => {
+                        self.gpu_media_transparent = f.has_transparency;
+                        let id = ctx.add_image(f.width, f.height, f.rgba);
+                        self.gpu_media_frames.push((id, f.width, f.height, Duration::ZERO));
+                    }
+                    PreviewMedia::VideoPoster(f) => {
+                        self.gpu_media_transparent = false;
+                        let id = ctx.add_image(f.width, f.height, f.rgba);
+                        self.gpu_media_frames.push((id, f.width, f.height, Duration::ZERO));
+                        self.gpu_media_is_video = true;
+                    }
+                    PreviewMedia::Animated(frames) => {
+                        self.gpu_media_transparent = frames.first().is_some_and(|f| f.has_transparency);
+                        for f in frames {
+                            let id = ctx.add_image(f.width, f.height, f.rgba);
+                            self.gpu_media_frames.push((id, f.width, f.height, f.delay));
+                        }
+                        self.gif_start_time = ctx.time;
+                    }
+                    PreviewMedia::None => {}
+                }
+            }
+
+            if mkind == MediaKind::Audio {
+                let playing = self.media_player.as_ref().map(|p| p.is_playing()).unwrap_or(false);
+                let now_t = ctx.time as f32;
+                {
+                    let mut p = ctx.painter(content_layer, stage_rect);
+                    p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+                    p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
+                    let center = vec2(stage_rect.center().x, stage_rect.center().y - 18.0);
+                    p.icon(center, 34.0, Icon::Music, tokens.text_secondary());
+                    let bars = 15;
+                    let bar_w = 3.0;
+                    let gap = 4.0;
+                    let total_w = bars as f32 * bar_w + (bars - 1) as f32 * gap;
+                    let start_x = center.x - total_w * 0.5;
+                    let base_y = center.y + 34.0;
+                    for b in 0..bars {
+                        let phase = (now_t * 5.2 + b as f32 * 0.75).sin().abs();
+                        let bh = if playing {
+                            5.0 + phase * 18.0
+                        } else {
+                            4.0 + ((b as f32 * 1.3).sin().abs() * 8.0)
+                        };
+                        let br = rect(
+                            start_x + b as f32 * (bar_w + gap),
+                            base_y - bh * 0.5,
+                            bar_w,
+                            bh,
+                        );
+                        p.fill(
+                            br,
+                            Corner::Capsule,
+                            if playing {
+                                Color::hex(0x60A5FA).fade(0.85)
+                            } else {
+                                tokens.text_tertiary().fade(0.5)
+                            },
+                        );
+                    }
+                }
+                if playing {
+                    ctx.request_repaint_after(Duration::from_millis(45));
+                }
+                if !self.preview_fullscreen
+                    && let Some(player) = &self.media_player
+                {
+                    let bar_r = rect(
+                        stage_rect.min.x + 10.0,
+                        stage_rect.max.y - 38.0,
+                        stage_rect.width() - 20.0,
+                        30.0,
+                    );
+                    let (ov_r, narrow, toggle_fs) = draw_media_control_bar(
+                        ctx,
+                        content_layer,
+                        stage_rect,
+                        bar_r,
+                        player,
+                        tokens,
+                        self.settings.dark,
+                        false,
+                        "inline",
+                    );
+                    if ov_r.width() > 0.0 {
+                        media_overflow_anchor = ov_r;
+                        media_overflow_narrow = narrow;
+                    }
+                    if toggle_fs {
+                        self.preview_fullscreen = !self.preview_fullscreen;
+                    }
+                }
+            } else if !self.gpu_media_frames.is_empty() || self.live_video_frame.is_some() {
+                let (img_id, iw, ih) = if mkind == MediaKind::Video
+                    && let Some((vid, vw, vh)) = self.live_video_frame
+                {
+                    (vid, vw, vh)
+                } else {
+                    let frame_idx = if self.gpu_media_frames.len() > 1 && !self.gif_paused {
+                        let total_ms: u64 = self
+                            .gpu_media_frames
+                            .iter()
+                            .map(|(_, _, _, d)| d.as_millis().max(25) as u64)
+                            .sum();
+                        let elapsed_ms =
+                            (((ctx.time - self.gif_start_time).max(0.0) * 1000.0) as u64)
+                                % total_ms.max(1);
+                        let mut acc = 0u64;
+                        let mut picked = 0usize;
+                        for (i, (_, _, _, d)) in self.gpu_media_frames.iter().enumerate() {
+                            acc += d.as_millis().max(25) as u64;
+                            if elapsed_ms < acc {
+                                picked = i;
+                                break;
+                            }
+                        }
+                        let next_delay = self.gpu_media_frames[picked]
+                            .3
+                            .max(Duration::from_millis(25));
+                        ctx.request_repaint_after(next_delay);
+                        picked
+                    } else {
+                        0
+                    };
+                    let (id, w, h, _) = self.gpu_media_frames[frame_idx];
+                    (id, w, h)
+                };
+
+                let fitted = fit_aspect(stage_rect, iw as f32, ih as f32);
+                {
+                    let mut p = ctx.painter(content_layer, stage_rect);
+                    let corner = if self.gpu_media_transparent || mkind == MediaKind::Svg {
+                        Corner::Radius(0.0)
+                    } else {
+                        tokens.card_corner()
+                    };
+                    p.image(
+                        fitted,
+                        corner,
+                        img_id,
+                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                        Color::WHITE,
+                    );
+                    if !self.gpu_media_transparent && mkind != MediaKind::Svg {
+                        p.stroke(fitted, corner, 1.0, tokens.card_stroke());
+                    }
+                }
+
+                if !self.preview_fullscreen
+                    && mkind == MediaKind::Video
+                    && let Some(player) = &self.media_player
+                {
+                    let bar_w = (fitted.width() - 12.0).clamp(160.0, stage_rect.width() - 8.0);
+                    let bar_r = rect(
+                        fitted.center().x - bar_w * 0.5,
+                        fitted.max.y - 36.0,
+                        bar_w,
+                        30.0,
+                    );
+                    let (ov_r, narrow, toggle_fs) = draw_media_control_bar(
+                        ctx,
+                        content_layer,
+                        stage_rect,
+                        bar_r,
+                        player,
+                        tokens,
+                        self.settings.dark,
+                        false,
+                        "inline",
+                    );
+                    if ov_r.width() > 0.0 {
+                        media_overflow_anchor = ov_r;
+                        media_overflow_narrow = narrow;
+                    }
+                    if toggle_fs {
+                        self.preview_fullscreen = !self.preview_fullscreen;
+                    }
+                } else if self.gpu_media_frames.len() > 1 {
+                    let badge_r = rect(fitted.max.x - 32.0, fitted.max.y - 32.0, 24.0, 24.0);
+                    let gif_resp = ctx.interact(
+                        Id::new(("gif_toggle", &meta.path)),
+                        badge_r,
+                        stage_rect,
+                        content_layer,
+                        Sense::Click,
+                    );
+                    if gif_resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    let mut p = ctx.painter(content_layer, stage_rect);
+                    p.fill(badge_r, Corner::Capsule, Color::black(0.55));
+                    p.icon(
+                        badge_r.center(),
+                        12.0,
+                        if self.gif_paused { Icon::Play } else { Icon::Pause },
+                        Color::WHITE,
+                    );
+                    if gif_resp.clicked {
+                        self.gif_paused = !self.gif_paused;
+                    }
+                }
+            } else if let Some(img) = self.outlined_file_img {
+                let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
+                let mut p = ctx.painter(content_layer, stage_rect);
+                p.image(
+                    icon_r,
+                    Corner::Radius(0.0),
+                    img,
+                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                    tokens.text_tertiary(),
+                );
+            }
+        } else if let Some(lines) = &meta.highlighted_lines {
+            if self.media_player.is_some() {
+                self.stop_media(ctx);
+            }
+            let code_style = TextStyle::new(10.5).mono();
+            let line_h = 14.0;
+            let mut laid_out: Vec<Vec<(std::rc::Rc<rust_glass::text::TextLayout>, Color)>> =
+                Vec::with_capacity(lines.len());
+            for hl in lines {
+                let mut row = Vec::with_capacity(hl.spans.len());
+                for sp in &hl.spans {
+                    let l = ctx.text.layout(&sp.text, &code_style);
+                    row.push((l, sp.kind.color(tokens.dark)));
+                }
+                laid_out.push(row);
+            }
+            let mut p = ctx.painter(content_layer, stage_rect);
+            p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+            p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
+            let mut cy = stage_rect.min.y + 8.0;
+            for row in &laid_out {
+                if cy + line_h > stage_rect.max.y - 4.0 {
+                    break;
+                }
+                let mut cx = stage_rect.min.x + 10.0;
+                for (l, col) in row {
+                    if cx > stage_rect.max.x - 8.0 {
+                        break;
+                    }
+                    p.text(vec2(cx, cy), l, *col);
+                    cx += l.size.x;
+                }
+                cy += line_h;
+            }
+        } else if let Some(img) = self.outlined_file_img {
+            if self.media_player.is_some() {
+                self.stop_media(ctx);
+            }
+            let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
+            let mut p = ctx.painter(content_layer, stage_rect);
+            p.image(
+                icon_r,
+                Corner::Radius(0.0),
+                img,
+                Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                tokens.text_tertiary(),
+            );
+        }
+
+        (media_overflow_anchor, media_overflow_narrow)
+    }
+
+    /// Ensures a static image path (copied bitmap or OpenGraph card) is loaded into `gpu_media_frames`.
+    fn ensure_static_stage_image(&mut self, ctx: &mut Context, path: &str) {
+        if self.media_player.is_some() {
+            self.stop_media(ctx);
+        }
+        if self.gpu_media_path.as_deref() != Some(path) {
+            for (old_id, _, _, _) in self.gpu_media_frames.drain(..) {
+                ctx.remove_image(old_id);
+            }
+            self.gpu_media_path = Some(path.to_string());
+            self.gpu_media_is_video = false;
+            self.gpu_media_transparent = false;
+        }
+        if self.gpu_media_frames.is_empty()
+            && let Some(PreviewMedia::Static(f)) = self.media_cache.get_or_request(path, MediaKind::Image)
+        {
+            self.gpu_media_transparent = f.has_transparency;
+            let id = ctx.add_image(f.width, f.height, f.rgba);
+            self.gpu_media_frames.push((id, f.width, f.height, Duration::ZERO));
         }
     }
 }
@@ -2016,6 +4053,27 @@ impl App for AtlasApp {
         self.outlined_folder_img = Some(ctx.add_image(fw, fh, frgba));
         let (dw, dh, drgba) = nucleo_icons::render_outlined_file_preview();
         self.outlined_file_img = Some(ctx.add_image(dw, dh, drgba));
+        let (ew, eh, ergba_d) = nucleo_icons::render_empty_results_illustration(true);
+        self.empty_results_dark_img = Some(ctx.add_image(ew, eh, ergba_d));
+        let (ew2, eh2, ergba_l) = nucleo_icons::render_empty_results_illustration(false);
+        self.empty_results_light_img = Some(ctx.add_image(ew2, eh2, ergba_l));
+        let (bw, bh, brgba) = nucleo_icons::render_feedback_badge_icon();
+        self.feedback_badge_img = Some(ctx.add_image(bw, bh, brgba));
+        // Pre-upload Clipboard, Search Files & Emoji Nucleo icons for the bottom-left Extension Pill
+        for cmd_id in [
+            BuiltinCommandId::ClipboardHistory,
+            BuiltinCommandId::SearchFiles,
+            BuiltinCommandId::SearchEmoji,
+        ] {
+            let (w, h, rgba) = nucleo_icons::render_command_icon(cmd_id);
+            let id = ctx.add_image(w, h, rgba);
+            self.gpu_icons.insert(format!("nucleo:{cmd_id:?}"), id);
+        }
+        // Pre-upload 6 geometric silhouette masks for Raycast's Smart Emoji Search thinking skeleton
+        self.emoji_skeleton_imgs = nucleo_icons::render_emoji_skeleton_shapes()
+            .into_iter()
+            .map(|(w, h, rgba)| ctx.add_image(w, h, rgba))
+            .collect();
     }
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
@@ -2058,6 +4116,23 @@ impl App for AtlasApp {
         false
     }
 
+    fn file_dropped(&mut self, ctx: &mut Context, path: &std::path::Path) {
+        if self.mode == PaletteMode::SendFeedback {
+            match self.feedback_state.attach_file(path, &self.waker_slot) {
+                Ok(()) => {
+                    self.feedback_state.save_draft(&self.data_dir);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    self.show_toast(format!("Attached {name}"), Icon::Check, ctx.time);
+                }
+                Err(msg) => self.show_error_toast(msg, ctx.time),
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
         if !self.waker_registered
             && let Some(waker) = ctx.waker()
@@ -2075,9 +4150,18 @@ impl App for AtlasApp {
             return;
         }
 
+        let file_dialog_open = self.feedback_state.is_file_dialog_open();
+        if self.was_file_dialog_open && !file_dialog_open {
+            // Brief grace window while Windows restores foreground focus after the native file dialog closes
+            self.suppress_blur_until = Instant::now() + Duration::from_millis(500);
+            self.feedback_state.save_draft(&self.data_dir);
+        }
+        self.was_file_dialog_open = file_dialog_open;
+
         if self.visible
             && self.settings.dismiss_on_blur
             && !ctx.input.focused
+            && !(self.mode == PaletteMode::SendFeedback && file_dialog_open)
             && Instant::now() > self.suppress_blur_until
         {
             self.hide(ctx);
@@ -2129,18 +4213,109 @@ impl App for AtlasApp {
             return;
         }
 
+        // Send Feedback View short-circuit (Raycast-style GitHub Issues form)
+        if self.mode == PaletteMode::SendFeedback {
+            let outcome = draw_feedback_view(
+                ctx,
+                &mut self.feedback_state,
+                self.feedback_badge_img,
+                tokens,
+                self.settings.dark,
+                self.caret_blink_anchor,
+                &self.waker_slot,
+            );
+            self.draw_toast_hud(ctx, tokens, ctx.screen.max.y - 84.0);
+            match outcome {
+                FeedbackOutcome::Cancel => {
+                    self.feedback_state.save_draft(&self.data_dir);
+                    let back = self.feedback_return_mode;
+                    self.switch_mode(back, ctx);
+                }
+                FeedbackOutcome::Minimize => {
+                    self.feedback_state.save_draft(&self.data_dir);
+                    self.hide(ctx);
+                }
+                FeedbackOutcome::Submit(url) => {
+                    #[cfg(windows)]
+                    crate::platform::win32::open_path_or_app(&url);
+                    self.feedback_state.clear_draft(&self.data_dir);
+                    let back = self.feedback_return_mode;
+                    self.switch_mode(back, ctx);
+                    self.show_toast("Opened GitHub Issue", Icon::Check, ctx.time);
+                }
+                FeedbackOutcome::None => {}
+            }
+            return;
+        }
+
+        // Emoji Picker inline `Edit Custom Keywords` sub-view short-circuit (Raycast Video 05:26)
+        if self.mode == PaletteMode::EmojiPicker && self.emoji_state.editing_keywords_for.is_some() {
+            let tone = SkinTone::from_u8(self.settings.emoji_skin_tone);
+            let outcome = draw_edit_keywords_view(
+                ctx,
+                &mut self.emoji_state,
+                &self.emoji_store,
+                tone,
+                #[cfg(windows)]
+                &self.emoji_raster,
+                &mut self.gpu_emojis,
+                tokens,
+                self.settings.dark,
+                self.caret_blink_anchor,
+            );
+            self.draw_toast_hud(ctx, tokens, ctx.screen.max.y - BOTTOM_BAR_HEIGHT - 28.0);
+            if let EmojiSubViewOutcome::SavedKeywords { item_idx, csv } = outcome {
+                self.emoji_store.set_custom_keywords(item_idx, &csv);
+                self.emoji_state.dirty = true;
+                self.show_toast("Updated custom keywords", Icon::Check, ctx.time);
+            }
+            return;
+        }
+
         self.rebuild_results();
 
         let screen = ctx.screen;
-        let is_split_mode = self.mode == PaletteMode::ClipboardHistory
-            || (self.mode == PaletteMode::FileSearch && self.settings.show_info_panel);
+        let mut media_overflow_anchor = Rect::default();
+        let mut media_overflow_narrow = false;
+
+        if self.mode == PaletteMode::EmojiPicker {
+            self.emoji_state.rebuild_if_needed(&self.query, &self.emoji_store);
+            let tone = SkinTone::from_u8(self.settings.emoji_skin_tone);
+            let empty_img = if self.settings.dark {
+                self.empty_results_dark_img
+            } else {
+                self.empty_results_light_img
+            };
+            let popup_open = Self::any_popup_open(ctx) || self.modal.is_some();
+            match draw_emoji_grid(
+                ctx,
+                &mut self.emoji_state,
+                &self.emoji_store,
+                tone,
+                #[cfg(windows)]
+                &self.emoji_raster,
+                &mut self.gpu_emojis,
+                &self.emoji_skeleton_imgs,
+                empty_img,
+                tokens,
+                self.settings.dark,
+                popup_open,
+            ) {
+                GridInteraction::ActivateSelected => self.execute_primary(ctx),
+                GridInteraction::TriggerSmartSearch => {
+                    self.execute_action(ActionEffect::SearchEmojiSmart, ctx)
+                }
+                GridInteraction::None => {}
+            }
+        } else {
+        let is_split_mode = !self.rows.is_empty()
+            && (self.mode == PaletteMode::ClipboardHistory
+                || (self.mode == PaletteMode::FileSearch && self.settings.show_info_panel));
         let list_area = if is_split_mode {
             rect(0.0, 0.0, CLIPBOARD_LIST_WIDTH, screen.height())
         } else {
             screen
         };
-        let mut media_overflow_anchor = Rect::default();
-        let mut media_overflow_narrow = false;
         let content_layer = ctx.layer(Id::new("palette_list"), Order::Content);
 
         let mut total_h = HEADER_HEIGHT + 4.0;
@@ -2240,24 +4415,67 @@ impl App for AtlasApp {
             }
 
             if self.rows.is_empty() {
-                let empty_msg = match self.mode {
-                    PaletteMode::Root => "No matching apps, commands, or files",
-                    PaletteMode::FileSearch => {
-                        if self.query.trim().is_empty() && self.file_filter == FileSearchFilter::All {
-                            "Type to search files and folders"
-                        } else {
-                            self.file_filter.empty_message()
-                        }
+                let empty_area = rect(
+                    0.0,
+                    HEADER_HEIGHT,
+                    screen.width(),
+                    screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT,
+                );
+                if matches!(self.mode, PaletteMode::ClipboardHistory | PaletteMode::FileSearch) {
+                    let illus_img = if self.settings.dark {
+                        self.empty_results_dark_img
+                    } else {
+                        self.empty_results_light_img
+                    };
+                    let title_style = TextStyle::new(14.5).weight(Weight::Medium);
+                    let title_l = ctx.text.layout("No Results", &title_style);
+                    let sub_msg = if self.mode == PaletteMode::ClipboardHistory
+                        && self.query.trim().is_empty()
+                        && self.clip_filter == ClipboardFilter::All
+                    {
+                        Some("Copy anything to save it to your clipboard history")
+                    } else {
+                        None
+                    };
+                    let sub_style = TextStyle::new(12.0).weight(Weight::Regular);
+                    let sub_l = sub_msg.map(|m| ctx.text.layout(m, &sub_style));
+
+                    let mut p = ctx.painter(content_layer, empty_area);
+                    let cx = empty_area.center().x;
+                    let cy = empty_area.center().y - 14.0;
+                    if let Some(img) = illus_img {
+                        let ir = Rect::from_center_size(vec2(cx, cy - 18.0), vec2(120.0, 94.0));
+                        p.image(
+                            ir,
+                            Corner::Radius(0.0),
+                            img,
+                            Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                            Color::WHITE,
+                        );
                     }
-                    PaletteMode::ClipboardHistory => {
-                        "Clipboard history is empty — copy anything to record it"
+                    let title_y = cy + 44.0;
+                    p.text(
+                        vec2(cx - title_l.size.x * 0.5, title_y),
+                        &title_l,
+                        tokens.text_secondary(),
+                    );
+                    if let Some(sl) = &sub_l {
+                        p.text(
+                            vec2(cx - sl.size.x * 0.5, title_y + title_l.size.y + 6.0),
+                            sl,
+                            tokens.text_tertiary(),
+                        );
                     }
-                    PaletteMode::Settings => "",
-                };
-                let style = TextStyle::new(13.5).weight(Weight::Regular);
-                let layout = ctx.text.layout(empty_msg, &style);
-                let mut p = ctx.painter(content_layer, list_area);
-                p.text_centered(list_area, &layout, tokens.text_tertiary(), 1.0);
+                } else {
+                    let empty_msg = match self.mode {
+                        PaletteMode::Root => "No matching apps, commands, or files",
+                        _ => "",
+                    };
+                    let style = TextStyle::new(13.5).weight(Weight::Regular);
+                    let layout = ctx.text.layout(empty_msg, &style);
+                    let mut p = ctx.painter(content_layer, empty_area);
+                    p.text_centered(empty_area, &layout, tokens.text_tertiary(), 1.0);
+                }
             }
 
             let mut y = HEADER_HEIGHT + 4.0 - self.scroll_offset;
@@ -2271,7 +4489,7 @@ impl App for AtlasApp {
                         }
                         first_section = false;
                         if y + SECTION_HEADER_HEIGHT > 0.0 && y < screen.height() {
-                            let style = TextStyle::new(11.5).weight(Weight::Medium);
+                            let style = TextStyle::new(12.0).weight(Weight::Semibold);
                             let layout = ctx.text.layout(&title, &style);
                             let mut p = ctx.painter(content_layer, list_area);
                             p.with_mask(list_mask, |p| {
@@ -2317,9 +4535,9 @@ impl App for AtlasApp {
                             let is_sel = idx == self.selected;
 
                             if is_calc {
-                                let expr_style = TextStyle::new(13.0).weight(Weight::Medium);
+                                let expr_style = TextStyle::new(13.5).weight(Weight::Medium);
                                 let val_style = TextStyle::new(26.0).weight(Weight::Semibold);
-                                let detail_style = TextStyle::new(11.5).weight(Weight::Regular);
+                                let detail_style = TextStyle::new(12.0).weight(Weight::Medium);
                                 let expr_l = ctx.text.layout(&item.subtitle, &expr_style);
                                 let val_l = ctx.text.layout(&item.title, &val_style);
                                 let detail_l = ctx.text.layout(&item.kind_label, &detail_style);
@@ -2349,9 +4567,50 @@ impl App for AtlasApp {
                                     );
                                 });
                             } else {
-                                let native_icon = self.resolve_native_icon(ctx, &item);
-                                let title_style = TextStyle::new(13.5).weight(Weight::Regular);
-                                let sub_style = TextStyle::new(11.5).weight(Weight::Regular);
+                                let native_icon = match &item.kind {
+                                    PaletteItemKind::Clipboard(entry) => match &entry.kind {
+                                        ClipboardKind::Image { image_path, .. } => {
+                                            self.load_small_gpu_image(ctx, image_path)
+                                        }
+                                        ClipboardKind::Link { favicon_path: Some(fp), .. } => {
+                                            self.load_small_gpu_image(ctx, fp)
+                                        }
+                                        ClipboardKind::Files { .. } => {
+                                            self.resolve_native_icon(ctx, &item)
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => self.resolve_native_icon(ctx, &item),
+                                };
+                                let swatch_color = match &item.kind {
+                                    PaletteItemKind::Clipboard(entry) => match &entry.kind {
+                                        ClipboardKind::Color { r, g, b, a, .. } => Some(Color::rgba(
+                                            *r as f32 / 255.0,
+                                            *g as f32 / 255.0,
+                                            *b as f32 / 255.0,
+                                            *a as f32 / 255.0,
+                                        )),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                let title_style = TextStyle::new(14.0).weight(Weight::Medium);
+                                let sub_style = TextStyle::new(12.5).weight(Weight::Medium);
+
+                                let icon_side = if matches!(
+                                    self.mode,
+                                    PaletteMode::FileSearch | PaletteMode::ClipboardHistory
+                                ) {
+                                    20.0
+                                } else {
+                                    24.0
+                                };
+                                let kind_l = ctx.text.layout(&item.kind_label, &sub_style);
+                                let max_text_w = if is_split_mode {
+                                    (row_w - icon_side - 33.0).max(40.0)
+                                } else {
+                                    (row_w - icon_side - kind_l.size.x - 48.0).max(80.0)
+                                };
 
                                 // In File Search split-pane, folders render `parent/` muted + `name` primary (Tinycast style)
                                 let (folder_prefix, display_title) = if self.mode
@@ -2360,31 +4619,40 @@ impl App for AtlasApp {
                                     if let PaletteItemKind::File(ref f) = item.kind {
                                         if f.is_dir {
                                             if let Some(parent) = split_parent_folder(&f.path) {
-                                                let prefix = format!("{parent}/");
-                                                let max_chars = 28usize;
-                                                let p_len = prefix.chars().count();
-                                                let rem = max_chars.saturating_sub(p_len).max(6);
-                                                (Some(truncate_chars(&prefix, 16)), truncate_chars(&f.title, rem))
+                                                let prefix = truncate_to_width(
+                                                    ctx,
+                                                    &format!("{parent}/"),
+                                                    &title_style,
+                                                    max_text_w * 0.48,
+                                                );
+                                                let pw = ctx.text.layout(&prefix, &title_style).size.x;
+                                                let name = truncate_to_width(
+                                                    ctx,
+                                                    &f.title,
+                                                    &title_style,
+                                                    (max_text_w - pw).max(32.0),
+                                                );
+                                                (Some(prefix), name)
                                             } else {
-                                                (None, truncate_chars(&f.title, 26))
+                                                (None, truncate_to_width(ctx, &f.title, &title_style, max_text_w))
                                             }
                                         } else {
-                                            (None, truncate_chars(&f.title, 26))
+                                            (None, truncate_to_width(ctx, &f.title, &title_style, max_text_w))
                                         }
                                     } else {
-                                        (None, item.title.clone())
+                                        (None, truncate_to_width(ctx, &item.title, &title_style, max_text_w))
                                     }
                                 } else {
-                                    (None, item.title.clone())
+                                    (None, truncate_to_width(ctx, &item.title, &title_style, max_text_w))
                                 };
 
                                 let prefix_l = folder_prefix
                                     .as_deref()
                                     .map(|p| ctx.text.layout(p, &title_style));
                                 let title_l = ctx.text.layout(&display_title, &title_style);
-                                let kind_l = ctx.text.layout(&item.kind_label, &sub_style);
                                 let sub_l = if !item.subtitle.is_empty() && !is_split_mode {
-                                    Some(ctx.text.layout(&item.subtitle, &sub_style))
+                                    let trunc_sub = truncate_to_width(ctx, &item.subtitle, &sub_style, max_text_w);
+                                    Some(ctx.text.layout(&trunc_sub, &sub_style))
                                 } else {
                                     None
                                 };
@@ -2395,27 +4663,28 @@ impl App for AtlasApp {
                                         p.fill(r, tokens.row_corner(), tokens.row_hover());
                                     }
 
-                                    let icon_side = if self.mode == PaletteMode::FileSearch {
-                                        20.0
-                                    } else {
-                                        24.0
-                                    };
                                     let icon_rect = rect(
                                         r.min.x + 10.0,
                                         r.center().y - icon_side * 0.5,
                                         icon_side,
                                         icon_side,
                                     );
-                                    let plain_icon = is_split_mode || item.native_icon_key.is_some();
-                                    self.draw_item_icon(
-                                        p,
-                                        icon_rect,
-                                        native_icon,
-                                        item.fallback_icon,
-                                        item.tint_index,
-                                        plain_icon,
-                                        tokens,
-                                    );
+                                    if let Some(sc) = swatch_color {
+                                        let sw_r = icon_rect.shrink(1.5);
+                                        p.fill(sw_r, Corner::Radius(5.0), sc);
+                                        p.stroke(sw_r, Corner::Radius(5.0), 1.0, tokens.border());
+                                    } else {
+                                        let plain_icon = is_split_mode || item.native_icon_key.is_some();
+                                        self.draw_item_icon(
+                                            p,
+                                            icon_rect,
+                                            native_icon,
+                                            item.fallback_icon,
+                                            item.tint_index,
+                                            plain_icon,
+                                            tokens,
+                                        );
+                                    }
 
                                     let mut text_x = icon_rect.max.x + 11.0;
                                     if let Some(sub) = &sub_l {
@@ -2452,7 +4721,7 @@ impl App for AtlasApp {
                                                 r.center().y - kind_l.size.y * 0.5,
                                             ),
                                             &kind_l,
-                                            tokens.text_tertiary(),
+                                            tokens.text_secondary(),
                                         );
                                     }
                                 });
@@ -2464,7 +4733,7 @@ impl App for AtlasApp {
                 }
             }
 
-            if self.mode == PaletteMode::FileSearch && self.settings.show_info_panel {
+            if self.mode == PaletteMode::FileSearch && self.settings.show_info_panel && !self.rows.is_empty() {
                 let preview_x = CLIPBOARD_LIST_WIDTH;
                 let preview_rect = rect(
                     preview_x + 1.0,
@@ -2499,7 +4768,7 @@ impl App for AtlasApp {
                     if let Some(meta) = self.file_preview.clone() {
                         let pad_x = 18.0;
                         let inner_w = preview_rect.width() - pad_x * 2.0;
-                        let stage_h = 192.0;
+                        let stage_h = 172.0;
                         let stage_rect = rect(
                             preview_rect.min.x + pad_x,
                             preview_rect.min.y + 8.0,
@@ -2507,347 +4776,28 @@ impl App for AtlasApp {
                             stage_h,
                         );
 
-                        // Top Preview Stage: folder outline, image/GIF/video/PDF media, or syntax-highlighted code
-                        if meta.is_dir {
-                            if let Some(img) = self.outlined_folder_img {
-                                let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
-                                let mut p = ctx.painter(content_layer, stage_rect);
-                                p.image(
-                                    icon_r,
-                                    Corner::Radius(0.0),
-                                    img,
-                                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
-                                    tokens.text_tertiary(),
-                                );
-                            }
-                        } else if let Some(mkind) = meta.media_kind {
-                            // Keep inline video/audio player synchronized with selected file
-                            if matches!(mkind, MediaKind::Video | MediaKind::Audio) {
-                                let same = self
-                                    .media_player
-                                    .as_ref()
-                                    .map(|p| p.path() == meta.path)
-                                    .unwrap_or(false);
-                                if !same {
-                                    self.stop_media(ctx);
-                                    self.media_player = Some(InlineMediaPlayer::open(
-                                        &meta.path,
-                                        mkind == MediaKind::Video,
-                                        self.waker_slot.clone(),
-                                    ));
-                                }
-                                if let Some(player) = &self.media_player
-                                    && let Some((seq, fw, fh, rgba)) =
-                                        player.take_new_frame(self.live_video_seq)
-                                {
-                                    if let Some((old_id, _, _)) = self.live_video_frame.take() {
-                                        ctx.remove_image(old_id);
-                                    }
-                                    let id = ctx.add_image(fw, fh, rgba);
-                                    self.live_video_frame = Some((id, fw, fh));
-                                    self.live_video_seq = seq;
-                                }
-                            } else if self.media_player.is_some() {
-                                self.stop_media(ctx);
-                            }
-
-                            // Upload static/GIF/SVG/poster frames to GPU when selected file changes
-                            if self.gpu_media_path.as_deref() != Some(&meta.path) {
-                                for (old_id, _, _, _) in self.gpu_media_frames.drain(..) {
-                                    ctx.remove_image(old_id);
-                                }
-                                self.gpu_media_path = Some(meta.path.clone());
-                                self.gpu_media_is_video = mkind == MediaKind::Video;
-                                self.gpu_media_transparent = mkind == MediaKind::Svg;
-                                self.gif_start_time = ctx.time;
-                                self.gif_paused = false;
-                            }
-                            if mkind != MediaKind::Audio
-                                && self.gpu_media_frames.is_empty()
-                                && let Some(loaded) = self.media_cache.get_or_request(&meta.path, mkind)
-                            {
-                                match loaded {
-                                    PreviewMedia::Static(f) => {
-                                        self.gpu_media_transparent = f.has_transparency;
-                                        let id = ctx.add_image(f.width, f.height, f.rgba);
-                                        self.gpu_media_frames.push((id, f.width, f.height, Duration::ZERO));
-                                    }
-                                    PreviewMedia::VideoPoster(f) => {
-                                        self.gpu_media_transparent = false;
-                                        let id = ctx.add_image(f.width, f.height, f.rgba);
-                                        self.gpu_media_frames.push((id, f.width, f.height, Duration::ZERO));
-                                        self.gpu_media_is_video = true;
-                                    }
-                                    PreviewMedia::Animated(frames) => {
-                                        self.gpu_media_transparent = frames.first().is_some_and(|f| f.has_transparency);
-                                        for f in frames {
-                                            let id = ctx.add_image(f.width, f.height, f.rgba);
-                                            self.gpu_media_frames.push((id, f.width, f.height, f.delay));
-                                        }
-                                        self.gif_start_time = ctx.time;
-                                    }
-                                    PreviewMedia::None => {}
-                                }
-                            }
-
-                            if mkind == MediaKind::Audio {
-                                // Native Audio Preview Stage: frosted waveform card + Liquid Glass scrubber
-                                let playing = self
-                                    .media_player
-                                    .as_ref()
-                                    .map(|p| p.is_playing())
-                                    .unwrap_or(false);
-                                let now_t = ctx.time as f32;
-                                {
-                                    let mut p = ctx.painter(content_layer, stage_rect);
-                                    p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
-                                    p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
-                                    let center = vec2(stage_rect.center().x, stage_rect.center().y - 18.0);
-                                    p.icon(center, 34.0, Icon::Music, tokens.text_secondary());
-                                    // Subtle animated audio level bars beneath icon
-                                    let bars = 15;
-                                    let bar_w = 3.0;
-                                    let gap = 4.0;
-                                    let total_w = bars as f32 * bar_w + (bars - 1) as f32 * gap;
-                                    let start_x = center.x - total_w * 0.5;
-                                    let base_y = center.y + 34.0;
-                                    for b in 0..bars {
-                                        let phase = (now_t * 5.2 + b as f32 * 0.75).sin().abs();
-                                        let bh = if playing {
-                                            5.0 + phase * 18.0
-                                        } else {
-                                            4.0 + ((b as f32 * 1.3).sin().abs() * 8.0)
-                                        };
-                                        let br = rect(
-                                            start_x + b as f32 * (bar_w + gap),
-                                            base_y - bh * 0.5,
-                                            bar_w,
-                                            bh,
-                                        );
-                                        p.fill(
-                                            br,
-                                            Corner::Capsule,
-                                            if playing {
-                                                Color::hex(0x60A5FA).fade(0.85)
-                                            } else {
-                                                tokens.text_tertiary().fade(0.5)
-                                            },
-                                        );
-                                    }
-                                }
-                                if playing {
-                                    ctx.request_repaint_after(Duration::from_millis(45));
-                                }
-                                if !self.preview_fullscreen
-                                    && let Some(player) = &self.media_player
-                                {
-                                    let bar_r = rect(
-                                        stage_rect.min.x + 10.0,
-                                        stage_rect.max.y - 38.0,
-                                        stage_rect.width() - 20.0,
-                                        30.0,
-                                    );
-                                    let (ov_r, narrow, toggle_fs) = draw_media_control_bar(
-                                        ctx,
-                                        content_layer,
-                                        stage_rect,
-                                        bar_r,
-                                        player,
-                                        tokens,
-                                        self.settings.dark,
-                                        false,
-                                        "inline",
-                                    );
-                                    if ov_r.width() > 0.0 {
-                                        media_overflow_anchor = ov_r;
-                                        media_overflow_narrow = narrow;
-                                    }
-                                    if toggle_fs {
-                                        self.preview_fullscreen = !self.preview_fullscreen;
-                                    }
-                                }
-                            } else if !self.gpu_media_frames.is_empty() || self.live_video_frame.is_some() {
-                                // Select active frame (live decoded video frame > GIF animation > static/SVG/poster)
-                                let (img_id, iw, ih) = if mkind == MediaKind::Video
-                                    && let Some((vid, vw, vh)) = self.live_video_frame
-                                {
-                                    (vid, vw, vh)
-                                } else {
-                                    let frame_idx =
-                                        if self.gpu_media_frames.len() > 1 && !self.gif_paused {
-                                            let total_ms: u64 = self
-                                                .gpu_media_frames
-                                                .iter()
-                                                .map(|(_, _, _, d)| d.as_millis().max(25) as u64)
-                                                .sum();
-                                            let elapsed_ms = (((ctx.time - self.gif_start_time)
-                                                .max(0.0)
-                                                * 1000.0)
-                                                as u64)
-                                                % total_ms.max(1);
-                                            let mut acc = 0u64;
-                                            let mut picked = 0usize;
-                                            for (i, (_, _, _, d)) in
-                                                self.gpu_media_frames.iter().enumerate()
-                                            {
-                                                acc += d.as_millis().max(25) as u64;
-                                                if elapsed_ms < acc {
-                                                    picked = i;
-                                                    break;
-                                                }
-                                            }
-                                            let next_delay = self.gpu_media_frames[picked]
-                                                .3
-                                                .max(Duration::from_millis(25));
-                                            ctx.request_repaint_after(next_delay);
-                                            picked
-                                        } else {
-                                            0
-                                        };
-                                    let (id, w, h, _) = self.gpu_media_frames[frame_idx];
-                                    (id, w, h)
-                                };
-
-                                let fitted = fit_aspect(stage_rect, iw as f32, ih as f32);
-                                {
-                                    let mut p = ctx.painter(content_layer, stage_rect);
-                                    let corner = if self.gpu_media_transparent || mkind == MediaKind::Svg {
-                                        Corner::Radius(0.0)
-                                    } else {
-                                        tokens.card_corner()
-                                    };
-                                    p.image(
-                                        fitted,
-                                        corner,
-                                        img_id,
-                                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
-                                        Color::WHITE,
-                                    );
-                                    // Only draw subtle card border on opaque photos/videos/PDFs (clean float for SVGs & transparent PNGs)
-                                    if !self.gpu_media_transparent && mkind != MediaKind::Svg {
-                                        p.stroke(fitted, corner, 1.0, tokens.card_stroke());
-                                    }
-                                }
-
-                                // Full Liquid Glass Video Controls (skip inline bar while fullscreen overlay is active!)
-                                if !self.preview_fullscreen
-                                    && mkind == MediaKind::Video
-                                    && let Some(player) = &self.media_player
-                                {
-                                    let bar_w = (fitted.width() - 12.0).clamp(160.0, stage_rect.width() - 8.0);
-                                    let bar_r = rect(
-                                        fitted.center().x - bar_w * 0.5,
-                                        fitted.max.y - 36.0,
-                                        bar_w,
-                                        30.0,
-                                    );
-                                    let (ov_r, narrow, toggle_fs) = draw_media_control_bar(
-                                        ctx,
-                                        content_layer,
-                                        stage_rect,
-                                        bar_r,
-                                        player,
-                                        tokens,
-                                        self.settings.dark,
-                                        false,
-                                        "inline",
-                                    );
-                                    if ov_r.width() > 0.0 {
-                                        media_overflow_anchor = ov_r;
-                                        media_overflow_narrow = narrow;
-                                    }
-                                    if toggle_fs {
-                                        self.preview_fullscreen = !self.preview_fullscreen;
-                                    }
-                                } else if self.gpu_media_frames.len() > 1 {
-                                    let badge_r = rect(fitted.max.x - 32.0, fitted.max.y - 32.0, 24.0, 24.0);
-                                    let gif_resp = ctx.interact(
-                                        Id::new(("gif_toggle", &meta.path)),
-                                        badge_r,
-                                        stage_rect,
-                                        content_layer,
-                                        Sense::Click,
-                                    );
-                                    if gif_resp.hovered {
-                                        ctx.cursor = Cursor::Pointer;
-                                    }
-                                    let mut p = ctx.painter(content_layer, stage_rect);
-                                    p.fill(badge_r, Corner::Capsule, Color::black(0.55));
-                                    p.icon(
-                                        badge_r.center(),
-                                        12.0,
-                                        if self.gif_paused { Icon::Play } else { Icon::Pause },
-                                        Color::WHITE,
-                                    );
-                                    if gif_resp.clicked {
-                                        self.gif_paused = !self.gif_paused;
-                                    }
-                                }
-                            } else if let Some(img) = self.outlined_file_img {
-                                let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
-                                let mut p = ctx.painter(content_layer, stage_rect);
-                                p.image(
-                                    icon_r,
-                                    Corner::Radius(0.0),
-                                    img,
-                                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
-                                    tokens.text_tertiary(),
-                                );
-                            }
-                        } else if let Some(lines) = &meta.highlighted_lines {
-                            // Syntax-highlighted monospace code preview (wrap-safe across every line)
-                            let code_style = TextStyle::new(10.5).mono();
-                            let line_h = 14.0;
-                            let mut laid_out: Vec<Vec<(std::rc::Rc<rust_glass::text::TextLayout>, Color)>> =
-                                Vec::with_capacity(lines.len());
-                            for hl in lines {
-                                let mut row = Vec::with_capacity(hl.spans.len());
-                                for sp in &hl.spans {
-                                    let l = ctx.text.layout(&sp.text, &code_style);
-                                    row.push((l, sp.kind.color(tokens.dark)));
-                                }
-                                laid_out.push(row);
-                            }
-                            let mut p = ctx.painter(content_layer, stage_rect);
-                            p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
-                            p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
-                            let mut cy = stage_rect.min.y + 8.0;
-                            for row in &laid_out {
-                                if cy + line_h > stage_rect.max.y - 4.0 {
-                                    break;
-                                }
-                                let mut cx = stage_rect.min.x + 10.0;
-                                for (l, col) in row {
-                                    if cx > stage_rect.max.x - 8.0 {
-                                        break;
-                                    }
-                                    p.text(vec2(cx, cy), l, *col);
-                                    cx += l.size.x;
-                                }
-                                cy += line_h;
-                            }
-                        } else if let Some(img) = self.outlined_file_img {
-                            let icon_r = Rect::from_center_size(stage_rect.center(), vec2(44.0, 44.0));
-                            let mut p = ctx.painter(content_layer, stage_rect);
-                            p.image(
-                                icon_r,
-                                Corner::Radius(0.0),
-                                img,
-                                Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
-                                tokens.text_tertiary(),
-                            );
+                        let (ov_r, narrow) = self.render_file_preview_stage(
+                            ctx,
+                            content_layer,
+                            stage_rect,
+                            &meta,
+                            tokens,
+                        );
+                        if ov_r.width() > 0.0 {
+                            media_overflow_anchor = ov_r;
+                            media_overflow_narrow = narrow;
                         }
 
-                        // Bottom "Information" metadata table (exact Tinycast FileSearchInfoSection)
-                        let info_top = stage_rect.max.y + 10.0;
-                        let info_hdr_style = TextStyle::new(11.5).weight(Weight::Medium);
-                        let row_lbl_style = TextStyle::new(11.0).weight(Weight::Regular);
-                        let row_val_style = TextStyle::new(11.0).weight(Weight::Medium);
+                        // Bottom "Information" metadata table (Raycast-grade typography & spacing)
+                        let info_top = stage_rect.max.y + 12.0;
+                        let info_hdr_style = TextStyle::new(12.5).weight(Weight::Medium);
+                        let row_lbl_style = TextStyle::new(12.5).weight(Weight::Medium);
+                        let row_val_style = TextStyle::new(12.5).weight(Weight::Medium);
                         let hdr_l = ctx.text.layout("Information", &info_hdr_style);
 
                         let mut info_rows: Vec<(&str, String)> = vec![
-                            ("Name", truncate_middle(&meta.name, 42)),
-                            ("Where", truncate_middle(&meta.parent_display, 42)),
+                            ("Name", truncate_middle(&meta.name, 34)),
+                            ("Where", truncate_middle(&meta.parent_display, 34)),
                             ("Type", meta.type_name.clone()),
                         ];
                         if let Some(sz) = &meta.size_display {
@@ -2877,8 +4827,8 @@ impl App for AtlasApp {
                             tokens.text_secondary(),
                         );
 
-                        let mut ry = info_top + hdr_l.size.y + 8.0;
-                        let row_h = 22.0;
+                        let mut ry = info_top + hdr_l.size.y + 10.0;
+                        let row_h = 26.0;
                         for (i, (kl, vl)) in row_layouts.iter().enumerate() {
                             if ry + row_h > preview_rect.max.y {
                                 break;
@@ -2908,19 +4858,19 @@ impl App for AtlasApp {
                 }
             }
 
-            if self.mode == PaletteMode::ClipboardHistory {
+            if self.mode == PaletteMode::ClipboardHistory && !self.rows.is_empty() {
                 let preview_x = CLIPBOARD_LIST_WIDTH;
                 let preview_rect = rect(
                     preview_x + 1.0,
                     HEADER_HEIGHT,
                     screen.width() - preview_x - 1.0,
-                    screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT,
+                    screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT + 8.0,
                 );
                 {
                     let mut p = ctx.painter(content_layer, screen);
                     p.line(
                         vec2(preview_x, HEADER_HEIGHT + 4.0),
-                        vec2(preview_x, screen.height() - BOTTOM_BAR_HEIGHT - 8.0),
+                        vec2(preview_x, screen.height() - BOTTOM_BAR_HEIGHT - 4.0),
                         1.0,
                         tokens.separator(),
                     );
@@ -2931,25 +4881,330 @@ impl App for AtlasApp {
                     ..
                 }) = self.items.get(self.selected).cloned()
                 {
-                    let body_rect = preview_rect.shrink(16.0);
-                    let body_style = TextStyle::new(13.0).wrap(body_rect.width());
-                    let body_l = ctx.text.layout(&entry.text, &body_style);
-                    let meta = format!(
-                        "{} characters · {} lines{}",
-                        entry.chars,
-                        entry.lines,
-                        if entry.pinned { " · Pinned" } else { "" }
+                    let pad_x = 18.0;
+                    let inner_w = preview_rect.width() - pad_x * 2.0;
+                    let stage_h = 172.0;
+                    let stage_rect = rect(
+                        preview_rect.min.x + pad_x,
+                        preview_rect.min.y + 8.0,
+                        inner_w,
+                        stage_h,
                     );
-                    let meta_style = TextStyle::new(11.5).weight(Weight::Medium);
-                    let meta_l = ctx.text.layout(&meta, &meta_style);
+
+                    let mut file_meta_for_info: Option<FilePreviewData> = None;
+
+                    // --- Top Preview Stage ---
+                    match &entry.kind {
+                        ClipboardKind::Files { paths } => {
+                            if let Some(first) = paths.first() {
+                                let p = std::path::Path::new(first);
+                                let name = p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(first);
+                                let is_dir = p.is_dir();
+                                let needs_load = self
+                                    .file_preview
+                                    .as_ref()
+                                    .map(|m| m.path != *first)
+                                    .unwrap_or(true);
+                                if needs_load {
+                                    self.file_preview = Some(FilePreviewData::load(first, name, is_dir));
+                                }
+                                if let Some(meta) = self.file_preview.clone() {
+                                    let (ov_r, narrow) = self.render_file_preview_stage(
+                                        ctx,
+                                        content_layer,
+                                        stage_rect,
+                                        &meta,
+                                        tokens,
+                                    );
+                                    if ov_r.width() > 0.0 {
+                                        media_overflow_anchor = ov_r;
+                                        media_overflow_narrow = narrow;
+                                    }
+                                    file_meta_for_info = Some(meta);
+                                }
+                            }
+                        }
+                        ClipboardKind::Image { image_path, .. } => {
+                            self.file_preview = None;
+                            self.ensure_static_stage_image(ctx, image_path);
+                            if let Some(&(img_id, iw, ih, _)) = self.gpu_media_frames.first() {
+                                let fitted = fit_aspect(stage_rect, iw as f32, ih as f32);
+                                let corner = if self.gpu_media_transparent {
+                                    Corner::Radius(0.0)
+                                } else {
+                                    tokens.card_corner()
+                                };
+                                let mut p = ctx.painter(content_layer, stage_rect);
+                                p.image(
+                                    fitted,
+                                    corner,
+                                    img_id,
+                                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                                    Color::WHITE,
+                                );
+                                if !self.gpu_media_transparent {
+                                    p.stroke(fitted, corner, 1.0, tokens.card_stroke());
+                                }
+                            } else {
+                                let mut p = ctx.painter(content_layer, stage_rect);
+                                p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+                                p.icon(stage_rect.center(), 32.0, Icon::Photo, tokens.text_tertiary());
+                            }
+                        }
+                        ClipboardKind::Link {
+                            url,
+                            title,
+                            og_image_path,
+                            favicon_path,
+                            og_fetched,
+                        } => {
+                            self.file_preview = None;
+                            if let Some(og_path) = og_image_path {
+                                self.ensure_static_stage_image(ctx, og_path);
+                                if let Some(&(img_id, iw, ih, _)) = self.gpu_media_frames.first() {
+                                    let fitted = fit_aspect(stage_rect, iw as f32, ih as f32);
+                                    let mut p = ctx.painter(content_layer, stage_rect);
+                                    p.image(
+                                        fitted,
+                                        tokens.card_corner(),
+                                        img_id,
+                                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                                        Color::WHITE,
+                                    );
+                                    p.stroke(fitted, tokens.card_corner(), 1.0, tokens.card_stroke());
+                                } else {
+                                    let mut p = ctx.painter(content_layer, stage_rect);
+                                    p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+                                    p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
+                                }
+                            } else {
+                                if self.media_player.is_some() {
+                                    self.stop_media(ctx);
+                                }
+                                let fav_img = favicon_path
+                                    .as_deref()
+                                    .and_then(|fp| self.load_small_gpu_image(ctx, fp));
+                                let head_text = title.as_deref().unwrap_or(url.as_str());
+                                let head_style = TextStyle::new(13.5).weight(Weight::Medium).wrap(stage_rect.width() - 32.0);
+                                let sub_text = if !*og_fetched {
+                                    "Loading OpenGraph preview…".to_string()
+                                } else {
+                                    truncate_middle(url, 56)
+                                };
+                                let sub_style = TextStyle::new(11.5).weight(Weight::Regular);
+                                let head_l = ctx.text.layout(head_text, &head_style);
+                                let sub_l = ctx.text.layout(&sub_text, &sub_style);
+
+                                let mut p = ctx.painter(content_layer, stage_rect);
+                                p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+                                p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
+                                let cx = stage_rect.center().x;
+                                let cy = stage_rect.center().y;
+                                if let Some(fid) = fav_img {
+                                    let fr = Rect::from_center_size(vec2(cx, cy - 30.0), vec2(30.0, 30.0));
+                                    p.image(
+                                        fr,
+                                        Corner::Radius(6.0),
+                                        fid,
+                                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                                        Color::WHITE,
+                                    );
+                                } else {
+                                    p.icon(vec2(cx, cy - 30.0), 26.0, Icon::Link, tokens.text_secondary());
+                                }
+                                p.text(
+                                    vec2(cx - head_l.size.x * 0.5, cy - 4.0),
+                                    &head_l,
+                                    tokens.text_primary(),
+                                );
+                                p.text(
+                                    vec2(cx - sub_l.size.x * 0.5, cy + head_l.size.y + 4.0),
+                                    &sub_l,
+                                    tokens.text_tertiary(),
+                                );
+                            }
+                        }
+                        ClipboardKind::Color { r, g, b, a, .. } => {
+                            if self.media_player.is_some() {
+                                self.stop_media(ctx);
+                            }
+                            let col = Color::rgba(
+                                *r as f32 / 255.0,
+                                *g as f32 / 255.0,
+                                *b as f32 / 255.0,
+                                *a as f32 / 255.0,
+                            );
+                            let hex_str = format_color_hex(*r, *g, *b, *a);
+                            let hex_l = ctx.text.layout(
+                                &hex_str,
+                                &TextStyle::new(13.5).weight(Weight::Medium).mono(),
+                            );
+                            // Sleek Raycast color card: crisp bordered frame with color block + lower HEX caption
+                            let card_w = 186.0_f32.min(stage_rect.width() - 24.0);
+                            let card_h = (stage_rect.height() - 10.0).min(156.0);
+                            let card_r = Rect::from_center_size(stage_rect.center(), vec2(card_w, card_h));
+                            let swatch_r = rect(
+                                card_r.min.x + 6.0,
+                                card_r.min.y + 6.0,
+                                card_r.width() - 12.0,
+                                card_r.height() - 36.0,
+                            );
+                            let mut p = ctx.painter(content_layer, stage_rect);
+                            p.fill(card_r, tokens.card_corner(), tokens.card_fill());
+                            p.stroke(card_r, tokens.card_corner(), 1.2, tokens.border());
+                            p.fill(swatch_r, Corner::Radius(8.0), col);
+                            p.text(
+                                vec2(card_r.min.x + 12.0, swatch_r.max.y + 7.0),
+                                &hex_l,
+                                tokens.text_primary(),
+                            );
+                        }
+                        ClipboardKind::Text | ClipboardKind::Email { .. } => {
+                            if self.media_player.is_some() {
+                                self.stop_media(ctx);
+                            }
+                            let text_pad = stage_rect.shrink(12.0);
+                            let snippet: String = entry.text.chars().take(1200).collect();
+                            let looks_code = entry.text.contains('`')
+                                || entry.text.contains('{')
+                                || entry.text.contains("::")
+                                || entry.text.contains("=>");
+                            let style = if looks_code {
+                                TextStyle::new(12.0).mono().wrap(text_pad.width())
+                            } else {
+                                TextStyle::new(12.5).wrap(text_pad.width())
+                            };
+                            let body_l = ctx.text.layout(&snippet, &style);
+                            let mut p = ctx.painter(content_layer, stage_rect);
+                            p.fill(stage_rect, tokens.card_corner(), tokens.card_fill());
+                            p.stroke(stage_rect, tokens.card_corner(), 1.0, tokens.card_stroke());
+                            p.text(text_pad.min, &body_l, tokens.text_primary());
+                        }
+                    }
+
+                    // --- Bottom "Information" Metadata Table (Raycast-grade typography & spacing) ---
+                    let info_top = stage_rect.max.y + 12.0;
+                    let info_hdr_style = TextStyle::new(12.5).weight(Weight::Medium);
+                    let row_lbl_style = TextStyle::new(12.5).weight(Weight::Medium);
+                    let row_val_style = TextStyle::new(12.5).weight(Weight::Medium);
+                    let hdr_l = ctx.text.layout("Information", &info_hdr_style);
+
+                    let source_icon = entry
+                        .source_exe
+                        .as_deref()
+                        .and_then(|exe| self.resolve_source_app_icon(ctx, exe));
+
+                    let mut info_rows: Vec<(&str, String, Option<ImageId>)> = Vec::new();
+                    if let Some(app_name) = &entry.source_app {
+                        info_rows.push(("Source", app_name.clone(), source_icon));
+                    }
+                    info_rows.push(("Type", entry.kind.type_label().to_string(), None));
+
+                    match &entry.kind {
+                        ClipboardKind::Image { width, height, byte_size, .. } => {
+                            info_rows.push(("Dimensions", format!("{width}×{height}"), None));
+                            info_rows.push(("Size", format_byte_count(*byte_size), None));
+                        }
+                        ClipboardKind::Text => {
+                            info_rows.push(("Characters", entry.chars.to_string(), None));
+                            info_rows.push(("Words", entry.words.to_string(), None));
+                        }
+                        ClipboardKind::Link { url, title, .. } => {
+                            info_rows.push(("URL", truncate_middle(url, 32), None));
+                            if let Some(t) = title {
+                                info_rows.push(("Title", truncate_chars(t, 32), None));
+                            }
+                        }
+                        ClipboardKind::Email { address } => {
+                            info_rows.push(("Email", truncate_middle(address, 32), None));
+                            info_rows.push(("Characters", entry.chars.to_string(), None));
+                        }
+                        ClipboardKind::Color { r, g, b, a, .. } => {
+                            info_rows.push(("HEX", format_color_hex(*r, *g, *b, *a), None));
+                            info_rows.push(("RGB", format_color_rgb(*r, *g, *b, *a), None));
+                            info_rows.push(("HSL", format_color_hsl(*r, *g, *b), None));
+                        }
+                        ClipboardKind::Files { paths } => {
+                            if let Some(meta) = &file_meta_for_info {
+                                info_rows.push(("Name", truncate_middle(&meta.name, 32), None));
+                                info_rows.push(("Where", truncate_middle(&meta.parent_display, 32), None));
+                                if let Some(sz) = &meta.size_display {
+                                    info_rows.push(("Size", sz.clone(), None));
+                                }
+                            } else {
+                                info_rows.push(("Items", paths.len().to_string(), None));
+                            }
+                        }
+                    }
+                    if entry.copy_count > 1 {
+                        info_rows.push(("Times copied", entry.copy_count.to_string(), None));
+                        info_rows.push(("Last copied", format_copied_timestamp(entry.copied_at), None));
+                        if entry.first_copied_at > 0 && entry.first_copied_at != entry.copied_at {
+                            info_rows.push(("First copied", format_copied_timestamp(entry.first_copied_at), None));
+                        }
+                    } else {
+                        info_rows.push(("Copied", format_copied_timestamp(entry.copied_at), None));
+                    }
+
+                    let row_layouts: Vec<_> = info_rows
+                        .iter()
+                        .map(|(k, v, icon)| {
+                            (
+                                ctx.text.layout(k, &row_lbl_style),
+                                ctx.text.layout(v, &row_val_style),
+                                *icon,
+                            )
+                        })
+                        .collect();
 
                     let mut p = ctx.painter(content_layer, preview_rect);
-                    p.text(body_rect.min, &body_l, tokens.text_primary());
                     p.text(
-                        vec2(body_rect.min.x, preview_rect.max.y - meta_l.size.y - 8.0),
-                        &meta_l,
-                        tokens.text_tertiary(),
+                        vec2(preview_rect.min.x + pad_x, info_top),
+                        &hdr_l,
+                        tokens.text_secondary(),
                     );
+
+                    let mut ry = info_top + hdr_l.size.y + 10.0;
+                    let row_h = 26.0;
+                    for (i, (kl, vl, row_icon)) in row_layouts.iter().enumerate() {
+                        if ry + row_h > preview_rect.max.y {
+                            break;
+                        }
+                        if i > 0 {
+                            p.line(
+                                vec2(preview_rect.min.x + pad_x, ry),
+                                vec2(preview_rect.max.x - pad_x, ry),
+                                1.0,
+                                tokens.separator(),
+                            );
+                        }
+                        let cy = ry + row_h * 0.5;
+                        p.text(
+                            vec2(preview_rect.min.x + pad_x, cy - kl.size.y * 0.5),
+                            kl,
+                            tokens.text_secondary(),
+                        );
+                        let val_x = preview_rect.max.x - pad_x - vl.size.x;
+                        if let Some(img_id) = *row_icon {
+                            let ir = rect(val_x - 22.0, cy - 8.0, 16.0, 16.0);
+                            p.image(
+                                ir,
+                                Corner::Radius(3.5),
+                                img_id,
+                                Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                                Color::WHITE,
+                            );
+                        }
+                        p.text(
+                            vec2(val_x, cy - vl.size.y * 0.5),
+                            vl,
+                            tokens.text_primary(),
+                        );
+                        ry += row_h;
+                    }
                 }
             }
         }
@@ -2959,6 +5214,7 @@ impl App for AtlasApp {
             self.execute_primary(ctx);
         } else if let Some(idx) = clicked_item {
             self.selected = idx;
+        }
         }
 
         let mut filter_btn_rect = Rect::default();
@@ -2993,18 +5249,19 @@ impl App for AtlasApp {
             }
 
             let field_x = LIST_INSET_X + 45.0;
-            let search_style = TextStyle::new(19.0).weight(Weight::Regular);
+            let search_style = TextStyle::new(18.5).weight(Weight::Medium);
             let placeholder = match self.mode {
                 PaletteMode::Root => "Search for apps and commands...",
-                PaletteMode::FileSearch => "Search files and folders...",
-                PaletteMode::ClipboardHistory => "Search clipboard history...",
-                PaletteMode::Settings => "",
+                PaletteMode::FileSearch => "Search files...",
+                PaletteMode::ClipboardHistory => "Type to filter entries...",
+                PaletteMode::EmojiPicker => "Search Emoji & Symbols...",
+                PaletteMode::Settings | PaletteMode::SendFeedback => "",
             };
             let display_text = if self.query.is_empty() { placeholder } else { &self.query };
             let text_layout = ctx.text.layout(display_text, &search_style);
             let text_y = HEADER_HEIGHT * 0.5 + 2.0 - text_layout.size.y * 0.5;
             let focused = ctx.input.focused;
-            let popup_open = Self::any_popup_open(ctx);
+            let popup_open = Self::any_popup_open(ctx) || self.modal.is_some();
             let blink_phase = ((ctx.time - self.caret_blink_anchor) % 1.06) < 0.56;
 
             {
@@ -3047,7 +5304,7 @@ impl App for AtlasApp {
                         1.0,
                         tokens,
                     );
-                    let lbl_style = TextStyle::new(12.0).weight(Weight::Medium);
+                    let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
                     let lbl = ctx.text.layout("Search Files", &lbl_style);
                     let hit_r = rect(tab_left - lbl.size.x - 14.0, right_y - 14.0, lbl.size.x + 42.0, 28.0);
                     let resp = ctx.interact(
@@ -3072,7 +5329,7 @@ impl App for AtlasApp {
                 }
                 PaletteMode::FileSearch => {
                     let filter_popup_id = Id::new(FILTER_POPUP_KEY);
-                    let lbl_style = TextStyle::new(12.5).weight(Weight::Medium);
+                    let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
                     let lbl = ctx.text.layout(self.file_filter.title(), &lbl_style);
                     let btn_w = lbl.size.x + 48.0;
                     let btn_h = 28.0;
@@ -3137,24 +5394,181 @@ impl App for AtlasApp {
                         let next = !ctx.popup_open(filter_popup_id);
                         Self::close_all_popups(ctx);
                         ctx.set_popup(filter_popup_id, next);
+                        self.filter_search.clear();
                         self.popover_selected = FileSearchFilter::ALL
                             .iter()
                             .position(|&f| f == self.file_filter)
                             .unwrap_or(0);
                     }
+                    if resp.hovered && !Self::any_popup_open(ctx) {
+                        draw_shortcut_tooltip(
+                            ctx,
+                            filter_btn_rect,
+                            "Filter",
+                            &["Ctrl", "P"],
+                            tokens,
+                            self.settings.dark,
+                            false,
+                        );
+                    }
                 }
                 PaletteMode::ClipboardHistory => {
-                    let badge = format!("{} items", self.items.len());
-                    let lbl_style = TextStyle::new(11.5).weight(Weight::Medium);
-                    let lbl = ctx.text.layout(&badge, &lbl_style);
-                    let mut p = ctx.painter(bar_layer, header_rect);
-                    p.text(
-                        vec2(screen.width() - 16.0 - lbl.size.x, right_y - lbl.size.y * 0.5),
-                        &lbl,
-                        tokens.text_tertiary(),
+                    let clip_filter_popup_id = Id::new(CLIP_FILTER_POPUP_KEY);
+                    let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
+                    let lbl = ctx.text.layout(self.clip_filter.title(), &lbl_style);
+                    let btn_w = lbl.size.x + 48.0;
+                    let btn_h = 28.0;
+                    filter_btn_rect = rect(
+                        screen.width() - 14.0 - btn_w,
+                        right_y - btn_h * 0.5,
+                        btn_w,
+                        btn_h,
                     );
+                    let resp = ctx.interact(
+                        Id::new("header_clip_filter_btn"),
+                        filter_btn_rect,
+                        header_rect,
+                        bar_layer,
+                        Sense::Click,
+                    );
+                    if resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    let active_or_hover = resp.hovered || ctx.popup_open(clip_filter_popup_id);
+                    let h = ctx.animate_bool(resp.id, active_or_hover, Tuning::SNAP);
+                    let mut p = ctx.painter(bar_layer, header_rect);
+                    if h > 0.01 {
+                        p.fill(filter_btn_rect, tokens.filter_btn_corner(), tokens.row_hover().fade(h));
+                    }
+                    let ink = if active_or_hover {
+                        tokens.text_primary()
+                    } else {
+                        tokens.text_secondary()
+                    };
+                    let ic_x = filter_btn_rect.min.x + 14.0;
+                    if self.clip_filter == ClipboardFilter::All {
+                        for row_i in -1..=1 {
+                            let y = right_y + row_i as f32 * 3.6;
+                            p.fill(rect(ic_x - 5.5, y - 0.85, 1.7, 1.7), Corner::Capsule, ink);
+                            p.line(vec2(ic_x - 2.0, y), vec2(ic_x + 5.0, y), 1.35, ink);
+                        }
+                    } else {
+                        p.icon(vec2(ic_x, right_y), 14.0, self.clip_filter.icon(), ink);
+                    }
+                    p.text(
+                        vec2(ic_x + 11.0, right_y - lbl.size.y * 0.5),
+                        &lbl,
+                        ink,
+                    );
+                    let chev_x = filter_btn_rect.max.x - 13.0;
+                    p.line(
+                        vec2(chev_x - 3.2, right_y - 1.4),
+                        vec2(chev_x, right_y + 2.0),
+                        1.3,
+                        ink,
+                    );
+                    p.line(
+                        vec2(chev_x, right_y + 2.0),
+                        vec2(chev_x + 3.2, right_y - 1.4),
+                        1.3,
+                        ink,
+                    );
+                    if resp.clicked {
+                        let next = !ctx.popup_open(clip_filter_popup_id);
+                        Self::close_all_popups(ctx);
+                        ctx.set_popup(clip_filter_popup_id, next);
+                        self.filter_search.clear();
+                        self.popover_selected = ClipboardFilter::ALL
+                            .iter()
+                            .position(|&f| f == self.clip_filter)
+                            .unwrap_or(0);
+                    }
+                    if resp.hovered && !Self::any_popup_open(ctx) {
+                        draw_shortcut_tooltip(
+                            ctx,
+                            filter_btn_rect,
+                            "Filter",
+                            &["Ctrl", "P"],
+                            tokens,
+                            self.settings.dark,
+                            false,
+                        );
+                    }
                 }
-                PaletteMode::Settings => {}
+                PaletteMode::EmojiPicker => {
+                    let emoji_filter_popup_id = Id::new(EMOJI_FILTER_POPUP_KEY);
+                    let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
+                    let lbl = ctx.text.layout(self.emoji_state.filter.title(), &lbl_style);
+                    let btn_w = (lbl.size.x + 48.0).max(86.0);
+                    let btn_h = 28.0;
+                    filter_btn_rect = rect(
+                        screen.width() - 14.0 - btn_w,
+                        right_y - btn_h * 0.5,
+                        btn_w,
+                        btn_h,
+                    );
+                    let resp = ctx.interact(
+                        Id::new("header_emoji_filter_btn"),
+                        filter_btn_rect,
+                        header_rect,
+                        bar_layer,
+                        Sense::Click,
+                    );
+                    if resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    let active_or_hover = resp.hovered || ctx.popup_open(emoji_filter_popup_id);
+                    let h = ctx.animate_bool(resp.id, active_or_hover, Tuning::SNAP);
+                    let mut p = ctx.painter(bar_layer, header_rect);
+                    if h > 0.01 {
+                        p.fill(filter_btn_rect, tokens.filter_btn_corner(), tokens.row_hover().fade(h));
+                    }
+                    let ink = if active_or_hover {
+                        tokens.text_primary()
+                    } else {
+                        tokens.text_secondary()
+                    };
+                    let ic_x = filter_btn_rect.min.x + 14.0;
+                    if self.emoji_state.filter == EmojiCategory::All {
+                        for row_i in -1..=1 {
+                            let y = right_y + row_i as f32 * 3.6;
+                            p.fill(rect(ic_x - 5.5, y - 0.85, 1.7, 1.7), Corner::Capsule, ink);
+                            p.line(vec2(ic_x - 2.0, y), vec2(ic_x + 5.0, y), 1.35, ink);
+                        }
+                    } else {
+                        p.icon(vec2(ic_x, right_y), 14.0, self.emoji_state.filter.icon(), ink);
+                    }
+                    p.text(
+                        vec2(ic_x + 11.0, right_y - lbl.size.y * 0.5),
+                        &lbl,
+                        ink,
+                    );
+                    let chev_x = filter_btn_rect.max.x - 13.0;
+                    p.line(vec2(chev_x - 3.2, right_y - 1.4), vec2(chev_x, right_y + 2.0), 1.3, ink);
+                    p.line(vec2(chev_x, right_y + 2.0), vec2(chev_x + 3.2, right_y - 1.4), 1.3, ink);
+                    if resp.clicked {
+                        let next = !ctx.popup_open(emoji_filter_popup_id);
+                        Self::close_all_popups(ctx);
+                        ctx.set_popup(emoji_filter_popup_id, next);
+                        self.filter_search.clear();
+                        self.popover_selected = EmojiCategory::ALL
+                            .iter()
+                            .position(|&c| c == self.emoji_state.filter)
+                            .unwrap_or(0);
+                    }
+                    if resp.hovered && !Self::any_popup_open(ctx) {
+                        draw_shortcut_tooltip(
+                            ctx,
+                            filter_btn_rect,
+                            "Filter",
+                            &["Ctrl", "P"],
+                            tokens,
+                            self.settings.dark,
+                            false,
+                        );
+                    }
+                }
+                PaletteMode::Settings | PaletteMode::SendFeedback => {}
             }
         }
 
@@ -3163,16 +5577,55 @@ impl App for AtlasApp {
         let center_y = bar_y + BOTTOM_BAR_HEIGHT * 0.5 - 2.0;
 
         let menu_popup_id = Id::new(MENU_POPUP_KEY);
+        let ext_menu_popup_id = Id::new(EXT_MENU_POPUP_KEY);
         let actions_popup_id = Id::new(ACTIONS_POPUP_KEY);
         let filter_popup_id = Id::new(FILTER_POPUP_KEY);
         let media_overflow_id = Id::new(MEDIA_OVERFLOW_POPUP_KEY);
 
-        let menu_btn_rect = Rect::from_center_size(
-            vec2(12.0 + MENU_BUTTON_SIZE * 0.5, center_y),
-            vec2(MENU_BUTTON_SIZE, MENU_BUTTON_SIZE),
+        // Bottom-left control: Extension Pill (`Clipboard History` / `Search Files` / `Search Emoji & Symbols - <Name>`) or Root `=` Menu Button
+        let is_ext_mode = matches!(
+            self.mode,
+            PaletteMode::ClipboardHistory | PaletteMode::FileSearch | PaletteMode::EmojiPicker
         );
+        let ext_label: Cow<'static, str> = match self.mode {
+            PaletteMode::ClipboardHistory => Cow::Borrowed("Clipboard History"),
+            PaletteMode::FileSearch => Cow::Borrowed("Search Files"),
+            PaletteMode::EmojiPicker => {
+                if let Some(idx) = self.emoji_state.selected_item_idx()
+                    && let Some(item) = self.emoji_store.get(idx)
+                {
+                    Cow::Owned(format!(
+                        "Search Emoji & Symbols - {}",
+                        truncate_chars(&item.name, 26)
+                    ))
+                } else {
+                    Cow::Borrowed("Search Emoji & Symbols")
+                }
+            }
+            _ => Cow::Borrowed(""),
+        };
+        let ext_icon_key = match self.mode {
+            PaletteMode::ClipboardHistory => "nucleo:ClipboardHistory",
+            PaletteMode::FileSearch => "nucleo:SearchFiles",
+            PaletteMode::EmojiPicker => "nucleo:SearchEmoji",
+            _ => "",
+        };
+        let ext_lbl_layout = is_ext_mode.then(|| {
+            ctx.text
+                .layout(ext_label.as_ref(), &TextStyle::new(13.0).weight(Weight::Medium))
+        });
+
+        let menu_btn_rect = if let Some(el) = &ext_lbl_layout {
+            let pill_w = el.size.x + 44.0;
+            rect(12.0, center_y - MENU_BUTTON_SIZE * 0.5, pill_w, MENU_BUTTON_SIZE)
+        } else {
+            Rect::from_center_size(
+                vec2(12.0 + MENU_BUTTON_SIZE * 0.5, center_y),
+                vec2(MENU_BUTTON_SIZE, MENU_BUTTON_SIZE),
+            )
+        };
         let menu_resp = ctx.interact(
-            Id::new("footer_menu_btn"),
+            Id::new(if is_ext_mode { "footer_ext_pill" } else { "footer_menu_btn" }),
             menu_btn_rect,
             screen,
             bar_layer,
@@ -3182,37 +5635,70 @@ impl App for AtlasApp {
             ctx.cursor = Cursor::Pointer;
         }
         if menu_resp.clicked {
-            let next = !ctx.popup_open(menu_popup_id);
-            ctx.set_popup(actions_popup_id, false);
-            ctx.set_popup(menu_popup_id, next);
+            let target_pop = if is_ext_mode { ext_menu_popup_id } else { menu_popup_id };
+            let next = !ctx.popup_open(target_pop);
+            Self::close_all_popups(ctx);
+            ctx.set_popup(target_pop, next);
+            self.filter_search.clear();
             self.popover_selected = 0;
+        }
+        if is_ext_mode && menu_resp.hovered && !Self::any_popup_open(ctx) {
+            draw_shortcut_tooltip(
+                ctx,
+                menu_btn_rect,
+                "Command Menu",
+                &[],
+                tokens,
+                self.settings.dark,
+                true,
+            );
         }
         {
             let gel = PressEffect::update(ctx, &menu_resp, 1.0);
-            let pop_t = popup_progress(ctx, menu_popup_id);
-            let fade = 1.0 - popup_presence(pop_t);
+            let active_pop = if is_ext_mode { ext_menu_popup_id } else { menu_popup_id };
+            let pop_t = popup_progress(ctx, active_pop);
+            let fade = if is_ext_mode { 1.0 - popup_presence(pop_t) * 0.35 } else { 1.0 - popup_presence(pop_t) };
             if fade > 0.01 {
                 let mut g = Glass::new(gel.rect, tokens.capsule_corner(), tokens.floating_glass());
                 g.darkness = if self.settings.dark { 1.0 } else { 0.0 };
                 ctx.prepare_glass(Id::new("glass_menu_btn"), &mut g, false);
                 gel.apply(&mut g);
                 g.presence = fade;
+                let ext_img = self.gpu_icons.get(ext_icon_key).copied();
                 let mut p = ctx.painter(bar_layer, screen);
                 p.glass(&g);
 
-                let c = tokens.text_primary().fade(fade);
-                let cx = gel.rect.center().x;
-                let cy = gel.rect.center().y;
-                let half_w = 5.5 * gel.scale;
-                let dy = 2.4 * gel.scale;
-                p.line(vec2(cx - half_w, cy - dy), vec2(cx + half_w, cy - dy), 1.5, c);
-                p.line(vec2(cx - half_w, cy + dy), vec2(cx + half_w, cy + dy), 1.5, c);
+                if let Some(el) = &ext_lbl_layout {
+                    let ir = rect(gel.rect.min.x + 8.0, gel.rect.center().y - 10.0, 20.0, 20.0);
+                    if let Some(img_id) = ext_img {
+                        p.image(
+                            ir,
+                            Corner::Radius(5.0),
+                            img_id,
+                            Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                            Color::WHITE.fade(fade),
+                        );
+                    }
+                    p.text(
+                        vec2(ir.max.x + 8.0, gel.rect.center().y - el.size.y * 0.5),
+                        el,
+                        tokens.text_secondary().fade(fade),
+                    );
+                } else {
+                    let c = tokens.text_primary().fade(fade);
+                    let cx = gel.rect.center().x;
+                    let cy = gel.rect.center().y;
+                    let half_w = 5.5 * gel.scale;
+                    let dy = 2.4 * gel.scale;
+                    p.line(vec2(cx - half_w, cy - dy), vec2(cx + half_w, cy - dy), 1.5, c);
+                    p.line(vec2(cx - half_w, cy + dy), vec2(cx + half_w, cy + dy), 1.5, c);
+                }
             }
         }
 
         let primary_label = self.primary_action_label();
-        let lbl_style = TextStyle::new(12.5).weight(Weight::Medium);
-        let primary_l = ctx.text.layout(primary_label, &lbl_style);
+        let lbl_style = TextStyle::new(13.0).weight(Weight::Medium);
+        let primary_l = ctx.text.layout(primary_label.as_ref(), &lbl_style);
         let actions_l = ctx.text.layout("Actions", &lbl_style);
 
         let primary_btn_w = primary_l.size.x + 44.0;
@@ -3367,7 +5853,9 @@ impl App for AtlasApp {
         );
 
         // --- 3b. FULLSCREEN / QUICK LOOK PREVIEW OVERLAY (fills the entire Atlas window) ---
-        if self.preview_fullscreen && self.mode == PaletteMode::FileSearch {
+        if self.preview_fullscreen
+            && matches!(self.mode, PaletteMode::FileSearch | PaletteMode::ClipboardHistory)
+        {
             let fs_layer = ctx.layer(Id::new("preview_fullscreen_overlay"), Order::Modal);
             let fs_rect = screen;
             // Block clicks from passing through to the underlying list/bars
@@ -3482,6 +5970,21 @@ impl App for AtlasApp {
                         cy += 18.0;
                     }
                 }
+            } else if let Some(&(img_id, iw, ih, _)) = self.gpu_media_frames.first() {
+                let fitted = fit_aspect(media_box, iw as f32, ih as f32);
+                let corner = if self.gpu_media_transparent {
+                    Corner::Radius(0.0)
+                } else {
+                    Corner::Radius(12.0)
+                };
+                let mut p = ctx.painter(fs_layer, fs_rect);
+                p.image(
+                    fitted,
+                    corner,
+                    img_id,
+                    Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                    Color::WHITE,
+                );
             }
 
             {
@@ -3516,20 +6019,27 @@ impl App for AtlasApp {
 
         // Scrollable + Searchable Raycast-grade Actions popup!
         let item_actions = self.filtered_item_actions();
-        let action_header = self
-            .items
-            .get(self.selected)
-            .map(|i| truncate_chars(&i.title, 34))
-            .unwrap_or_default();
+        let action_header = if self.mode == PaletteMode::EmojiPicker {
+            self.emoji_state
+                .selected_item_idx()
+                .and_then(|idx| self.emoji_store.get(idx))
+                .map(|it| truncate_chars(&it.name, 36))
+                .unwrap_or_else(|| "Search Emoji & Symbols".into())
+        } else {
+            self.items
+                .get(self.selected)
+                .map(|i| truncate_chars(&i.title, 36))
+                .unwrap_or_default()
+        };
         let action_query = self.action_search.clone();
         let mut action_scroll = self.action_scroll;
         let mut action_scrolled = false;
         let caret_on = ((ctx.time - self.caret_blink_anchor) % 1.06) < 0.56;
-        popup(ctx, actions_popup_id, actions_btn_rect, 298.0, |ui| {
+        popup(ctx, actions_popup_id, actions_btn_rect, 332.0, |ui| {
             // Optional subtle selected-item header
             if !action_header.is_empty() {
-                let hr = ui.allocate(vec2(ui.available_width(), 22.0));
-                let hl = ui.layout_text(&action_header, &TextStyle::new(11.0).weight(Weight::Medium));
+                let hr = ui.allocate(vec2(ui.available_width(), 24.0));
+                let hl = ui.layout_text(&action_header, &TextStyle::new(12.0).weight(Weight::Medium));
                 ui.painter().text(
                     vec2(hr.min.x + 12.0, hr.center().y - hl.size.y * 0.5),
                     &hl,
@@ -3590,8 +6100,8 @@ impl App for AtlasApp {
 
             // Pinned bottom "Search for actions..." filter bar
             draw_popup_divider(ui, tokens);
-            let sr = ui.allocate(vec2(ui.available_width(), 30.0));
-            let s_style = TextStyle::new(12.5).weight(Weight::Regular);
+            let sr = ui.allocate(vec2(ui.available_width(), 32.0));
+            let s_style = TextStyle::new(13.0).weight(Weight::Medium);
             let disp = if action_query.is_empty() {
                 "Search for actions..."
             } else {
@@ -3620,14 +6130,109 @@ impl App for AtlasApp {
             self.disarm_hover(ctx);
         }
 
+        let filter_query = self.filter_search.clone();
+        let ext_actions = self.ext_menu_actions();
+        if is_ext_mode {
+            let ext_section_title = if self.mode == PaletteMode::ClipboardHistory {
+                "Clipboard History"
+            } else {
+                "File Search"
+            };
+            popup(ctx, ext_menu_popup_id, menu_btn_rect, 290.0, |ui| {
+                let hr = ui.allocate(vec2(ui.available_width(), 22.0));
+                let hl = ui.layout_text(ext_section_title, &TextStyle::new(12.0).weight(Weight::Medium));
+                ui.painter().text(
+                    vec2(hr.min.x + 12.0, hr.center().y - hl.size.y * 0.5),
+                    &hl,
+                    tokens.text_tertiary(),
+                );
+                for (i, act) in ext_actions.iter().enumerate() {
+                    if act.starts_section {
+                        draw_popup_divider(ui, tokens);
+                        let fr = ui.allocate(vec2(ui.available_width(), 22.0));
+                        let fl = ui.layout_text("Feedback", &TextStyle::new(12.0).weight(Weight::Medium));
+                        ui.painter().text(
+                            vec2(fr.min.x + 12.0, fr.center().y - fl.size.y * 0.5),
+                            &fl,
+                            tokens.text_tertiary(),
+                        );
+                    }
+                    if draw_popup_row(ui, act, i == sel_idx, hover_armed, tokens) {
+                        chosen_effect = Some(act.effect.clone());
+                    }
+                }
+                draw_popup_divider(ui, tokens);
+                draw_popup_search_row(ui, &filter_query, "Search for actions...", caret_on, tokens);
+            });
+        }
+
         let filter_actions = self.filter_menu_actions();
         if self.mode == PaletteMode::FileSearch {
-            popup(ctx, filter_popup_id, filter_btn_rect, 196.0, |ui| {
+            popup(ctx, filter_popup_id, filter_btn_rect, 214.0, |ui| {
+                draw_popup_search_row(ui, &filter_query, "Search...", caret_on, tokens);
+                draw_popup_divider(ui, tokens);
                 for (i, act) in filter_actions.iter().enumerate() {
                     if draw_popup_row(ui, act, i == sel_idx, hover_armed, tokens) {
                         chosen_effect = Some(act.effect.clone());
                     }
                 }
+            });
+        }
+
+        let clip_filter_popup_id = Id::new(CLIP_FILTER_POPUP_KEY);
+        let clip_filter_actions = self.clip_filter_menu_actions();
+        if self.mode == PaletteMode::ClipboardHistory {
+            popup(ctx, clip_filter_popup_id, filter_btn_rect, 218.0, |ui| {
+                draw_popup_search_row(ui, &filter_query, "Search...", caret_on, tokens);
+                draw_popup_divider(ui, tokens);
+                for (i, act) in clip_filter_actions.iter().enumerate() {
+                    if act.starts_section && i > 0 {
+                        draw_popup_divider(ui, tokens);
+                    }
+                    if draw_popup_row(ui, act, i == sel_idx, hover_armed, tokens) {
+                        chosen_effect = Some(act.effect.clone());
+                    }
+                }
+            });
+        }
+
+        let emoji_filter_popup_id = Id::new(EMOJI_FILTER_POPUP_KEY);
+        let emoji_filter_actions = self.emoji_filter_menu_actions();
+        if self.mode == PaletteMode::EmojiPicker {
+            popup(ctx, emoji_filter_popup_id, filter_btn_rect, 232.0, |ui| {
+                draw_popup_search_row(ui, &filter_query, "Search...", caret_on, tokens);
+                draw_popup_divider(ui, tokens);
+                let scroll_h = ((emoji_filter_actions.len() as f32 * 32.0) + 16.0).min(310.0);
+                ScrollArea::new().id("emoji_filter_scroll").height(scroll_h).show(ui, |ui| {
+                    for (i, act) in emoji_filter_actions.iter().enumerate() {
+                        if act.starts_section && i > 0 {
+                            draw_popup_divider(ui, tokens);
+                        }
+                        if draw_popup_row(ui, act, i == sel_idx, hover_armed, tokens) {
+                            chosen_effect = Some(act.effect.clone());
+                        }
+                    }
+                });
+            });
+        }
+
+        if self.mode == PaletteMode::EmojiPicker
+            && self.emoji_state.skin_tone_for.is_some()
+            && let EmojiSubViewOutcome::PickedSkinTone { item_idx, tone } = draw_skin_tone_overlay(
+                ctx,
+                &mut self.emoji_state,
+                &self.emoji_store,
+                #[cfg(windows)]
+                &self.emoji_raster,
+                &mut self.gpu_emojis,
+                tokens,
+                self.settings.dark,
+            )
+        {
+            chosen_effect = Some(ActionEffect::PasteEmoji {
+                item_idx,
+                keep_open: false,
+                tone_override: Some(tone),
             });
         }
 
@@ -3654,15 +6259,205 @@ impl App for AtlasApp {
             self.execute_action(eff, ctx);
         }
 
-        // --- 5. TRANSIENT LIQUID GLASS HUD PILL ---
+        // --- 4b. INLINE LIQUID GLASS MODAL (Rename / Edit / Delete Recent / Confirm Delete All) ---
+        if let Some(modal) = self.modal.clone() {
+            let m_layer = ctx.layer(Id::new("clipboard_modal_overlay"), Order::Modal);
+            ctx.interact(Id::new("modal_scrim_block"), screen, screen, m_layer, Sense::Hover);
+            {
+                let mut p = ctx.painter(m_layer, screen);
+                p.fill(
+                    screen,
+                    Corner::Radius(0.0),
+                    if self.settings.dark { Color::black(0.54) } else { Color::black(0.24) },
+                );
+            }
+
+            let card_w = 390.0;
+            let card_h = match &modal {
+                ClipboardModal::DeleteRecent { .. } => 216.0,
+                ClipboardModal::ConfirmDeleteAll => 154.0,
+                _ => 168.0,
+            };
+            let card_r = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+            let mut g = Glass::new(card_r, tokens.card_corner(), tokens.floating_glass());
+            g.darkness = if self.settings.dark { 1.0 } else { 0.0 };
+            ctx.prepare_glass(Id::new("glass_clip_modal"), &mut g, false);
+
+            let title_style = TextStyle::new(15.0).weight(Weight::Semibold);
+            let body_style = TextStyle::new(13.0).weight(Weight::Regular);
+            let btn_style = TextStyle::new(13.0).weight(Weight::Medium);
+
+            match modal {
+                ClipboardModal::Rename { entry_id, draft }
+                | ClipboardModal::EditText { entry_id, draft } => {
+                    let is_rename = matches!(self.modal, Some(ClipboardModal::Rename { .. }));
+                    let title_l = ctx.text.layout(
+                        if is_rename { "Rename Entry" } else { "Edit Entry" },
+                        &title_style,
+                    );
+                    let input_r = rect(card_r.min.x + 18.0, card_r.min.y + 54.0, card_w - 36.0, 40.0);
+                    let disp = if draft.is_empty() {
+                        if is_rename { "Enter display name..." } else { "Enter text..." }
+                    } else {
+                        &draft
+                    };
+                    let input_disp = truncate_to_width(ctx, disp, &body_style, input_r.width() - 24.0);
+                    let input_l = ctx.text.layout(&input_disp, &body_style);
+                    let cancel_r = rect(card_r.max.x - 178.0, card_r.max.y - 46.0, 74.0, 30.0);
+                    let save_r = rect(card_r.max.x - 96.0, card_r.max.y - 46.0, 78.0, 30.0);
+                    let cancel_l = ctx.text.layout("Cancel", &btn_style);
+                    let save_l = ctx.text.layout("Save", &btn_style);
+
+                    let c_resp = ctx.interact(Id::new("modal_cancel"), cancel_r, screen, m_layer, Sense::Click);
+                    let s_resp = ctx.interact(Id::new("modal_save"), save_r, screen, m_layer, Sense::Click);
+                    if c_resp.hovered || s_resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    let blink = ((ctx.time - self.caret_blink_anchor) % 1.06) < 0.56;
+
+                    {
+                        let mut p = ctx.painter(m_layer, screen);
+                        p.glass(&g);
+                        p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
+                        p.fill(input_r, tokens.row_corner(), tokens.control_surface());
+                        p.stroke(input_r, tokens.row_corner(), 1.0, tokens.border());
+                        let tx = input_r.min.x + 12.0;
+                        let ty = input_r.center().y - input_l.size.y * 0.5;
+                        p.text(
+                            vec2(tx, ty),
+                            &input_l,
+                            if draft.is_empty() { tokens.text_tertiary() } else { tokens.text_primary() },
+                        );
+                        if blink {
+                            let cx = if draft.is_empty() { tx } else { tx + input_l.size.x + 1.5 };
+                            p.fill(rect(cx, ty + 1.5, 1.6, input_l.size.y - 3.0), Corner::Radius(0.8), tokens.text_primary());
+                        }
+                        p.fill(cancel_r, tokens.row_corner(), if c_resp.hovered { tokens.selection() } else { tokens.control_surface() });
+                        p.text_centered(cancel_r, &cancel_l, tokens.text_secondary(), 1.0);
+                        p.fill(save_r, tokens.row_corner(), Color::hex(0x3B82F6).fade(if s_resp.hovered { 0.95 } else { 0.82 }));
+                        p.text_centered(save_r, &save_l, Color::WHITE, 1.0);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(530));
+                    if c_resp.clicked {
+                        self.modal = None;
+                    } else if s_resp.clicked {
+                        if is_rename {
+                            self.clipboard.rename_entry(entry_id, draft);
+                            self.last_query_key.push('!');
+                            self.show_toast("Renamed entry", Icon::Check, ctx.time);
+                        } else if !draft.trim().is_empty() {
+                            self.clipboard.edit_text(entry_id, draft);
+                            self.last_query_key.push('!');
+                            self.show_toast("Updated entry", Icon::Check, ctx.time);
+                        }
+                        self.modal = None;
+                    }
+                }
+                ClipboardModal::DeleteRecent { selected } => {
+                    let title_l = ctx.text.layout("Delete Recent Entries", &title_style);
+                    let opts: [(&str, u64); 3] = [
+                        ("Last 15 Minutes", 15 * 60),
+                        ("Last Hour", 60 * 60),
+                        ("Last 24 Hours", 24 * 60 * 60),
+                    ];
+                    let opt_layouts: Vec<_> = opts.iter().map(|(lbl, _)| ctx.text.layout(lbl, &btn_style)).collect();
+                    let mut chosen_secs: Option<u64> = None;
+                    let mut row_resps = Vec::new();
+                    for (i, _) in opts.iter().enumerate() {
+                        let rr = rect(card_r.min.x + 14.0, card_r.min.y + 52.0 + i as f32 * 38.0, card_w - 28.0, 34.0);
+                        let resp = ctx.interact(Id::new(("del_rec_opt", i)), rr, screen, m_layer, Sense::Click);
+                        if resp.hovered {
+                            ctx.cursor = Cursor::Pointer;
+                        }
+                        if resp.clicked {
+                            chosen_secs = Some(opts[i].1);
+                        }
+                        row_resps.push((rr, resp.hovered));
+                    }
+                    let cancel_r = rect(card_r.max.x - 96.0, card_r.max.y - 42.0, 78.0, 28.0);
+                    let cancel_l = ctx.text.layout("Cancel", &btn_style);
+                    let c_resp = ctx.interact(Id::new("del_rec_cancel"), cancel_r, screen, m_layer, Sense::Click);
+                    if c_resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    {
+                        let mut p = ctx.painter(m_layer, screen);
+                        p.glass(&g);
+                        p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
+                        for (i, ((rr, hov), ol)) in row_resps.iter().zip(&opt_layouts).enumerate() {
+                            if i == selected || *hov {
+                                p.fill(*rr, tokens.row_corner(), tokens.selection());
+                            }
+                            p.icon(vec2(rr.min.x + 16.0, rr.center().y), 15.0, Icon::Trash, Color::RED);
+                            p.text(vec2(rr.min.x + 34.0, rr.center().y - ol.size.y * 0.5), ol, tokens.text_primary());
+                        }
+                        p.fill(cancel_r, tokens.row_corner(), if c_resp.hovered { tokens.selection() } else { tokens.control_surface() });
+                        p.text_centered(cancel_r, &cancel_l, tokens.text_secondary(), 1.0);
+                    }
+                    if c_resp.clicked {
+                        self.modal = None;
+                    } else if let Some(secs) = chosen_secs {
+                        let n = self.clipboard.delete_recent_secs(secs);
+                        self.last_query_key.push('!');
+                        self.modal = None;
+                        self.show_toast(
+                            if n == 1 { "Deleted 1 entry".to_string() } else { format!("Deleted {n} entries") },
+                            Icon::Trash,
+                            ctx.time,
+                        );
+                    }
+                }
+                ClipboardModal::ConfirmDeleteAll => {
+                    let title_l = ctx.text.layout("Delete All Unpinned Entries?", &title_style);
+                    let desc_l = ctx.text.layout(
+                        "Pinned items will stay safe. This action cannot be undone.",
+                        &body_style.wrap(card_w - 36.0),
+                    );
+                    let cancel_r = rect(card_r.max.x - 196.0, card_r.max.y - 46.0, 78.0, 30.0);
+                    let del_r = rect(card_r.max.x - 110.0, card_r.max.y - 46.0, 92.0, 30.0);
+                    let cancel_l = ctx.text.layout("Cancel", &btn_style);
+                    let del_l = ctx.text.layout("Delete All", &btn_style);
+                    let c_resp = ctx.interact(Id::new("del_all_cancel"), cancel_r, screen, m_layer, Sense::Click);
+                    let d_resp = ctx.interact(Id::new("del_all_confirm"), del_r, screen, m_layer, Sense::Click);
+                    if c_resp.hovered || d_resp.hovered {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    {
+                        let mut p = ctx.painter(m_layer, screen);
+                        p.glass(&g);
+                        p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
+                        p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 48.0), &desc_l, tokens.text_secondary());
+                        p.fill(cancel_r, tokens.row_corner(), if c_resp.hovered { tokens.selection() } else { tokens.control_surface() });
+                        p.text_centered(cancel_r, &cancel_l, tokens.text_secondary(), 1.0);
+                        p.fill(del_r, tokens.row_corner(), Color::hex(0xEF4444).fade(if d_resp.hovered { 0.95 } else { 0.82 }));
+                        p.text_centered(del_r, &del_l, Color::WHITE, 1.0);
+                    }
+                    if c_resp.clicked {
+                        self.modal = None;
+                    } else if d_resp.clicked {
+                        self.modal = None;
+                        self.execute_action(ActionEffect::ClearUnpinnedClipboard, ctx);
+                    }
+                }
+            }
+        }
+
+        // --- 5. RAYCAST-STYLE EMERALD-GLOW CONFIRMATION HUD PILL ---
+        self.draw_toast_hud(ctx, tokens, center_y);
+    }
+}
+
+impl AtlasApp {
+    fn draw_toast_hud(&mut self, ctx: &mut Context, tokens: PaletteTokens, center_y: f32) {
+        let screen = ctx.screen;
         if let Some(hud) = &self.toast {
             if ctx.time >= hud.until {
                 self.toast = None;
             } else {
                 let toast_layer = ctx.layer(Id::new("palette_toast"), Order::Toast);
-                let style = TextStyle::new(12.5).weight(Weight::Medium);
+                let style = TextStyle::new(13.0).weight(Weight::Medium);
                 let lbl = ctx.text.layout(&hud.message, &style);
-                let pill_w = lbl.size.x + 44.0;
+                let pill_w = lbl.size.x + 42.0;
                 let pill_h = 34.0;
                 let pill_r =
                     Rect::from_center_size(vec2(screen.center().x, center_y), vec2(pill_w, pill_h));
@@ -3671,9 +6466,14 @@ impl App for AtlasApp {
                 ctx.prepare_glass(Id::new("glass_toast"), &mut g, false);
                 let mut p = ctx.painter(toast_layer, screen);
                 p.glass(&g);
-                p.icon(vec2(pill_r.min.x + 17.0, pill_r.center().y), 14.0, hud.icon, Color::GREEN);
+                // Subtle accent wash + glowing Raycast-style status dot
+                p.fill(pill_r, tokens.capsule_corner(), hud.accent.fade(0.14));
+                p.stroke(pill_r, tokens.capsule_corner(), 0.85, hud.accent.fade(0.32));
+                let dot_c = vec2(pill_r.min.x + 17.0, pill_r.center().y);
+                p.fill(Rect::from_center_size(dot_c, vec2(12.0, 12.0)), Corner::Capsule, hud.accent.fade(0.28));
+                p.fill(Rect::from_center_size(dot_c, vec2(6.5, 6.5)), Corner::Capsule, hud.accent);
                 p.text(
-                    vec2(pill_r.min.x + 31.0, pill_r.center().y - lbl.size.y * 0.5),
+                    vec2(pill_r.min.x + 30.0, pill_r.center().y - lbl.size.y * 0.5),
                     &lbl,
                     tokens.text_primary(),
                 );
@@ -3692,6 +6492,21 @@ fn shorten_path(path: &str) -> String {
     path.to_string()
 }
 
+fn sanitize_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.trim().is_empty() { "clipboard_image".into() } else { clean.trim().to_string() }
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max).collect();
@@ -3699,6 +6514,30 @@ fn truncate_chars(s: &str, max: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+/// Truncates `s` with an ellipsis so its rendered width fits cleanly inside `max_w`.
+fn truncate_to_width(ctx: &mut Context, s: &str, style: &TextStyle, max_w: f32) -> String {
+    if ctx.text.layout(s, style).size.x <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        if ctx.text.layout(&cand, style).size.x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".into()
+    } else {
+        chars[..lo].iter().collect::<String>() + "…"
     }
 }
 
@@ -3960,6 +6799,114 @@ fn draw_popup_divider(ui: &mut Ui, tokens: PaletteTokens) {
     );
 }
 
+fn draw_popup_search_row(
+    ui: &mut Ui,
+    query: &str,
+    placeholder: &str,
+    caret_on: bool,
+    tokens: PaletteTokens,
+) {
+    let sr = ui.allocate(vec2(ui.available_width(), 30.0));
+    let disp = if query.is_empty() { placeholder } else { query };
+    let sl = ui.layout_text(disp, &TextStyle::new(13.0).weight(Weight::Medium));
+    let sx = sr.min.x + 12.0;
+    let sy = sr.center().y - sl.size.y * 0.5;
+    let mut p = ui.painter();
+    p.text(
+        vec2(sx, sy),
+        &sl,
+        if query.is_empty() {
+            tokens.text_tertiary()
+        } else {
+            tokens.text_primary()
+        },
+    );
+    if caret_on {
+        let cx = if query.is_empty() { sx } else { sx + sl.size.x + 1.0 };
+        p.fill(
+            rect(cx, sy + 1.5, 1.5, sl.size.y - 3.0),
+            Corner::Radius(0.8),
+            tokens.text_primary(),
+        );
+    }
+}
+
+fn is_disk_path_query(q: &str) -> bool {
+    if q.starts_with('/') || q.starts_with('\\') || q.starts_with("~/") || q.starts_with("~\\") || q == "~" {
+        return true;
+    }
+    let b = q.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn browse_disk_path(
+    q: &str,
+    filter: FileSearchFilter,
+    show_hidden: bool,
+    excluded: &[String],
+) -> Vec<SearchHit> {
+    let normalized = if q == "/" || q == "\\" {
+        "C:\\".to_string()
+    } else if q == "~" || q == "~/" || q == "~\\" {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".into());
+        format!("{home}\\")
+    } else if let Some(rest) = q.strip_prefix("~/").or_else(|| q.strip_prefix("~\\")) {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".into());
+        format!("{home}\\{}", rest.replace('/', "\\"))
+    } else if let Some(rest) = q.strip_prefix('/') {
+        format!("C:\\{}", rest.replace('/', "\\"))
+    } else {
+        q.replace('/', "\\")
+    };
+
+    let (dir_path, name_filter) = if normalized.ends_with('\\') {
+        (normalized.as_str(), "")
+    } else if let Some(idx) = normalized.rfind('\\') {
+        (&normalized[..=idx], &normalized[idx + 1..])
+    } else if normalized.len() == 2 && normalized.ends_with(':') {
+        (normalized.as_str(), "")
+    } else {
+        ("C:\\", normalized.as_str())
+    };
+
+    let dir_str = if dir_path.len() == 2 && dir_path.ends_with(':') {
+        format!("{dir_path}\\")
+    } else {
+        dir_path.to_string()
+    };
+
+    let Ok(rd) = std::fs::read_dir(&dir_str) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name_filter.is_empty() && fuzzy_score(name_filter, &name).is_none() {
+            continue;
+        }
+        let path_str = entry.path().to_string_lossy().into_owned();
+        if excluded.iter().any(|ex| path_str.eq_ignore_ascii_case(ex)) {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !filter.matches(&path_str, is_dir) {
+            continue;
+        }
+        hits.push(SearchHit {
+            path: path_str,
+            title: name,
+            is_dir,
+            score: 0,
+        });
+    }
+    hits.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+    hits.truncate(80);
+    hits
+}
+
 /// Custom Atlas popup row with crisp rounded keycap chips, vector arrows, and armed hover.
 fn draw_popup_row(
     ui: &mut Ui,
@@ -3993,21 +6940,33 @@ fn draw_popup_row_at(
         ui.ctx.cursor = Cursor::Pointer;
     }
     let h = ui.ctx.animate_bool(r.id, eff_hover, Tuning::SNAP);
-    let title_l = ui.layout_text(&act.title, &TextStyle::new(13.0).weight(Weight::Medium));
 
     let mut cap_tokens: Vec<(&str, Option<std::rc::Rc<rust_glass::text::TextLayout>>)> = Vec::new();
     let is_check = act.shortcut == "✓";
+    let mut caps_total_w = 0.0_f32;
     if !act.shortcut.is_empty() && !is_check {
-        let cap_style = TextStyle::new(10.5).weight(Weight::Medium);
+        let cap_style = TextStyle::new(11.0).weight(Weight::Medium);
         for tok in act.shortcut.split_whitespace() {
             let layout = if matches!(tok, "↵" | "⇥" | "↓") {
                 None
             } else {
                 Some(ui.layout_text(tok, &cap_style))
             };
+            let cw = match &layout {
+                Some(l) => (l.size.x + 8.0).max(19.0),
+                None => 20.0,
+            };
+            caps_total_w += cw + 4.0;
             cap_tokens.push((tok, layout));
         }
+    } else if is_check {
+        caps_total_w = 22.0;
     }
+
+    let title_style = TextStyle::new(13.5).weight(Weight::Medium);
+    let max_title_w = (r.rect.width() - 38.0 - caps_total_w - 16.0).max(60.0);
+    let disp_title = truncate_to_width(ui.ctx, &act.title, &title_style, max_title_w);
+    let title_l = ui.layout_text(&disp_title, &title_style);
 
     let c = if act.destructive { Color::RED } else { ui.surface.text_color() };
     let fill = ui.surface.fill_color();
