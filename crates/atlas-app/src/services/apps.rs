@@ -83,6 +83,42 @@ pub fn scan_installed_apps() -> Vec<AppEntry> {
     }
 }
 
+/// Scans additional user-configured Applications Search Scope directories for `.exe` and `.lnk` entries.
+pub fn scan_extra_app_scopes(scopes: &[String]) -> Vec<AppEntry> {
+    let mut found = Vec::new();
+    for dir in scopes {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("exe") && !ext.eq_ignore_ascii_case("lnk") {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("App")
+                .to_string();
+            let target = path.to_string_lossy().into_owned();
+            let icon_key = format!("app:{target}");
+            let priority = default_priority(&name, "Application");
+            found.push(AppEntry {
+                name,
+                launch_target: target.clone(),
+                file_path: Some(target),
+                category: "Application".into(),
+                icon_key,
+                priority,
+            });
+        }
+    }
+    found
+}
+
 /// Case-insensitive fuzzy/subsequence match score (higher is better).
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();

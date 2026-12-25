@@ -14,7 +14,7 @@ use rust_glass::{Options, Waker, run};
 
 #[cfg(windows)]
 use platform::shell_icons::ShellIconCache;
-use services::apps::scan_installed_apps;
+use services::apps::{scan_extra_app_scopes, scan_installed_apps};
 use services::clipboard::ClipboardStore;
 use services::frecency::FrecencyStore;
 use services::settings::AtlasSettings;
@@ -59,14 +59,25 @@ fn main() -> Result<(), String> {
         })
     };
 
-    // 1. Fast native Windows Shell app discovery (shell:AppsFolder)
+    // 1. Fast native Windows Shell app discovery (shell:AppsFolder + user Search Scopes)
     let apps = Arc::new(Mutex::new(Vec::new()));
     {
         let apps_ref = apps.clone();
         let wake_apps = wake.clone();
+        let extra_scopes = settings.app_search_scopes.clone();
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
-            let scanned = scan_installed_apps();
+            let mut scanned = scan_installed_apps();
+            if !extra_scopes.is_empty() {
+                for extra in scan_extra_app_scopes(&extra_scopes) {
+                    if !scanned
+                        .iter()
+                        .any(|a| a.launch_target.eq_ignore_ascii_case(&extra.launch_target))
+                    {
+                        scanned.push(extra);
+                    }
+                }
+            }
             log::info!(
                 "Scanned {} native Windows apps from shell:AppsFolder in {:?}",
                 scanned.len(),
@@ -78,11 +89,12 @@ fn main() -> Result<(), String> {
     }
 
     // 2. Background NTFS USN/MFT + Nucleo file indexer
+    let idx_roots: Vec<PathBuf> = settings.file_search_scopes.iter().map(PathBuf::from).collect();
     atlas_indexer::start(
         atlas_indexer::IndexConfig {
             data_dir: dir.clone(),
-            roots: Vec::new(),
-            skip_dirs: Vec::new(),
+            roots: idx_roots,
+            skip_dirs: settings.excluded_paths.clone(),
         },
         Some(wake.clone()),
     );
@@ -90,12 +102,18 @@ fn main() -> Result<(), String> {
     // 3. Background clipboard history watcher (unlimited & disk-persisted by default)
     let clipboard = ClipboardStore::load(&dir, settings.clipboard_retention_days);
     clipboard.set_ocr_enabled(settings.clipboard_ocr_enabled);
+    clipboard.set_show_link_previews(settings.clipboard_show_link_previews);
+    clipboard.set_sequence_timeout_secs(settings.clipboard_seq_timeout_secs);
+    clipboard.set_enabled(settings.enabled_clipboard);
+    clipboard.set_excluded_apps(settings.clipboard_excluded_apps.clone());
     clipboard.start_watcher(Some(wake.clone()));
 
-    // 4. Global Alt+Space hotkey
+    // 4. Global configurable hotkeys (launcher + per-command / per-app custom shortcuts)
     let toggle_requested = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     {
+        platform::win32::update_global_hotkey(&settings.hotkey);
+        platform::win32::update_command_hotkeys(&settings.hotkeys);
         let flag = toggle_requested.clone();
         let wake_hk = wake.clone();
         platform::win32::start_global_hotkey(Arc::new(move || {

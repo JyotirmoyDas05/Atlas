@@ -174,7 +174,12 @@ pub struct ClipboardStore {
     generation: Arc<AtomicU64>,
     retention_days: Arc<Mutex<Option<u32>>>,
     ocr_enabled: Arc<std::sync::atomic::AtomicBool>,
+    show_link_previews: Arc<std::sync::atomic::AtomicBool>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    excluded_apps: Arc<Mutex<Vec<String>>>,
     seq_cursor: Arc<Mutex<usize>>,
+    seq_last_used: Arc<Mutex<Option<std::time::Instant>>>,
+    seq_timeout_secs: Arc<Mutex<Option<u64>>>,
     og_tx: OgSenderSlot,
     ocr_tx: OcrSenderSlot,
 }
@@ -201,7 +206,12 @@ impl ClipboardStore {
             generation: Arc::new(AtomicU64::new(1)),
             retention_days: Arc::new(Mutex::new(retention_days)),
             ocr_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            show_link_previews: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            excluded_apps: Arc::new(Mutex::new(Vec::new())),
             seq_cursor: Arc::new(Mutex::new(0)),
+            seq_last_used: Arc::new(Mutex::new(None)),
+            seq_timeout_secs: Arc::new(Mutex::new(Some(60))),
             og_tx: Arc::new(Mutex::new(None)),
             ocr_tx: Arc::new(Mutex::new(None)),
         }
@@ -219,6 +229,31 @@ impl ClipboardStore {
 
     pub fn set_ocr_enabled(&self, enabled: bool) {
         self.ocr_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_show_link_previews(&self, enabled: bool) {
+        self.show_link_previews.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_sequence_timeout_secs(&self, secs: Option<u64>) {
+        *self.seq_timeout_secs.lock().unwrap() = secs;
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_excluded_apps(&self, apps: Vec<String>) {
+        *self.excluded_apps.lock().unwrap() = apps;
+    }
+
+    fn is_app_excluded(&self, app_name: &str) -> bool {
+        let lower = app_name.to_ascii_lowercase();
+        self.excluded_apps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| !a.trim().is_empty() && lower.contains(&a.trim().to_ascii_lowercase()))
     }
 
     pub fn generation(&self) -> u64 {
@@ -243,6 +278,9 @@ impl ClipboardStore {
             let og_dir = self.root_dir.join("og");
             std::thread::spawn(move || {
                 while let Ok((entry_id, url)) = rx.recv() {
+                    if !store.show_link_previews.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let res = opengraph::fetch_link_metadata(&url, &og_dir);
                     let mut changed = false;
                     {
@@ -361,10 +399,21 @@ impl ClipboardStore {
 
                 if seq != last_seq {
                     last_seq = seq;
+                    if !store.enabled.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(260));
+                        continue;
+                    }
                     #[cfg(windows)]
                     let source = crate::platform::win32::active_clipboard_source();
                     #[cfg(not(windows))]
                     let source: Option<(String, Option<String>)> = None;
+
+                    if let Some((ref app_name, _)) = source
+                        && store.is_app_excluded(app_name)
+                    {
+                        std::thread::sleep(Duration::from_millis(260));
+                        continue;
+                    }
 
                     let mut captured = false;
 
@@ -678,6 +727,14 @@ impl ClipboardStore {
             return None;
         }
         let mut cur = self.seq_cursor.lock().unwrap();
+        let mut last = self.seq_last_used.lock().unwrap();
+        if let Some(timeout) = *self.seq_timeout_secs.lock().unwrap()
+            && let Some(prev_t) = *last
+            && prev_t.elapsed().as_secs() >= timeout
+        {
+            *cur = 0;
+        }
+        *last = Some(std::time::Instant::now());
         let idx = *cur % list.len();
         let entry = list[idx].clone();
         *cur = (idx + 1) % list.len();
@@ -686,6 +743,7 @@ impl ClipboardStore {
 
     pub fn reset_paste_sequence(&self) {
         *self.seq_cursor.lock().unwrap() = 0;
+        *self.seq_last_used.lock().unwrap() = None;
     }
 
     pub fn toggle_pin(&self, id: u64) -> Option<bool> {

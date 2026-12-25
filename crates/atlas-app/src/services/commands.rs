@@ -7,6 +7,7 @@ use crate::platform::SystemActionKind;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinCommandId {
     ClipboardHistory,
+    CalculatorHistory,
     PasteSequentially,
     ResetPasteSequence,
     SearchEmoji,
@@ -41,6 +42,15 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
             keywords: "clipboard paste copy history ch",
             icon: Icon::Copy,
             tint_index: 2,
+            system_action: None,
+        },
+        BuiltinCommand {
+            id: BuiltinCommandId::CalculatorHistory,
+            title: "Calculator History",
+            kind_label: "Command",
+            keywords: "calculator calc history math currency units convert timezone",
+            icon: Icon::Sliders,
+            tint_index: 5,
             system_action: None,
         },
         BuiltinCommand {

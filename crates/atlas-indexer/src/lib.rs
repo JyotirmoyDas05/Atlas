@@ -9,6 +9,7 @@ mod walker;
 mod watch;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -32,6 +33,9 @@ pub struct IndexStatus {
     pub source: String, // "snapshot" | "usn" | "walker" | ""
     pub watch: String,  // "usn-journal" | "rdcw" | "none" | ""
     pub file_count: usize,
+    pub files_count: usize,
+    pub dirs_count: usize,
+    pub disk_usage_bytes: u64,
     pub build_ms: u64,
     pub generation: u64,
     pub error: String,
@@ -45,11 +49,20 @@ pub struct SearchHit {
     pub score: u32,
 }
 
+struct LiveConfig {
+    roots: Vec<PathBuf>,
+    skip_dirs: Vec<String>,
+    use_ignore_files: bool,
+}
+
 struct EngineState {
     index: RwLock<Arc<FileIndex>>,
     frecency: Mutex<Frecency>,
     status: Mutex<IndexStatus>,
     data_dir: PathBuf,
+    live_cfg: Mutex<LiveConfig>,
+    on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+    rebuilding: AtomicBool,
 }
 
 static ENGINE: OnceLock<Arc<EngineState>> = OnceLock::new();
@@ -69,13 +82,27 @@ fn default_roots() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn rebuild(state: &EngineState, roots: Vec<PathBuf>, skip_dirs: Vec<String>, on_update: &Option<Arc<dyn Fn() + Send + Sync>>) {
+fn snapshot_disk_bytes(data_dir: &std::path::Path) -> u64 {
+    std::fs::metadata(data_dir.join("file_index.bin"))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn rebuild(state: &EngineState, on_update: &Option<Arc<dyn Fn() + Send + Sync>>) {
     let started = Instant::now();
+    let (roots, skip_dirs, use_ignore_files) = {
+        let cfg = state.live_cfg.lock().unwrap();
+        (cfg.roots.clone(), cfg.skip_dirs.clone(), cfg.use_ignore_files)
+    };
+    let (cur_files, cur_dirs) = state.index.read().unwrap().count_breakdown();
     set_status(
         state,
         IndexStatus {
             state: "indexing".into(),
-            file_count: state.index.read().unwrap().len(),
+            file_count: cur_files + cur_dirs,
+            files_count: cur_files,
+            dirs_count: cur_dirs,
+            disk_usage_bytes: snapshot_disk_bytes(&state.data_dir),
             ..Default::default()
         },
     );
@@ -96,26 +123,30 @@ fn rebuild(state: &EngineState, roots: Vec<PathBuf>, skip_dirs: Vec<String>, on_
             } else {
                 skip_dirs
             };
-            (walker::build(&roots, &skip), "walker")
+            (walker::build(&roots, &skip, use_ignore_files), "walker")
         }
     };
 
     let build_ms = started.elapsed().as_millis() as u64;
     let count = index.len();
+    let (files_count, dirs_count) = index.count_breakdown();
     let index = Arc::new(index);
     *state.index.write().unwrap() = index.clone();
+    let _ = store::save_snapshot(&state.data_dir, &index);
     set_status(
         state,
         IndexStatus {
             state: "ready".into(),
             source: source.into(),
             file_count: count,
+            files_count,
+            dirs_count,
+            disk_usage_bytes: snapshot_disk_bytes(&state.data_dir),
             build_ms,
             ..Default::default()
         },
     );
     state.status.lock().unwrap().generation += 1;
-    let _ = store::save_snapshot(&state.data_dir, &index);
     if let Some(cb) = on_update {
         cb();
     }
@@ -123,6 +154,9 @@ fn rebuild(state: &EngineState, roots: Vec<PathBuf>, skip_dirs: Vec<String>, on_
 
 /// Start the background indexer once. `on_update` is invoked when snapshot/rebuild finishes.
 pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let roots = if config.roots.is_empty() { default_roots() } else { config.roots };
+    let skip_dirs = config.skip_dirs;
+
     let state = Arc::new(EngineState {
         index: RwLock::new(Arc::new(FileIndex::empty())),
         frecency: Mutex::new(Frecency::load(&config.data_dir)),
@@ -131,18 +165,23 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
             ..Default::default()
         }),
         data_dir: config.data_dir,
+        live_cfg: Mutex::new(LiveConfig {
+            roots: roots.clone(),
+            skip_dirs,
+            use_ignore_files: true,
+        }),
+        on_update: on_update.clone(),
+        rebuilding: AtomicBool::new(false),
     });
 
     if ENGINE.set(state.clone()).is_err() {
         return;
     }
 
-    let roots = if config.roots.is_empty() { default_roots() } else { config.roots };
-    let skip_dirs = config.skip_dirs;
-
     std::thread::spawn(move || {
         if let Ok(snapshot) = store::load_snapshot(&state.data_dir) {
             let count = snapshot.len();
+            let (files_count, dirs_count) = snapshot.count_breakdown();
             *state.index.write().unwrap() = Arc::new(snapshot);
             set_status(
                 &state,
@@ -150,6 +189,9 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
                     state: "ready".into(),
                     source: "snapshot".into(),
                     file_count: count,
+                    files_count,
+                    dirs_count,
+                    disk_usage_bytes: snapshot_disk_bytes(&state.data_dir),
                     ..Default::default()
                 },
             );
@@ -157,7 +199,7 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
                 cb();
             }
         }
-        rebuild(&state, roots.clone(), skip_dirs.clone(), &on_update);
+        rebuild(&state, &on_update);
 
         #[cfg(windows)]
         {
@@ -183,7 +225,7 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                rebuild(&state, roots.clone(), skip_dirs.clone(), &on_update);
+                rebuild(&state, &on_update);
             }
         }
     });
@@ -230,6 +272,35 @@ pub fn status() -> IndexStatus {
             ..Default::default()
         },
     }
+}
+
+/// Updates live indexer roots/skip rules/ignore-file setting and triggers a rebuild.
+pub fn update_config(roots: Vec<PathBuf>, skip_dirs: Vec<String>, use_ignore_files: bool) {
+    let Some(state) = ENGINE.get() else {
+        return;
+    };
+    {
+        let mut cfg = state.live_cfg.lock().unwrap();
+        cfg.roots = if roots.is_empty() { default_roots() } else { roots };
+        cfg.skip_dirs = skip_dirs;
+        cfg.use_ignore_files = use_ignore_files;
+    }
+    let _ = trigger_rebuild();
+}
+
+/// Triggers an immediate non-blocking background rebuild of the file index.
+pub fn trigger_rebuild() -> bool {
+    let Some(state) = ENGINE.get().cloned() else {
+        return false;
+    };
+    if state.rebuilding.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    std::thread::spawn(move || {
+        rebuild(&state, &state.on_update);
+        state.rebuilding.store(false, Ordering::Release);
+    });
+    true
 }
 
 pub fn record_open(path: &str) {

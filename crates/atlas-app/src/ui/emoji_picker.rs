@@ -13,15 +13,17 @@ use crate::platform::emoji_render::EmojiRasterCache;
 use crate::services::emoji::{EmojiCategory, EmojiSection, EmojiStore, SkinTone};
 use crate::theme::{BOTTOM_BAR_HEIGHT, HEADER_HEIGHT, PaletteTokens};
 
-pub const GRID_COLS: usize = 8;
+pub const DEFAULT_GRID_COLS: usize = 8;
 const GRID_PAD_X: f32 = 16.0;
 const GRID_GAP: f32 = 8.0;
 const TILE_H: f32 = 82.0;
 const SECTION_HDR_H: f32 = 30.0;
 const SECTION_GAP: f32 = 10.0;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EmojiPickerState {
+    pub cols: usize,
+    pub smart_enabled: bool,
     pub filter: EmojiCategory,
     pub sections: Vec<EmojiSection>,
     pub selected_sec: usize,
@@ -44,6 +46,34 @@ pub struct EmojiPickerState {
     /// Inline `Skin Tone Variant` modal (`Ctrl+T`)
     pub skin_tone_for: Option<usize>,
     pub skin_tone_selected: usize,
+}
+
+impl Default for EmojiPickerState {
+    fn default() -> Self {
+        Self {
+            cols: DEFAULT_GRID_COLS,
+            smart_enabled: true,
+            filter: EmojiCategory::All,
+            sections: Vec::new(),
+            selected_sec: 0,
+            selected_idx: 0,
+            scroll_y: 0.0,
+            scroll_target: 0.0,
+            last_query: String::new(),
+            last_filter: None,
+            dirty: false,
+            smart_forced: false,
+            smart_thinking_until: None,
+            smart_results_ready: false,
+            smart_cached_query: String::new(),
+            smart_results: Vec::new(),
+            editing_keywords_for: None,
+            keywords_buf: String::new(),
+            keywords_cursor: 0,
+            skin_tone_for: None,
+            skin_tone_selected: 0,
+        }
+    }
 }
 
 impl EmojiPickerState {
@@ -152,6 +182,7 @@ impl EmojiPickerState {
 
         // Auto-trigger natural language Smart Search when lexical search comes up empty or sparse on phrases
         if query_changed
+            && self.smart_enabled
             && EmojiStore::should_auto_smart_search(trimmed, std_hits.len())
         {
             self.smart_cached_query = trimmed.to_string();
@@ -221,6 +252,7 @@ impl EmojiPickerState {
         if cur_len == 0 {
             return false;
         }
+        let cols = self.cols.clamp(6, 10);
         match key {
             Key::Right => {
                 if self.selected_idx + 1 < cur_len {
@@ -239,13 +271,13 @@ impl EmojiPickerState {
                 }
             }
             Key::Down => {
-                let col = self.selected_idx % GRID_COLS;
-                let next_row_idx = self.selected_idx + GRID_COLS;
+                let col = self.selected_idx % cols;
+                let next_row_idx = self.selected_idx + cols;
                 if next_row_idx < cur_len {
                     self.selected_idx = next_row_idx;
                 } else {
-                    let cur_row = self.selected_idx / GRID_COLS;
-                    let last_row = (cur_len - 1) / GRID_COLS;
+                    let cur_row = self.selected_idx / cols;
+                    let last_row = (cur_len - 1) / cols;
                     if cur_row < last_row {
                         self.selected_idx = cur_len - 1;
                     } else if self.selected_sec + 1 < self.sections.len() {
@@ -256,13 +288,13 @@ impl EmojiPickerState {
                 }
             }
             Key::Up => {
-                let col = self.selected_idx % GRID_COLS;
-                if self.selected_idx >= GRID_COLS {
-                    self.selected_idx -= GRID_COLS;
+                let col = self.selected_idx % cols;
+                if self.selected_idx >= cols {
+                    self.selected_idx -= cols;
                 } else if self.selected_sec > 0 {
                     self.selected_sec -= 1;
                     let prev_len = self.sections[self.selected_sec].items.len();
-                    let last_row_start = ((prev_len - 1) / GRID_COLS) * GRID_COLS;
+                    let last_row_start = ((prev_len - 1) / cols) * cols;
                     self.selected_idx = (last_row_start + col).min(prev_len - 1);
                 }
             }
@@ -305,12 +337,13 @@ impl EmojiPickerState {
     }
 
     fn selected_tile_y_range(&self) -> Option<(f32, f32)> {
+        let cols = self.cols.clamp(6, 10);
         let mut y = 8.0;
         for (si, sec) in self.sections.iter().enumerate() {
             y += SECTION_HDR_H;
-            let rows = sec.items.len().div_ceil(GRID_COLS);
+            let rows = sec.items.len().div_ceil(cols);
             if si == self.selected_sec {
-                let row = self.selected_idx / GRID_COLS;
+                let row = self.selected_idx / cols;
                 let top = y + row as f32 * (TILE_H + GRID_GAP);
                 return Some((top, top + TILE_H));
             }
@@ -462,14 +495,15 @@ pub fn draw_emoji_grid(
     let thinking = state.is_thinking();
 
     // Compute total content height
-    let tile_w = (screen.width() - GRID_PAD_X * 2.0 - GRID_GAP * (GRID_COLS as f32 - 1.0))
-        / GRID_COLS as f32;
+    let cols = state.cols.clamp(6, 10);
+    let tile_w = (screen.width() - GRID_PAD_X * 2.0 - GRID_GAP * (cols as f32 - 1.0))
+        / cols as f32;
     let mut total_h = 8.0_f32;
     if thinking {
         total_h += SECTION_HDR_H + TILE_H + GRID_GAP + SECTION_GAP;
     }
     for sec in &state.sections {
-        let rows = sec.items.len().div_ceil(GRID_COLS);
+        let rows = sec.items.len().div_ceil(cols);
         total_h += SECTION_HDR_H + rows as f32 * (TILE_H + GRID_GAP) + SECTION_GAP;
     }
     total_h += 10.0;
@@ -570,7 +604,7 @@ pub fn draw_emoji_grid(
 
         let shape_count = skeleton_imgs.len().max(1);
         let mut p = ctx.painter(layer, body_r);
-        for col in 0..GRID_COLS {
+        for col in 0..cols {
             let tx = GRID_PAD_X + col as f32 * (tile_w + GRID_GAP);
             let tile_r = rect(tx, y, tile_w, TILE_H);
             let wave = (now as f32 * 2.2 - col as f32 * 0.28).rem_euclid(shape_count as f32);
@@ -621,7 +655,7 @@ pub fn draw_emoji_grid(
         let sec_title = state.sections[si].title.clone();
         let sec_is_smart = state.sections[si].is_smart;
         let item_count = state.sections[si].items.len();
-        let rows = item_count.div_ceil(GRID_COLS);
+        let rows = item_count.div_ceil(cols);
         let sec_total_h = SECTION_HDR_H + rows as f32 * (TILE_H + GRID_GAP) + SECTION_GAP;
 
         if y + sec_total_h < body_r.min.y - 40.0 {
@@ -672,8 +706,8 @@ pub fn draw_emoji_grid(
             if row_y > body_r.max.y {
                 break;
             }
-            for col in 0..GRID_COLS {
-                let local_i = r * GRID_COLS + col;
+            for col in 0..cols {
+                let local_i = r * cols + col;
                 if local_i >= item_count {
                     break;
                 }

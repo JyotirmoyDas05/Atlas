@@ -83,6 +83,16 @@ impl FileIndex {
         self.entries.len()
     }
 
+    pub fn count_breakdown(&self) -> (usize, usize) {
+        let mut dirs = 0usize;
+        for e in &self.entries {
+            if e.is_dir {
+                dirs += 1;
+            }
+        }
+        (self.entries.len().saturating_sub(dirs), dirs)
+    }
+
     pub fn name(&self, idx: u32) -> &str {
         let e = &self.entries[idx as usize];
         &self.names[e.name_start as usize..e.name_start as usize + e.name_len as usize]

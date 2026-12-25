@@ -142,10 +142,116 @@ fn hex3(v: u32) -> [f32; 3] {
     ]
 }
 
+/// Renders a high-DPI 64x64 Nucleo-style Glass / Duotone icon for Settings tabs without a command icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsIconKind {
+    Applications,
+    Calculator,
+    Commands,
+    Quicklinks,
+    Snippets,
+    Backup,
+    About,
+}
+
+fn draw_calculator_icon(c: &mut Canvas) {
+    let bg = "M5.8 2.0 C3.7 2.0 2.0 3.7 2.0 5.8 L2.0 18.2 C2.0 20.3 3.7 22.0 5.8 22.0 L18.2 22.0 C20.3 22.0 22.0 20.3 22.0 18.2 L22.0 5.8 C22.0 3.7 20.3 2.0 18.2 2.0 Z";
+    c.fill_grad(bg, hex(0x363C4A, 1.0), hex(0x181C26, 1.0));
+    c.stroke_grad(bg, 0.75, [1.0, 1.0, 1.0, 0.34], [1.0, 1.0, 1.0, 0.06]);
+
+    // 2x2 tactile mini-buttons
+    let tl = "M6.4 4.8 L9.8 4.8 C10.7 4.8 11.3 5.4 11.3 6.3 L11.3 9.7 C11.3 10.6 10.7 11.2 9.8 11.2 L6.4 11.2 C5.5 11.2 4.9 10.6 4.9 9.7 L4.9 6.3 C4.9 5.4 5.5 4.8 6.4 4.8 Z";
+    let tr = "M14.2 4.8 L17.6 4.8 C18.5 4.8 19.1 5.4 19.1 6.3 L19.1 9.7 C19.1 10.6 18.5 11.2 17.6 11.2 L14.2 11.2 C13.3 11.2 12.7 10.6 12.7 9.7 L12.7 6.3 C12.7 5.4 13.3 4.8 14.2 4.8 Z";
+    let bl = "M6.4 12.8 L9.8 12.8 C10.7 12.8 11.3 13.4 11.3 14.3 L11.3 17.7 C11.3 18.6 10.7 19.2 9.8 19.2 L6.4 19.2 C5.5 19.2 4.9 18.6 4.9 17.7 L4.9 14.3 C4.9 13.4 5.5 12.8 6.4 12.8 Z";
+    let br = "M14.2 12.8 L17.6 12.8 C18.5 12.8 19.1 13.4 19.1 14.3 L19.1 17.7 C19.1 18.6 18.5 19.2 17.6 19.2 L14.2 19.2 C13.3 19.2 12.7 18.6 12.7 17.7 L12.7 14.3 C12.7 13.4 13.3 12.8 14.2 12.8 Z";
+
+    for btn in [tl, tr, bl] {
+        c.fill_grad(btn, hex(0x525B70, 0.92), hex(0x333A4A, 0.92));
+        c.stroke_grad(btn, 0.55, [1.0, 1.0, 1.0, 0.36], [1.0, 1.0, 1.0, 0.08]);
+    }
+    c.fill_grad(br, hex(0xFBBF24, 1.0), hex(0xEA580C, 1.0));
+    c.stroke_grad(br, 0.55, [1.0, 1.0, 1.0, 0.45], [1.0, 1.0, 1.0, 0.10]);
+
+    // Operators: +, -, x, =
+    c.stroke_grad("M8.1 6.3 L8.1 9.7 M6.4 8.0 L9.8 8.0", 1.35, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.88]);
+    c.stroke_grad("M14.2 8.0 L17.6 8.0", 1.35, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.88]);
+    c.stroke_grad("M6.8 14.7 L9.4 17.3 M9.4 14.7 L6.8 17.3", 1.35, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.88]);
+    c.stroke_grad("M14.3 15.0 L17.5 15.0 M14.3 17.0 L17.5 17.0", 1.35, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.90]);
+}
+
+pub fn render_settings_icon(kind: SettingsIconKind) -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new();
+    match kind {
+        SettingsIconKind::Applications => {
+            // Obsidian-slate frosted squircle with 2x2 glowing colorful mini app tiles (Raycast Applications style)
+            let bg = "M5.8 2.0 C3.7 2.0 2.0 3.7 2.0 5.8 L2.0 18.2 C2.0 20.3 3.7 22.0 5.8 22.0 L18.2 22.0 C20.3 22.0 22.0 20.3 22.0 18.2 L22.0 5.8 C22.0 3.7 20.3 2.0 18.2 2.0 Z";
+            c.fill_grad(bg, hex(0x3B4252, 1.0), hex(0x161922, 1.0));
+            c.stroke_grad(bg, 0.75, [1.0, 1.0, 1.0, 0.34], [1.0, 1.0, 1.0, 0.06]);
+            // Top-left coral app tile
+            let tl = "M6.4 4.8 L9.8 4.8 C10.7 4.8 11.3 5.4 11.3 6.3 L11.3 9.7 C11.3 10.6 10.7 11.2 9.8 11.2 L6.4 11.2 C5.5 11.2 4.9 10.6 4.9 9.7 L4.9 6.3 C4.9 5.4 5.5 4.8 6.4 4.8 Z";
+            c.fill_grad(tl, hex(0xFB7185, 1.0), hex(0xE11D48, 1.0));
+            // Top-right sky-blue app tile
+            let tr = "M14.2 4.8 L17.6 4.8 C18.5 4.8 19.1 5.4 19.1 6.3 L19.1 9.7 C19.1 10.6 18.5 11.2 17.6 11.2 L14.2 11.2 C13.3 11.2 12.7 10.6 12.7 9.7 L12.7 6.3 C12.7 5.4 13.3 4.8 14.2 4.8 Z";
+            c.fill_grad(tr, hex(0x38BDF8, 1.0), hex(0x0284C7, 1.0));
+            // Bottom-left warm amber app tile
+            let bl = "M6.4 12.8 L9.8 12.8 C10.7 12.8 11.3 13.4 11.3 14.3 L11.3 17.7 C11.3 18.6 10.7 19.2 9.8 19.2 L6.4 19.2 C5.5 19.2 4.9 18.6 4.9 17.7 L4.9 14.3 C4.9 13.4 5.5 12.8 6.4 12.8 Z";
+            c.fill_grad(bl, hex(0xFDE047, 1.0), hex(0xEA580C, 1.0));
+            // Bottom-right emerald app tile
+            let br = "M14.2 12.8 L17.6 12.8 C18.5 12.8 19.1 13.4 19.1 14.3 L19.1 17.7 C19.1 18.6 18.5 19.2 17.6 19.2 L14.2 19.2 C13.3 19.2 12.7 18.6 12.7 17.7 L12.7 14.3 C12.7 13.4 13.3 12.8 14.2 12.8 Z";
+            c.fill_grad(br, hex(0x34D399, 1.0), hex(0x059669, 1.0));
+        }
+        SettingsIconKind::Calculator => draw_calculator_icon(&mut c),
+        SettingsIconKind::Commands => {
+            // Back steel-indigo keycap base + frosted top keycap with crisp terminal/command glyph
+            let base = "M5.5 3.2 C3.6 3.2 2.2 4.6 2.2 6.5 L2.2 18.5 C2.2 20.4 3.6 21.8 5.5 21.8 L18.5 21.8 C20.4 21.8 21.8 20.4 21.8 18.5 L21.8 6.5 C21.8 4.6 20.4 3.2 18.5 3.2 Z";
+            c.fill_grad(base, hex(0x64748B, 1.0), hex(0x1E293B, 1.0));
+            let keycap = "M6.5 4.8 C5.1 4.8 4.0 5.9 4.0 7.3 L4.0 16.5 C4.0 17.9 5.1 19.0 6.5 19.0 L17.5 19.0 C18.9 19.0 20.0 17.9 20.0 16.5 L20.0 7.3 C20.0 5.9 18.9 4.8 17.5 4.8 Z";
+            c.glass_layer(keycap, hex3(0x94A3B8));
+            c.stroke_grad("M7.6 9.2 L10.8 12.0 L7.6 14.8 M12.2 14.8 L16.2 14.8", 1.7, [1.0, 1.0, 1.0, 0.96], [1.0, 1.0, 1.0, 0.80]);
+        }
+        SettingsIconKind::Quicklinks => {
+            // Back azure chain link + overlapping frosted-glass front chain link
+            let back = "M9.0 4.5 C6.2 4.5 4.0 6.7 4.0 9.5 C4.0 12.3 6.2 14.5 9.0 14.5 L12.5 14.5 C15.3 14.5 17.5 12.3 17.5 9.5 C17.5 6.7 15.3 4.5 12.5 4.5 Z";
+            c.fill_grad(back, hex(0x38BDF8, 1.0), hex(0x0284C7, 1.0));
+            let front = "M11.5 9.5 C8.7 9.5 6.5 11.7 6.5 14.5 C6.5 17.3 8.7 19.5 11.5 19.5 L15.0 19.5 C17.8 19.5 20.0 17.3 20.0 14.5 C20.0 11.7 17.8 9.5 15.0 9.5 Z";
+            c.glass_layer(front, hex3(0x38BDF8));
+            c.stroke_grad("M9.6 12.0 L14.4 12.0", 1.8, [1.0, 1.0, 1.0, 0.96], [1.0, 1.0, 1.0, 0.80]);
+        }
+        SettingsIconKind::Snippets => {
+            // Warm amber/terracotta back page + frosted-glass overlapping snippet card with crisp lines
+            let back = "M5.2 3.0 C3.7 3.0 2.5 4.2 2.5 5.7 L2.5 17.8 C2.5 19.3 3.7 20.5 5.2 20.5 L15.2 20.5 C16.7 20.5 17.9 19.3 17.9 17.8 L17.9 5.7 C17.9 4.2 16.7 3.0 15.2 3.0 Z";
+            c.fill_grad(back, hex(0xFBBF24, 1.0), hex(0xD97706, 1.0));
+            let front = "M9.0 7.2 C7.6 7.2 6.5 8.3 6.5 9.7 L6.5 19.3 C6.5 20.7 7.6 21.8 9.0 21.8 L18.8 21.8 C20.2 21.8 21.3 20.7 21.3 19.3 L21.3 9.7 C21.3 8.3 20.2 7.2 18.8 7.2 Z";
+            c.glass_layer(front, hex3(0xFBBF24));
+            c.stroke_grad("M10.2 11.8 L17.6 11.8 M10.2 15.0 L17.6 15.0 M10.2 18.2 L14.8 18.2", 1.5, [1.0, 1.0, 1.0, 0.95], [1.0, 1.0, 1.0, 0.78]);
+        }
+        SettingsIconKind::Backup => {
+            // Rich teal/emerald lower archive vault + overlapping frosted-glass upper layer plate
+            let lower = "M5.5 11.2 L18.5 11.2 C20.1 11.2 21.3 12.4 21.3 14.0 L21.3 18.4 C21.3 20.0 20.1 21.2 18.5 21.2 L5.5 21.2 C3.9 21.2 2.7 20.0 2.7 18.4 L2.7 14.0 C2.7 12.4 3.9 11.2 5.5 11.2 Z";
+            c.fill_grad(lower, hex(0x2DD4BF, 1.0), hex(0x0F766E, 1.0));
+            let upper = "M5.5 3.2 L18.5 3.2 C20.1 3.2 21.3 4.4 21.3 6.0 L21.3 12.2 C21.3 13.8 20.1 15.0 18.5 15.0 L5.5 15.0 C3.9 15.0 2.7 13.8 2.7 12.2 L2.7 6.0 C2.7 4.4 3.9 3.2 5.5 3.2 Z";
+            c.glass_layer(upper, hex3(0x2DD4BF));
+            c.stroke_grad("M12.0 6.2 L12.0 11.8 M9.2 9.4 L12.0 12.2 L14.8 9.4", 1.6, [1.0, 1.0, 1.0, 0.96], [1.0, 1.0, 1.0, 0.80]);
+        }
+        SettingsIconKind::About => {
+            // Deep indigo-violet metallic squircle + frosted glass disc with crisp info glyph
+            let base = "M5.8 2.2 C3.8 2.2 2.2 3.8 2.2 5.8 L2.2 18.2 C2.2 20.2 3.8 21.8 5.8 21.8 L18.2 21.8 C20.2 21.8 21.8 20.2 21.8 18.2 L21.8 5.8 C21.8 3.8 20.2 2.2 18.2 2.2 Z";
+            c.fill_grad(base, hex(0x818CF8, 1.0), hex(0x3730A3, 1.0));
+            let disc = "M18.8 12.0 A6.8 6.8 0 1 1 5.2 12.0 A6.8 6.8 0 1 1 18.8 12.0 Z";
+            c.glass_layer(disc, hex3(0xA5B4FC));
+            let dot = "M13.1 8.5 A1.1 1.1 0 1 1 10.9 8.5 A1.1 1.1 0 1 1 13.1 8.5 Z";
+            c.fill_grad(dot, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.90]);
+            c.stroke_grad("M12.0 11.5 L12.0 16.0", 1.9, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.84]);
+        }
+    }
+    c.into_rgba()
+}
+
 /// Renders a high-DPI 64x64 Nucleo-style Glass / Duotone icon for each built-in Atlas command.
 pub fn render_command_icon(id: BuiltinCommandId) -> (u32, u32, Vec<u8>) {
     let mut c = Canvas::new();
     match id {
+        BuiltinCommandId::CalculatorHistory => draw_calculator_icon(&mut c),
         BuiltinCommandId::ClipboardHistory => {
             // Back clipboard board (rich violet gradient)
             let board = "M6 4.5 C4.3 4.5 3 5.8 3 7.5 L3 19.5 C3 21.2 4.3 22.5 6 22.5 L15.5 22.5 C17.2 22.5 18.5 21.2 18.5 19.5 L18.5 7.5 C18.5 5.8 17.2 4.5 15.5 4.5 Z";
@@ -480,4 +586,45 @@ pub fn render_empty_results_illustration(dark: bool) -> (u32, u32, Vec<u8>) {
         out.push((a * 255.0).round() as u8);
     }
     (W, H, out)
+}
+
+const ATLAS_ICON_DARK_SVG: &[u8] = include_bytes!("../../assets/brand/atlas-icon-dark.svg");
+const ATLAS_ICON_LIGHT_SVG: &[u8] = include_bytes!("../../assets/brand/atlas-icon-light.svg");
+const ATLAS_MARK_DARK_SVG: &[u8] = include_bytes!("../../assets/brand/atlas-mark-dark.svg");
+const ATLAS_MARK_LIGHT_SVG: &[u8] = include_bytes!("../../assets/brand/atlas-mark-light.svg");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrandAsset {
+    IconDark,
+    IconLight,
+    MarkDark,
+    MarkLight,
+}
+
+/// Rasterizes an official Figma Atlas brand SVG into straight RGBA8 pixels at `size x size`.
+pub fn render_brand_asset(asset: BrandAsset, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let data = match asset {
+        BrandAsset::IconDark => ATLAS_ICON_DARK_SVG,
+        BrandAsset::IconLight => ATLAS_ICON_LIGHT_SVG,
+        BrandAsset::MarkDark => ATLAS_MARK_DARK_SVG,
+        BrandAsset::MarkLight => ATLAS_MARK_LIGHT_SVG,
+    };
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(data, &opt).ok()?;
+    let sz = tree.size();
+    let sx = size as f32 / sz.width().max(1.0);
+    let sy = size as f32 / sz.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let tf = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, tf, &mut pixmap.as_mut());
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
+        }
+    }
+    Some((size, size, rgba))
 }
