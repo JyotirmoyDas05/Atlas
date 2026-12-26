@@ -9,12 +9,12 @@
 <h1 align="center">Atlas</h1>
 <p align="center"><strong>Map Everything. Find Anything.</strong></p>
 
-A native Windows 11 command palette and launcher inspired by **Raycast** and **Tinycast**, built in 100% Rust with a vendored `rust-glass` GPU Liquid Glass renderer, dual-layer DirectComposition + `Windows.UI.Composition` live squircle backdrop blur, and an NTFS USN/MFT + Nucleo file indexing engine.
+A native **Windows 11** and **Linux (Wayland / Hyprland)** command palette and launcher inspired by **Raycast** and **Tinycast**, built in 100% Rust with a vendored `rust-glass` GPU Liquid Glass renderer (`wgpu` DX12 / Vulkan / GLES), native compositor backdrop blur, and an NTFS USN/MFT + parallel walker + Nucleo file indexing engine.
 
 ## Raycast Port Progress
 
 <!-- PROGRESS_SUMMARY:START -->
-> **Overall Parity:** **51.3%** (`122` complete · `0` in progress · `116` planned — `238` tracked non-AI Raycast features across `28` modules)*
+> **Overall Parity:** **51.9%** (`125` complete · `0` in progress · `116` planned — `241` tracked non-AI Raycast features across `28` modules)*
 >
 > Interactive map: [Live Progress Map](https://jyotirmoydas05.github.io/Atlas/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
 
@@ -22,21 +22,21 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />
-  <img alt="Atlas Raycast Port Progress: 122/238 complete, 0 in progress (51.3% parity)" src="docs/progress-dark.svg" width="100%" />
+  <img alt="Atlas Raycast Port Progress: 125/241 complete, 0 in progress (51.9% parity)" src="docs/progress-dark.svg" width="100%" />
 </picture>
 </a>
 
 <sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>
 
 <details>
-<summary><strong>Detailed Feature Breakdown (238 Tracked Features across 28 Modules)</strong></summary>
+<summary><strong>Detailed Feature Breakdown (241 Tracked Features across 28 Modules)</strong></summary>
 
-### Large subsystems (`64/106` done · `60.4%`)
+### Large subsystems (`66/108` done · `61.1%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
 | `FileSearch` | 100% | 27 | 0 | 0 | Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions. |
-| `CoreLauncher` | 100% | 19 | 0 | 0 | Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics. |
+| `CoreLauncher` | 100% | 21 | 0 | 0 | Windowing, Liquid Glass compositing (Windows 11 & Linux/Hyprland), app discovery, frecency, and input ergonomics. |
 | `WindowMgmt` | 0% | 0 | 0 | 16 | Raycast-style keyboard window snapping, multi-display movement, and saved workspace layouts. |
 | `Extensions` | 0% | 0 | 0 | 16 | Sandboxed plugin runtime, declarative UI components, store browser, and developer tooling. |
 | `Actions` | 100% | 14 | 0 | 0 | Scrollable, searchable Ctrl+K context action menu with keycap chips and live chord dispatch. |
@@ -55,11 +55,11 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 | `Browser` | 0% | 0 | 0 | 6 | Search bookmarks, history, and open tabs across desktop browsers. |
 | `DevTools` | 0% | 0 | 0 | 6 | Everyday developer utilities built directly into the launcher. |
 
-### Small features (`10/58` done · `17.2%`)
+### Small features (`11/59` done · `18.6%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
-| `Emoji` | 100% | 6 | 0 | 0 | Searchable 8-column Windows 11 Fluent color emoji & Unicode symbol grid picker with offline natural-language semantic search. |
+| `Emoji` | 100% | 7 | 0 | 0 | Searchable 8-column color emoji & Unicode symbol grid picker (Fluent on Windows, pango-view on Linux) with offline natural-language semantic search. |
 | `Notes` | 0% | 0 | 0 | 4 | Floating scratchpad notes window. |
 | `ColorPick` | 0% | 0 | 0 | 4 | Screen eyedropper and color format converter. |
 | `Schedule` | 0% | 0 | 0 | 4 | Calendar events and quick meeting join. |
@@ -82,22 +82,28 @@ A native Windows 11 command palette and launcher inspired by **Raycast** and **T
 ## Architecture & Stack
 
 - **Workspace Crates:**
-  - `crates/atlas-app` — Main launcher binary (`atlas`), Liquid Glass UI, media player (`ffmpeg` + `rodio`), preview decoders (`image`, `resvg`, syntax highlighter), floating PiP window, and Win32/WinRT platform integration.
-  - `crates/rust-glass` — Vendored GPU Liquid Glass UI framework (`wgpu` DX12 DirectComposition with premultiplied alpha + WGSL refraction/blur/EdgeDissolve shaders + `cosmic-text`).
-  - `crates/atlas-indexer` — High-speed NTFS USN/MFT + parallel directory walker + `nucleo-matcher` fuzzy file search engine.
-- **Windows 11 Compositing:**
-  - **Squircle Mode (Default):** Dual-layer DirectComposition (`wgpu` UI on `topmost = true` + `Windows.UI.Composition` `HostBackdropBrush` → `GaussianBlurEffect` → Direct2D `CompositionGeometricClip` superellipse on `topmost = false`) for true GPU-anti-aliased 24pt squircle corners with 60fps live behind-window blur.
-  - **Rounded Mode:** Native Windows 11 DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`) with `DWMWCP_ROUND`.
+  - `crates/atlas-app` — Main launcher binary (`atlas`), Liquid Glass UI, media player (`ffmpeg` + `rodio`), preview decoders (`image`, `resvg`, syntax highlighter), floating PiP window, and native Win32/WinRT + Linux Wayland/Hyprland platform backends.
+  - `crates/rust-glass` — Vendored GPU Liquid Glass UI framework (`wgpu` DX12 DirectComposition on Windows; Vulkan with automatic OpenGL ES fallback on Linux/Wayland, premultiplied alpha + WGSL refraction/blur/EdgeDissolve shaders + `cosmic-text`).
+  - `crates/atlas-indexer` — High-speed NTFS USN/MFT (Windows) and parallel `$HOME` directory walker (Linux) + `nucleo-matcher` fuzzy file search engine.
+- **Compositing:**
+  - **Windows 11 — Squircle Mode (Default):** Dual-layer DirectComposition (`wgpu` UI on `topmost = true` + `Windows.UI.Composition` `HostBackdropBrush` → `GaussianBlurEffect` → Direct2D `CompositionGeometricClip` superellipse on `topmost = false`) for true GPU-anti-aliased 24pt squircle corners with 60fps live behind-window blur.
+  - **Windows 11 — Rounded Mode:** Native Windows 11 DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`) with `DWMWCP_ROUND`.
+  - **Linux — Wayland / Hyprland:** Native transparent Wayland surface (`app_id: atlas` / `atlas-pip`) with compositor blur, Unix socket IPC (`atlas --toggle`, `atlas --cmd <id>`), XDG `.desktop` app/icon discovery, `wl-paste`/`wl-copy` clipboard integration, and `pango-view` color emoji rasterization.
 - **Optional Runtime Dependencies:**
-  - `ffmpeg` and `ffprobe` on `PATH` for inline video/audio playback and floating PiP.
+  - `ffmpeg` and `ffprobe` on `PATH` for inline video/audio playback, video posters, and floating PiP.
+  - On Linux: `wl-clipboard` (`wl-copy`/`wl-paste`), `pango-view` (color emoji), `pdftoppm`/`gs` (PDF thumbnails), `tesseract` (image OCR), and `curl` (OpenGraph & live calculator data).
 
 ## Building & Running
 
-Requires **Rust 1.90+** (Edition 2024) on **Windows 11**.
+Requires **Rust 1.90+** (Edition 2024) on **Windows 11** or **Linux (Wayland / Hyprland)**.
 
-```powershell
+```bash
 # Run in release mode
 cargo run --release --bin atlas
+
+# Linux / Hyprland keybind toggle & direct command IPC
+atlas --toggle
+atlas --cmd ClipboardHistory
 
 # Run tests & strict lints
 cargo clippy --workspace --all-targets -- -D warnings

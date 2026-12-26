@@ -349,13 +349,7 @@ impl ClipboardStore {
                     if !store.ocr_enabled.load(Ordering::Acquire) {
                         continue;
                     }
-                    #[cfg(windows)]
-                    let recognized = crate::platform::win32::ocr_image_file(&img_path);
-                    #[cfg(not(windows))]
-                    let recognized: Option<String> = {
-                        let _ = img_path;
-                        None
-                    };
+                    let recognized = crate::platform::os::ocr_image_file(&img_path);
                     let mut changed = false;
                     {
                         let mut list = store.entries.lock().unwrap();
@@ -386,16 +380,13 @@ impl ClipboardStore {
             }
         }
 
-        // 2. Background Windows clipboard sequence watcher
+        // 2. Background OS clipboard sequence watcher
         let store = self.clone();
         std::thread::spawn(move || {
             let mut last_seq = 0u32;
             let mut cb = arboard::Clipboard::new().ok();
             loop {
-                #[cfg(windows)]
-                let seq = crate::platform::win32::clipboard_sequence();
-                #[cfg(not(windows))]
-                let seq = last_seq.wrapping_add(1);
+                let seq = crate::platform::os::clipboard_sequence();
 
                 if seq != last_seq {
                     last_seq = seq;
@@ -403,10 +394,7 @@ impl ClipboardStore {
                         std::thread::sleep(Duration::from_millis(260));
                         continue;
                     }
-                    #[cfg(windows)]
-                    let source = crate::platform::win32::active_clipboard_source();
-                    #[cfg(not(windows))]
-                    let source: Option<(String, Option<String>)> = None;
+                    let source = crate::platform::os::active_clipboard_source();
 
                     if let Some((ref app_name, _)) = source
                         && store.is_app_excluded(app_name)
@@ -417,13 +405,24 @@ impl ClipboardStore {
 
                     let mut captured = false;
 
-                    // Priority 1: Copied Files (CF_HDROP)
-                    #[cfg(windows)]
-                    if let Some(paths) = crate::platform::win32::clipboard_drop_files() {
+                    // Priority 1: Copied Files (CF_HDROP / text/uri-list)
+                    if let Some(paths) = crate::platform::os::clipboard_drop_files() {
                         captured = store.push_files(paths, source.clone());
                     }
 
-                    // Priority 2: Copied Image (CF_DIB / screenshot)
+                    // Priority 2: Copied Image / Text (prefer wl-paste on Wayland since
+                    // unfocused clients or XWayland-only arboard may miss or lag Wayland selections)
+                    #[cfg(unix)]
+                    if !captured && is_wayland_session() {
+                        if let Some((w, h, rgba)) = wayland_paste_image() {
+                            captured = store.push_image(w, h, &rgba, source.clone());
+                        } else if let Some(text) = wayland_paste_text()
+                            && !text.trim().is_empty()
+                        {
+                            captured = store.push_text(text, source.clone());
+                        }
+                    }
+
                     if !captured {
                         if cb.is_none() {
                             cb = arboard::Clipboard::new().ok();
@@ -839,23 +838,36 @@ impl ClipboardStore {
 /// Copies any clipboard entry (Text, Link, Email, Color, Image, or Files) back to the OS clipboard.
 pub fn copy_entry_to_clipboard(entry: &ClipboardEntry) -> bool {
     match &entry.kind {
-        ClipboardKind::Files { paths } => {
-            #[cfg(windows)]
-            {
-                crate::platform::win32::copy_files_to_clipboard(paths)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = paths;
-                false
-            }
-        }
+        ClipboardKind::Files { paths } => crate::platform::os::copy_files_to_clipboard(paths),
         ClipboardKind::Image { image_path, .. } => {
+            #[cfg(unix)]
+            if is_wayland_session()
+                && let Ok(bytes) = fs::read(image_path)
+            {
+                let is_png = Path::new(image_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                if is_png && wayland_copy_bytes(Some("image/png"), &bytes) {
+                    return true;
+                }
+            }
             let Ok(img) = image::open(image_path) else {
                 return false;
             };
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
+            #[cfg(unix)]
+            if is_wayland_session() {
+                let mut png_bytes = std::io::Cursor::new(Vec::new());
+                if image::DynamicImage::ImageRgba8(rgba.clone())
+                    .write_to(&mut png_bytes, image::ImageFormat::Png)
+                    .is_ok()
+                    && wayland_copy_bytes(Some("image/png"), &png_bytes.into_inner())
+                {
+                    return true;
+                }
+            }
             let Ok(mut cb) = arboard::Clipboard::new() else {
                 return false;
             };
@@ -870,12 +882,88 @@ pub fn copy_entry_to_clipboard(entry: &ClipboardEntry) -> bool {
         | ClipboardKind::Link { .. }
         | ClipboardKind::Email { .. }
         | ClipboardKind::Color { .. } => {
+            #[cfg(unix)]
+            if is_wayland_session() && wayland_copy_bytes(None, entry.text.as_bytes()) {
+                return true;
+            }
             let Ok(mut cb) = arboard::Clipboard::new() else {
                 return false;
             };
             cb.set_text(entry.text.clone()).is_ok()
         }
     }
+}
+
+#[cfg(unix)]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(unix)]
+fn wayland_paste_stdout(args: &[&str]) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("wl-paste")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+#[cfg(unix)]
+fn wayland_paste_image() -> Option<(u32, u32, Vec<u8>)> {
+    let types_raw = wayland_paste_stdout(&["--list-types"])?;
+    let types = std::str::from_utf8(&types_raw).ok()?;
+    let mime = types
+        .lines()
+        .map(str::trim)
+        .find(|t| *t == "image/png")
+        .or_else(|| types.lines().map(str::trim).find(|t| t.starts_with("image/")))?;
+    let bytes = wayland_paste_stdout(&["--type", mime])?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w > 0 && h > 0).then_some((w, h, rgba.into_raw()))
+}
+
+#[cfg(unix)]
+fn wayland_paste_text() -> Option<String> {
+    let types_raw = wayland_paste_stdout(&["--list-types"])?;
+    let types = std::str::from_utf8(&types_raw).ok()?;
+    let has_text = types.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("text/plain") || t == "UTF8_STRING" || t == "STRING"
+    });
+    if !has_text {
+        return None;
+    }
+    let bytes = wayland_paste_stdout(&["--no-newline"])?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(unix)]
+fn wayland_copy_bytes(mime: Option<&str>, data: &[u8]) -> bool {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("wl-copy");
+    if let Some(m) = mime {
+        cmd.args(["--type", m]);
+    }
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(data).is_err()
+    {
+        return false;
+    }
+    child.wait().is_ok_and(|s| s.success())
 }
 
 fn prune_expired(list: &mut Vec<ClipboardEntry>, retention_days: Option<u32>) {

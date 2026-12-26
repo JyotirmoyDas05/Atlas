@@ -48,7 +48,7 @@
       "id": "core-launcher",
       "label": "CoreLauncher",
       "tier": "large",
-      "summary": "Windowing, Liquid Glass compositing, app discovery, frecency, and input ergonomics.",
+      "summary": "Windowing, Liquid Glass compositing (Windows 11 & Linux/Hyprland), app discovery, frecency, and input ergonomics.",
       "items": [
         { "name": "Global hotkey Alt+Space (hook + fallback)", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Cursor-monitor palette placement", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
@@ -56,7 +56,7 @@
         { "name": "Native Windows shell icon cache", "status": "done", "path": "crates/atlas-app/src/platform/shell_icons.rs" },
         { "name": "Fuzzy app search matching", "status": "done", "path": "crates/atlas-app/src/services/apps.rs" },
         { "name": "Persisted frecency ranking", "status": "done", "path": "crates/atlas-app/src/services/frecency.rs" },
-        { "name": "Vendored rust-glass wgpu DX12 renderer", "status": "done", "path": "crates/rust-glass/src/app.rs" },
+        { "name": "Vendored rust-glass wgpu renderer (DX12 / Vulkan / GLES)", "status": "done", "path": "crates/rust-glass/src/app.rs" },
         { "name": "24pt continuous squircle backdrop (DComp)", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Native Windows 11 Rounded Acrylic mode", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Light & Dark glass themes", "status": "done", "path": "crates/atlas-app/src/theme.rs" },
@@ -68,7 +68,9 @@
         { "name": "Single-instance guard & tray lifecycle", "status": "done", "path": "crates/atlas-app/src/main.rs" },
         { "name": "Extension pill menu & Send Feedback (GitHub Issues)", "status": "done", "path": "crates/atlas-app/src/ui/feedback.rs" },
         { "name": "Custom per-command global hotkeys", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
-        { "name": "Short command aliases in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" }
+        { "name": "Short command aliases in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
+        { "name": "Linux multi-WM backend (Hyprland/Sway/Niri/i3/KDE/X11), live hotkeys & IPC", "status": "done", "path": "crates/atlas-app/src/platform/linux.rs" },
+        { "name": "XDG .desktop app discovery & SVG/PNG icon cache", "status": "done", "path": "crates/atlas-app/src/platform/linux_icons.rs" }
       ]
     },
     {
@@ -305,14 +307,15 @@
       "id": "emoji",
       "label": "Emoji",
       "tier": "small",
-      "summary": "Searchable 8-column Windows 11 Fluent color emoji & Unicode symbol grid picker with offline natural-language semantic search.",
+      "summary": "Searchable 8-column color emoji & Unicode symbol grid picker (Fluent on Windows, pango-view on Linux) with offline natural-language semantic search.",
       "items": [
         { "name": "Searchable emoji grid", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" },
         { "name": "Skin tone selector", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" },
         { "name": "Frequently used & pinned sections", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
         { "name": "Unicode symbols & categories", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
         { "name": "Offline natural-language semantic search & skeleton loader", "status": "done", "path": "crates/atlas-app/src/services/emoji.rs" },
-        { "name": "Custom keywords editor & shortcut tooltips", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" }
+        { "name": "Custom keywords editor & shortcut tooltips", "status": "done", "path": "crates/atlas-app/src/ui/emoji_picker.rs" },
+        { "name": "Linux color emoji rasterizer (pango-view)", "status": "done", "path": "crates/atlas-app/src/platform/linux_emoji.rs" }
       ]
     },
     {

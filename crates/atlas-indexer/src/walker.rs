@@ -10,17 +10,33 @@ use rayon::prelude::*;
 
 use crate::engine::{FileIndex, IndexBuilder, NO_PARENT};
 
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+#[cfg(windows)]
 pub const DEFAULT_SKIP_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     "__pycache__",
     ".cache",
+    "target",
     "AppData",
     "$Recycle.Bin",
     "System Volume Information",
     "Windows.old",
+];
+
+#[cfg(not(windows))]
+pub const DEFAULT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".cache",
+    ".local/share/Trash",
+    "target",
+    "/proc",
+    "/sys",
+    "/dev",
 ];
 
 struct LocalEntry {
@@ -29,8 +45,76 @@ struct LocalEntry {
     is_dir: bool,
 }
 
-fn should_skip(name: &str, skip: &HashSet<String>) -> bool {
-    skip.contains(&name.to_ascii_lowercase())
+struct SkipRules {
+    names: HashSet<String>,
+    suffixes: Vec<String>,
+    prefixes: Vec<PathBuf>,
+}
+
+impl SkipRules {
+    fn new(skip_dirs: &[String]) -> Self {
+        let mut names = HashSet::new();
+        let mut suffixes = Vec::new();
+        let mut prefixes = Vec::new();
+        for entry in skip_dirs {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            #[cfg(unix)]
+            if trimmed.starts_with('/') {
+                prefixes.push(PathBuf::from(trimmed));
+                continue;
+            }
+            let normalized = trimmed.replace('\\', "/");
+            if normalized.contains('/') {
+                suffixes.push(normalized.trim_matches('/').to_ascii_lowercase());
+            } else {
+                names.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        Self {
+            names,
+            suffixes,
+            prefixes,
+        }
+    }
+
+    fn matches(&self, path: &Path, name: &str) -> bool {
+        if is_virtual_unix_dir(path) {
+            return true;
+        }
+        if self.names.contains(&name.to_ascii_lowercase()) {
+            return true;
+        }
+        if !self.prefixes.is_empty() && self.prefixes.iter().any(|p| path == p || path.starts_with(p)) {
+            return true;
+        }
+        if !self.suffixes.is_empty() {
+            let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            for suf in &self.suffixes {
+                if norm == *suf || norm.ends_with(&format!("/{suf}")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn is_virtual_unix_dir(path: &Path) -> bool {
+    path == Path::new("/proc")
+        || path.starts_with("/proc")
+        || path == Path::new("/sys")
+        || path.starts_with("/sys")
+        || path == Path::new("/dev")
+        || path.starts_with("/dev")
+}
+
+#[cfg(not(unix))]
+fn is_virtual_unix_dir(_path: &Path) -> bool {
+    false
 }
 
 fn is_reparse_point(entry: &fs::DirEntry) -> bool {
@@ -52,7 +136,7 @@ fn is_reparse_point(entry: &fs::DirEntry) -> bool {
 }
 
 /// Iterative walk of one subtree into local (name, parent) records.
-fn walk_subtree(root: &Path, skip: &HashSet<String>, use_ignore_files: bool) -> Vec<LocalEntry> {
+fn walk_subtree(root: &Path, skip: &SkipRules, use_ignore_files: bool) -> Vec<LocalEntry> {
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -99,11 +183,12 @@ fn walk_subtree(root: &Path, skip: &HashSet<String>, use_ignore_files: bool) -> 
                 parent: parent_idx,
                 is_dir,
             });
+            let entry_path = entry.path();
             if is_dir
-                && !should_skip(&out[idx as usize].name, skip)
+                && !skip.matches(&entry_path, &out[idx as usize].name)
                 && !is_reparse_point(&entry)
             {
-                stack.push((entry.path(), idx, local_ignores.clone()));
+                stack.push((entry_path, idx, local_ignores.clone()));
             }
         }
     }
@@ -125,12 +210,21 @@ fn merge_subtree(builder: &mut IndexBuilder, subtree: Vec<LocalEntry>, root_pare
 /// Index the given roots. Each root becomes a top-level entry whose name is the
 /// full root path, so resolved paths come out absolute.
 pub fn build(roots: &[PathBuf], skip_dirs: &[String], use_ignore_files: bool) -> FileIndex {
-    let skip: HashSet<String> = skip_dirs.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let skip = SkipRules::new(skip_dirs);
     let mut builder = IndexBuilder::new();
 
     for root in roots {
+        if is_virtual_unix_dir(root) {
+            continue;
+        }
         let root_name = root.to_string_lossy();
         let root_name = root_name.trim_end_matches('\\');
+        #[cfg(not(windows))]
+        let root_name = if root_name == "/" {
+            root_name
+        } else {
+            root_name.trim_end_matches('/')
+        };
         let root_idx = builder.add(root_name, NO_PARENT, true);
 
         // First level sequentially; fan out one rayon task per subdirectory.
@@ -140,11 +234,12 @@ pub fn build(roots: &[PathBuf], skip_dirs: &[String], use_ignore_files: bool) ->
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            let entry_path = entry.path();
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
-                if !should_skip(&name, &skip) && !is_reparse_point(&entry) {
-                    subdirs.push(entry.path());
-                } else {
+                if !skip.matches(&entry_path, &name) && !is_reparse_point(&entry) {
+                    subdirs.push(entry_path);
+                } else if !is_virtual_unix_dir(&entry_path) {
                     builder.add(&name, root_idx, true);
                 }
             } else {

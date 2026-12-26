@@ -55,10 +55,27 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn instance_with_transparent(transparent: bool) -> wgpu::Instance {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
+        Self::instance_with_backends(wgpu::Backends::PRIMARY, transparent)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn instance_with_backends(backends: wgpu::Backends, transparent: bool) -> wgpu::Instance {
+        Self::instance_with_display(
+            backends,
+            transparent,
+            wgpu::InstanceDescriptor::new_without_display_handle(),
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn instance_with_display(
+        backends: wgpu::Backends,
+        transparent: bool,
+        mut desc: wgpu::InstanceDescriptor,
+    ) -> wgpu::Instance {
+        desc.backends = backends;
         #[cfg(target_os = "windows")]
-        if transparent {
+        if transparent && backends.contains(wgpu::Backends::DX12) {
             // DirectComposition visual swapchain supports premultiplied alpha over DWM Acrylic.
             desc.backends = wgpu::Backends::DX12;
             desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
@@ -79,11 +96,11 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn new(
-        instance: wgpu::Instance,
+    fn request_device_for_instance(
+        instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: if low_power {
                 wgpu::PowerPreference::LowPower
@@ -103,7 +120,84 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
-        Ok(Self { instance, adapter, device, queue })
+        Ok((adapter, device, queue))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        low_power: bool,
+    ) -> Result<Self, String> {
+        match Self::request_device_for_instance(&instance, surface, low_power) {
+            Ok((adapter, device, queue)) => Ok(Self { instance, adapter, device, queue }),
+            Err(primary_err) if surface.is_none() => {
+                log::warn!("{primary_err}; falling back to OpenGL backend");
+                drop(instance);
+                let gl_instance = Self::instance_with_backends(wgpu::Backends::GL, false);
+                let (adapter, device, queue) =
+                    Self::request_device_for_instance(&gl_instance, None, low_power)
+                        .map_err(|gl_err| format!("{primary_err} (GL fallback failed: {gl_err})"))?;
+                Ok(Self { instance: gl_instance, adapter, device, queue })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Creates a [`Gpu`] together with a surface, preferring `wgpu::Backends::PRIMARY`
+    /// and falling back to `wgpu::Backends::GL` (recreating the instance and surface)
+    /// when no primary adapter is available.
+    ///
+    /// On Unix/Wayland, `display` supplies the native display handle so the EGL/GL
+    /// fallback binds to the compositor display rather than `EGL_MESA_platform_surfaceless`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_with_surface<D, T>(
+        transparent: bool,
+        low_power: bool,
+        display: Option<D>,
+        make_surface: impl Fn(&wgpu::Instance) -> Result<(wgpu::Surface<'static>, T), String>,
+    ) -> Result<(Self, wgpu::Surface<'static>, T), String>
+    where
+        D: wgpu::rwh::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let make_desc = |disp: &Option<D>| match disp {
+            #[cfg(not(target_os = "windows"))]
+            Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d.clone())),
+            #[cfg(target_os = "windows")]
+            Some(_) => wgpu::InstanceDescriptor::new_without_display_handle(),
+            None => wgpu::InstanceDescriptor::new_without_display_handle(),
+        };
+        let instance =
+            Self::instance_with_display(wgpu::Backends::PRIMARY, transparent, make_desc(&display));
+        let (surface, extra) = make_surface(&instance)?;
+        match Self::request_device_for_instance(&instance, Some(&surface), low_power) {
+            Ok((adapter, device, queue)) => {
+                Ok((Self { instance, adapter, device, queue }, surface, extra))
+            }
+            Err(primary_err) => {
+                #[cfg(target_os = "windows")]
+                if transparent {
+                    return Err(primary_err);
+                }
+                log::warn!("{primary_err}; falling back to OpenGL backend");
+                drop(extra);
+                drop(surface);
+                drop(instance);
+                let gl_desc = match &display {
+                    Some(d) => {
+                        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d.clone()))
+                    }
+                    None => wgpu::InstanceDescriptor::new_without_display_handle(),
+                };
+                let gl_instance =
+                    Self::instance_with_display(wgpu::Backends::GL, transparent, gl_desc);
+                let (gl_surface, gl_extra) = make_surface(&gl_instance)?;
+                let (adapter, device, queue) =
+                    Self::request_device_for_instance(&gl_instance, Some(&gl_surface), low_power)
+                        .map_err(|gl_err| format!("{primary_err} (GL fallback failed: {gl_err})"))?;
+                Ok((Self { instance: gl_instance, adapter, device, queue }, gl_surface, gl_extra))
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]

@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use directories::ProjectDirs;
 use rust_glass::{Options, Waker, run};
 
-#[cfg(windows)]
-use platform::shell_icons::ShellIconCache;
+use platform::icons::ShellIconCache;
 use services::apps::{scan_extra_app_scopes, scan_installed_apps};
 use services::clipboard::ClipboardStore;
 use services::frecency::FrecencyStore;
@@ -33,7 +32,7 @@ fn main() -> Result<(), String> {
     let dir = data_dir();
     let settings = AtlasSettings::load(&dir);
 
-    // Floating Picture-in-Picture child mode (`atlas.exe --pip <video_path> [--pos <secs>]`)
+    // Floating Picture-in-Picture child mode (`atlas --pip <video_path> [--pos <secs>]`)
     let args: Vec<String> = std::env::args().collect();
     if let Some(idx) = args.iter().position(|a| a == "--pip")
         && let Some(video_path) = args.get(idx + 1)
@@ -46,6 +45,55 @@ fn main() -> Result<(), String> {
             .unwrap_or(0.0);
         return ui::pip::run_pip_window(video_path.clone(), start_pos, settings.dark);
     }
+
+    // Unix IPC CLI flags (`--toggle`, `--cmd <id>`) and single-instance parity
+    #[cfg(unix)]
+    {
+        if args.iter().any(|a| a == "--toggle") {
+            return if platform::os::send_ipc_command("toggle") {
+                Ok(())
+            } else {
+                Err("No running Atlas instance found on IPC socket".into())
+            };
+        }
+        if let Some(idx) = args.iter().position(|a| a == "--cmd") {
+            let Some(cmd_id) = args.get(idx + 1) else {
+                return Err("Missing command id after --cmd".into());
+            };
+            let payload = if cmd_id.starts_with("cmd:") || cmd_id.starts_with("app:") {
+                cmd_id.clone()
+            } else {
+                format!("cmd:{cmd_id}")
+            };
+            return if platform::os::send_ipc_command(&payload) {
+                Ok(())
+            } else {
+                Err("No running Atlas instance found on IPC socket".into())
+            };
+        }
+        if platform::os::send_ipc_command("toggle") {
+            log::info!("Forwarded toggle to running Atlas instance");
+            return Ok(());
+        }
+    }
+
+    // Atomic single-instance lock on Unix so rapid/simultaneous hotkey triggers can never spawn 2 windows.
+    #[cfg(unix)]
+    let _instance_lock = match platform::os::acquire_instance_lock() {
+        Some(lock) => lock,
+        None => {
+            // Another instance is already running or mid-startup; wait briefly for its IPC socket then toggle.
+            for _ in 0..10 {
+                if platform::os::send_ipc_command("toggle") {
+                    log::info!("Forwarded toggle to running Atlas instance");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(35));
+            }
+            log::info!("Another Atlas instance is already starting; exiting duplicate launch");
+            return Ok(());
+        }
+    };
 
     let frecency = FrecencyStore::load(&dir);
 
@@ -79,8 +127,13 @@ fn main() -> Result<(), String> {
                 }
             }
             log::info!(
-                "Scanned {} native Windows apps from shell:AppsFolder in {:?}",
+                "Scanned {} apps from {} in {:?}",
                 scanned.len(),
+                if cfg!(windows) {
+                    "shell:AppsFolder"
+                } else {
+                    "XDG desktop entries"
+                },
                 t0.elapsed()
             );
             *apps_ref.lock().unwrap() = scanned;
@@ -110,13 +163,12 @@ fn main() -> Result<(), String> {
 
     // 4. Global configurable hotkeys (launcher + per-command / per-app custom shortcuts)
     let toggle_requested = Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
     {
-        platform::win32::update_global_hotkey(&settings.hotkey);
-        platform::win32::update_command_hotkeys(&settings.hotkeys);
+        platform::os::update_global_hotkey(&settings.hotkey);
+        platform::os::update_command_hotkeys(&settings.hotkeys);
         let flag = toggle_requested.clone();
         let wake_hk = wake.clone();
-        platform::win32::start_global_hotkey(Arc::new(move || {
+        platform::os::start_global_hotkey(Arc::new(move || {
             flag.store(true, Ordering::Release);
             wake_hk();
         }));
@@ -144,7 +196,6 @@ fn main() -> Result<(), String> {
         ..Options::default()
     };
 
-    #[cfg(windows)]
     let shell_icons = ShellIconCache::new(wake.clone());
 
     let app = AtlasApp::new(
@@ -153,7 +204,6 @@ fn main() -> Result<(), String> {
         frecency,
         apps,
         clipboard,
-        #[cfg(windows)]
         shell_icons,
         toggle_requested,
         waker_slot,

@@ -1053,44 +1053,39 @@ pub fn draw_feedback_view(
     }
 
     if open_picker {
-        #[cfg(windows)]
-        {
-            let files_ref = state.attached_files.clone();
-            let dialog_flag = state.file_dialog_open.clone();
-            let waker_ref = waker_slot.clone();
-            dialog_flag.store(true, Ordering::Release);
-            crate::platform::win32::pick_feedback_files_dialog(move |picked| {
-                let mut added: Vec<(String, u64)> = Vec::new();
-                {
-                    let mut g = files_ref.lock().unwrap();
-                    for p in picked {
-                        let size = std::fs::metadata(&p)
-                            .ok()
-                            .filter(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
-                            .map(|m| m.len());
-                        if let Some(sz) = size
-                            && g.len() < MAX_ATTACHED_FILES
-                            && !g.iter().any(|f| f.path == p)
-                        {
-                            g.push(AttachedFile {
-                                path: p.clone(),
-                                ready: false,
-                            });
-                            added.push((p, sz));
-                        }
+        let files_ref = state.attached_files.clone();
+        let dialog_flag = state.file_dialog_open.clone();
+        let waker_ref = waker_slot.clone();
+        dialog_flag.store(true, Ordering::Release);
+        crate::platform::os::pick_feedback_files_dialog(move |picked| {
+            let mut added: Vec<(String, u64)> = Vec::new();
+            {
+                let mut g = files_ref.lock().unwrap();
+                for p in picked {
+                    let size = std::fs::metadata(&p)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
+                        .map(|m| m.len());
+                    if let Some(sz) = size
+                        && g.len() < MAX_ATTACHED_FILES
+                        && !g.iter().any(|f| f.path == p)
+                    {
+                        g.push(AttachedFile {
+                            path: p.clone(),
+                            ready: false,
+                        });
+                        added.push((p, sz));
                     }
                 }
-                for (p, sz) in added {
-                    spawn_file_loader(files_ref.clone(), p, sz, waker_ref.clone());
-                }
-                dialog_flag.store(false, Ordering::Release);
-                if let Some(w) = waker_ref.lock().unwrap().as_ref() {
-                    w.wake();
-                }
-            });
-        }
-        #[cfg(not(windows))]
-        let _ = waker_slot;
+            }
+            for (p, sz) in added {
+                spawn_file_loader(files_ref.clone(), p, sz, waker_ref.clone());
+            }
+            dialog_flag.store(false, Ordering::Release);
+            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                w.wake();
+            }
+        });
     }
 
     if let Some(i) = remove_idx {

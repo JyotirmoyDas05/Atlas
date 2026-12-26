@@ -76,10 +76,26 @@ fn set_status(state: &EngineState, status: IndexStatus) {
     current.generation = generation;
 }
 
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 fn default_roots() -> Vec<PathBuf> {
-    std::env::var("USERPROFILE")
-        .map(|home| vec![PathBuf::from(home)])
-        .unwrap_or_default()
+    home_dir().into_iter().collect()
 }
 
 fn snapshot_disk_bytes(data_dir: &std::path::Path) -> u64 {
@@ -315,8 +331,7 @@ pub fn record_open(path: &str) {
 /// Recent user files/folders sorted by modification time for empty-query File Search.
 pub fn recent_files(limit: usize) -> Vec<SearchHit> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let base = PathBuf::from(home);
+    if let Some(base) = home_dir() {
         for sub in ["Desktop", "Downloads", "Documents"] {
             let p = base.join(sub);
             if p.is_dir() {
