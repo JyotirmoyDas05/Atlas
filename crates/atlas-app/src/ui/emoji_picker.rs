@@ -8,8 +8,7 @@ use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
-#[cfg(windows)]
-use crate::platform::emoji_render::EmojiRasterCache;
+use crate::platform::emoji::EmojiRasterCache;
 use crate::services::emoji::{EmojiCategory, EmojiSection, EmojiStore, SkinTone};
 use crate::theme::{BOTTOM_BAR_HEIGHT, HEADER_HEIGHT, PaletteTokens};
 
@@ -476,7 +475,7 @@ pub fn draw_emoji_grid(
     state: &mut EmojiPickerState,
     store: &EmojiStore,
     default_tone: SkinTone,
-    #[cfg(windows)] raster_cache: &EmojiRasterCache,
+    raster_cache: &EmojiRasterCache,
     gpu_emojis: &mut HashMap<String, ImageId>,
     skeleton_imgs: &[ImageId],
     empty_img: Option<ImageId>,
@@ -738,7 +737,6 @@ pub fn draw_emoji_grid(
                     ctx,
                     &display_glyph,
                     item.is_symbol,
-                    #[cfg(windows)]
                     raster_cache,
                     gpu_emojis,
                 );
@@ -810,7 +808,7 @@ pub fn draw_edit_keywords_view(
     state: &mut EmojiPickerState,
     store: &EmojiStore,
     default_tone: SkinTone,
-    #[cfg(windows)] raster_cache: &EmojiRasterCache,
+    raster_cache: &EmojiRasterCache,
     gpu_emojis: &mut HashMap<String, ImageId>,
     tokens: PaletteTokens,
     dark: bool,
@@ -930,7 +928,6 @@ pub fn draw_edit_keywords_view(
             ctx,
             &g,
             it.is_symbol,
-            #[cfg(windows)]
             raster_cache,
             gpu_emojis,
         )
@@ -997,7 +994,7 @@ pub fn draw_skin_tone_overlay(
     ctx: &mut Context,
     state: &mut EmojiPickerState,
     store: &EmojiStore,
-    #[cfg(windows)] raster_cache: &EmojiRasterCache,
+    raster_cache: &EmojiRasterCache,
     gpu_emojis: &mut HashMap<String, ImageId>,
     tokens: PaletteTokens,
     dark: bool,
@@ -1060,7 +1057,6 @@ pub fn draw_skin_tone_overlay(
             ctx,
             glyph,
             false,
-            #[cfg(windows)]
             raster_cache,
             gpu_emojis,
         );
@@ -1190,25 +1186,17 @@ fn resolve_emoji_gpu_image(
     ctx: &mut Context,
     glyph: &str,
     is_symbol: bool,
-    #[cfg(windows)] raster_cache: &EmojiRasterCache,
+    raster_cache: &EmojiRasterCache,
     gpu_emojis: &mut HashMap<String, ImageId>,
 ) -> Option<ImageId> {
-    #[cfg(windows)]
-    {
-        let key = EmojiRasterCache::cache_key(glyph, is_symbol);
-        if let Some(&id) = gpu_emojis.get(&key) {
-            return Some(id);
-        }
-        if let Some(bmp) = raster_cache.request(glyph, is_symbol) {
-            let id = ctx.add_image(bmp.width, bmp.height, bmp.rgba);
-            gpu_emojis.insert(key, id);
-            return Some(id);
-        }
-        None
+    let key = EmojiRasterCache::cache_key(glyph, is_symbol);
+    if let Some(&id) = gpu_emojis.get(&key) {
+        return Some(id);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (ctx, glyph, is_symbol, gpu_emojis);
-        None
+    if let Some(bmp) = raster_cache.request(glyph, is_symbol) {
+        let id = ctx.add_image(bmp.width, bmp.height, bmp.rgba);
+        gpu_emojis.insert(key, id);
+        return Some(id);
     }
+    None
 }

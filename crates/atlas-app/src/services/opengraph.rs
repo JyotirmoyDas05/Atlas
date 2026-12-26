@@ -1,5 +1,5 @@
 //! Lightweight OpenGraph (`og:image`, `og:title`) and favicon fetcher for clipboard links.
-//! Uses native Windows WinHTTP (Schannel TLS + automatic system proxy, zero extra crates).
+//! Uses native Windows WinHTTP (Schannel TLS + automatic system proxy) or system `curl` on non-Windows.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -22,7 +22,7 @@ struct ParsedMeta {
     favicon: Option<String>,
 }
 
-/// Lightweight UTF-8 GET helper reusing Atlas's native WinHTTP client (Schannel TLS + system proxy).
+/// Lightweight UTF-8 GET helper reusing Atlas's native HTTP client (WinHTTP on Windows, `curl` elsewhere).
 pub fn fetch_http_json_text(url: &str, max_bytes: usize) -> Option<String> {
     let (bytes, _) = fetch_http_bytes(url, "application/json,text/plain,*/*;q=0.8", max_bytes)?;
     String::from_utf8(bytes).ok()
@@ -328,8 +328,193 @@ fn fetch_http_bytes(url: &str, accept: &str, max_bytes: usize) -> Option<(Vec<u8
 }
 
 #[cfg(not(windows))]
-fn fetch_http_bytes(_url: &str, _accept: &str, _max_bytes: usize) -> Option<(Vec<u8>, Option<String>)> {
-    None
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+#[cfg(not(windows))]
+const MAX_HEADER_BLOCKS: usize = 16;
+
+#[cfg(not(windows))]
+fn fetch_http_bytes(url: &str, accept: &str, max_bytes: usize) -> Option<(Vec<u8>, Option<String>)> {
+    use std::io::BufReader;
+    use std::process::{Command, Stdio};
+
+    if max_bytes == 0 || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return None;
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-time",
+        "8",
+        "--connect-timeout",
+        "4",
+        "--max-redirs",
+        "10",
+        "-A",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        "Accept-Language: en-US,en;q=0.9",
+        "-D",
+        "-",
+        "--",
+        url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let mut reader = BufReader::new(stdout);
+    let parsed = read_curl_response(&mut reader, max_bytes);
+    drop(reader);
+
+    let Some((body, content_type, truncated)) = parsed else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    if truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let status = child.wait().ok()?;
+        if !status.success() {
+            return None;
+        }
+    }
+
+    if body.is_empty() {
+        None
+    } else {
+        Some((body, content_type))
+    }
+}
+
+/// Parses one or more HTTP response header blocks from `curl -L -D -`, skipping
+/// `1xx`, proxy `200 Connection established`, and `3xx` redirect headers so the
+/// final response's `Content-Type` is returned alongside up to `max_bytes` of body.
+/// Returns `(body, content_type, hit_max_bytes)`.
+#[cfg(not(windows))]
+fn read_curl_response<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, Option<String>, bool)> {
+    let mut final_content_type = None;
+    let mut got_final_headers = false;
+    let mut line_buf = Vec::new();
+
+    for _ in 0..MAX_HEADER_BLOCKS {
+        let mut header_bytes = 0usize;
+        let first_len = read_header_line(reader, &mut line_buf, MAX_HEADER_BYTES)?;
+        header_bytes += first_len;
+        let status_line = String::from_utf8_lossy(&line_buf);
+        let (status, reason) = parse_http_status_line(status_line.trim_end_matches(['\r', '\n']))?;
+        let is_proxy_tunnel =
+            status == 200 && reason.trim().eq_ignore_ascii_case("connection established");
+
+        let mut content_type = None;
+        let mut has_location = false;
+        loop {
+            let remaining = MAX_HEADER_BYTES.checked_sub(header_bytes)?;
+            let n = read_header_line(reader, &mut line_buf, remaining)?;
+            header_bytes += n;
+            let line = String::from_utf8_lossy(&line_buf);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, val)) = trimmed.split_once(':') {
+                let name = name.trim();
+                let val = val.trim();
+                if name.eq_ignore_ascii_case("content-type") && !val.is_empty() {
+                    content_type = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("location") && !val.is_empty() {
+                    has_location = true;
+                }
+            }
+        }
+
+        let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308) && has_location;
+        if (100..200).contains(&status) || is_proxy_tunnel || is_redirect {
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        final_content_type = content_type;
+        got_final_headers = true;
+        break;
+    }
+
+    if !got_final_headers {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut hit_limit = false;
+    while body.len() < max_bytes {
+        let to_read = (max_bytes - body.len()).min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() == max_bytes {
+                    hit_limit = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+
+    Some((body, final_content_type, hit_limit))
+}
+
+#[cfg(not(windows))]
+fn read_header_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> Option<usize> {
+    use std::io::{BufRead, Read};
+
+    buf.clear();
+    let n = reader
+        .by_ref()
+        .take((max_len as u64).saturating_add(1))
+        .read_until(b'\n', buf)
+        .ok()?;
+    if n == 0 || n > max_len {
+        return None;
+    }
+    Some(n)
+}
+
+#[cfg(not(windows))]
+fn parse_http_status_line(line: &str) -> Option<(u16, &str)> {
+    let rest = line.strip_prefix("HTTP/")?;
+    let after_ver = rest.find(|c: char| c.is_ascii_whitespace())?;
+    let tail = rest[after_ver..].trim_start();
+    let (code_str, reason) = match tail.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&tail[..idx], tail[idx..].trim_start()),
+        None => (tail, ""),
+    };
+    let status = code_str.parse::<u16>().ok()?;
+    Some((status, reason))
 }
 
 fn parse_html_metadata(html: &str, base_url: &str) -> ParsedMeta {
@@ -549,5 +734,91 @@ mod tests {
             resolve_url("https://example.com/a/b", "/og.png").as_deref(),
             Some("https://example.com/og.png")
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parses_curl_redirects_and_final_content_type() {
+        let raw = concat!(
+            "HTTP/1.1 301 Moved Permanently\r\n",
+            "Content-Type: text/html\r\n",
+            "Location: https://example.com/next\r\n",
+            "\r\n",
+            "HTTP/1.1 302 Found\r\n",
+            "Content-Type: text/plain\r\n",
+            "Location: https://cdn.example.com/img\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "content-type: image/png; charset=binary\r\n",
+            "\r\n",
+            "PNGDATA"
+        );
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let (body, ctype, hit_limit) = read_curl_response(&mut cursor, 64).unwrap();
+        assert_eq!(body, b"PNGDATA");
+        assert_eq!(ctype.as_deref(), Some("image/png; charset=binary"));
+        assert!(!hit_limit);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn does_not_leak_redirect_content_type() {
+        let raw = concat!(
+            "HTTP/1.1 301 Moved Permanently\r\n",
+            "Content-Type: text/html\r\n",
+            "Location: https://example.com/raw\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "content-length: 3\r\n",
+            "\r\n",
+            "abc"
+        );
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let (body, ctype, hit_limit) = read_curl_response(&mut cursor, 64).unwrap();
+        assert_eq!(body, b"abc");
+        assert_eq!(ctype, None);
+        assert!(!hit_limit);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn skips_proxy_tunnel_and_continue_headers() {
+        let raw = concat!(
+            "HTTP/1.1 200 Connection established\r\n",
+            "\r\n",
+            "HTTP/1.1 100 Continue\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "content-type: application/json\r\n",
+            "\r\n",
+            "{\"ok\":true}"
+        );
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let (body, ctype, hit_limit) = read_curl_response(&mut cursor, 64).unwrap();
+        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(ctype.as_deref(), Some("application/json"));
+        assert!(!hit_limit);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn enforces_max_bytes_and_preserves_binary_body() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0x00, 0xff, 0x0d, 0x0a, 0x42, 0x43]);
+        let mut cursor = std::io::Cursor::new(raw);
+        let (body, ctype, hit_limit) = read_curl_response(&mut cursor, 4).unwrap();
+        assert_eq!(body, [0x00, 0xff, 0x0d, 0x0a]);
+        assert_eq!(ctype.as_deref(), Some("application/octet-stream"));
+        assert!(hit_limit);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rejects_non_2xx_and_bare_redirects() {
+        let not_found = b"HTTP/2 404\r\ncontent-type: text/html\r\n\r\nnope";
+        assert!(read_curl_response(&mut std::io::Cursor::new(not_found), 64).is_none());
+
+        let bare_redirect = b"HTTP/1.1 302 Found\r\n\r\n";
+        assert!(read_curl_response(&mut std::io::Cursor::new(bare_redirect), 64).is_none());
     }
 }

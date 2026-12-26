@@ -1,7 +1,6 @@
-//! Native Windows application discovery via `shell:AppsFolder`.
+//! Native application discovery via `shell:AppsFolder` (Windows) or XDG `.desktop` entries (Unix).
 
-#[cfg(windows)]
-use crate::platform::shell_icons::scan_shell_apps_fast;
+use crate::platform::icons::scan_shell_apps_fast;
 
 #[derive(Clone)]
 pub struct AppEntry {
@@ -52,38 +51,69 @@ fn default_priority(name: &str, category: &str) -> i32 {
 }
 
 pub fn scan_installed_apps() -> Vec<AppEntry> {
-    #[cfg(windows)]
-    {
-        let mut apps: Vec<AppEntry> = scan_shell_apps_fast()
-            .into_iter()
-            .map(|r| {
-                let priority = default_priority(&r.name, &r.category);
-                let icon_key = format!("app:{}", r.launch_target);
-                AppEntry {
-                    name: r.name,
-                    launch_target: r.launch_target,
-                    file_path: r.file_path,
-                    category: r.category,
-                    icon_key,
-                    priority,
-                }
-            })
-            .collect();
+    let mut apps: Vec<AppEntry> = scan_shell_apps_fast()
+        .into_iter()
+        .map(|r| {
+            let priority = default_priority(&r.name, &r.category);
+            let icon_key = format!("app:{}", r.launch_target);
+            AppEntry {
+                name: r.name,
+                launch_target: r.launch_target,
+                file_path: r.file_path,
+                category: r.category,
+                icon_key,
+                priority,
+            }
+        })
+        .collect();
 
-        apps.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
-        apps
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    apps.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    apps
 }
 
-/// Scans additional user-configured Applications Search Scope directories for `.exe` and `.lnk` entries.
+#[cfg(unix)]
+fn parse_desktop_entry_name(path: &std::path::Path) -> Option<Option<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let mut name: Option<String> = None;
+    let mut app_type: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            match k.trim() {
+                "Name" if name.is_none() => name = Some(v.trim().to_string()),
+                "Type" => app_type = Some(v.trim().to_string()),
+                "NoDisplay" | "Hidden" if v.trim().eq_ignore_ascii_case("true") => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(t) = app_type
+        && t != "Application"
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Scans additional user-configured Applications Search Scope directories for
+/// `.exe`/`.lnk` (Windows) or `.desktop`/executable files (Unix).
 pub fn scan_extra_app_scopes(scopes: &[String]) -> Vec<AppEntry> {
     let mut found = Vec::new();
     for dir in scopes {
@@ -92,17 +122,52 @@ pub fn scan_extra_app_scopes(scopes: &[String]) -> Vec<AppEntry> {
         };
         for entry in rd.flatten() {
             let path = entry.path();
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if !ext.eq_ignore_ascii_case("exe") && !ext.eq_ignore_ascii_case("lnk") {
+            if !path.is_file() {
                 continue;
             }
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("App")
-                .to_string();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            #[cfg(windows)]
+            let name = {
+                if !ext.eq_ignore_ascii_case("exe") && !ext.eq_ignore_ascii_case("lnk") {
+                    continue;
+                }
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string()
+            };
+            #[cfg(unix)]
+            let name = {
+                use std::os::unix::fs::PermissionsExt as _;
+                if ext.eq_ignore_ascii_case("desktop") {
+                    let Some(parsed_name) = parse_desktop_entry_name(&path) else {
+                        continue;
+                    };
+                    parsed_name
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("App")
+                                .to_string()
+                        })
+                } else {
+                    let is_exec = std::fs::metadata(&path)
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+                    if !is_exec {
+                        continue;
+                    }
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("App")
+                        .to_string()
+                }
+            };
+            #[cfg(not(any(windows, unix)))]
+            let name = {
+                let _ = ext;
+                continue;
+            };
             let target = path.to_string_lossy().into_owned();
             let icon_key = format!("app:{target}");
             let priority = default_priority(&name, "Application");

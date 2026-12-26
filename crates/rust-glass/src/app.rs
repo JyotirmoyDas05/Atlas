@@ -108,6 +108,8 @@ pub trait App {
     fn window_created(&mut self, _window: &winit::window::Window) {}
     /// Called whenever the window is shown via [`Context::show_window`].
     fn window_shown(&mut self, _window: &winit::window::Window) {}
+    /// Called whenever the window is hidden via [`Context::hide_window`].
+    fn window_hidden(&mut self, _window: &winit::window::Window) {}
     /// Called when [`Waker::wake`] fires from another thread, even while the
     /// window is hidden (when Windows will not deliver `RedrawRequested`).
     fn on_wake(&mut self, _ctx: &mut Context) {}
@@ -536,6 +538,20 @@ impl<A: App> Host<A> {
         if o.always_on_top {
             attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
         }
+        #[cfg(target_os = "linux")]
+        {
+            let app_id = linux_app_id(&o.title);
+            attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                attrs,
+                app_id.clone(),
+                app_id.clone(),
+            );
+            attrs = winit::platform::x11::WindowAttributesExtX11::with_name(
+                attrs,
+                app_id.clone(),
+                app_id,
+            );
+        }
         #[cfg(target_os = "windows")]
         if o.transparent {
             use winit::platform::windows::WindowAttributesExtWindows as _;
@@ -564,24 +580,42 @@ impl<A: App> Host<A> {
         if o.center_on_screen {
             fit_on_screen(&window);
         }
-        let instance = Gpu::instance_with_transparent(o.transparent);
         #[cfg(target_os = "windows")]
-        let (surface, dcomp) = if o.transparent {
-            let dc = DCompTopmost::new(&window)?;
-            let surface = unsafe {
-                instance
-                    .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                        dc.visual_ptr(),
-                    ))
-                    .map_err(|e| e.to_string())?
-            };
-            (surface, Some(dc))
-        } else {
-            (instance.create_surface(window.clone()).map_err(|e| e.to_string())?, None)
-        };
+        let (gpu, surface, dcomp) =
+            Gpu::new_with_surface(
+                o.transparent,
+                o.low_power,
+                Some(el.owned_display_handle()),
+                |instance| {
+                    if o.transparent {
+                        let dc = DCompTopmost::new(&window)?;
+                        let surface = unsafe {
+                            instance
+                                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                                    dc.visual_ptr(),
+                                ))
+                                .map_err(|e| e.to_string())?
+                        };
+                        Ok((surface, Some(dc)))
+                    } else {
+                        let surface =
+                            instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+                        Ok((surface, None))
+                    }
+                },
+            )?;
         #[cfg(not(target_os = "windows"))]
-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-        let gpu = Gpu::new(instance, Some(&surface), o.low_power)?;
+        let (gpu, surface, _) =
+            Gpu::new_with_surface(
+                o.transparent,
+                o.low_power,
+                Some(el.owned_display_handle()),
+                |instance| {
+                    let surface =
+                        instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+                    Ok((surface, ()))
+                },
+            )?;
         Self::build_live(
             window,
             gpu,
@@ -865,6 +899,7 @@ impl<A: App> Host<A> {
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(l) = &self.live {
                         l.window.set_visible(false);
+                        self.app.window_hidden(&l.window);
                     }
                 }
                 HostCommand::Show => {
@@ -881,6 +916,11 @@ impl<A: App> Host<A> {
                     if let Some(l) = &self.live {
                         let _ = l.window.request_inner_size(LogicalSize::new(w, h));
                         self.redraw = true;
+                    }
+                }
+                HostCommand::Drag => {
+                    if let Some(l) = &self.live {
+                        let _ = l.window.drag_window();
                     }
                 }
             }
@@ -967,7 +1007,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.run_commands(el);
                 self.redraw = true;
                 if let Some(l) = &self.live
-                    && l.window.is_visible().unwrap_or(false)
+                    && l.window.is_visible().unwrap_or(true)
                 {
                     l.window.request_redraw();
                 }
@@ -1175,6 +1215,23 @@ fn fit_on_screen(window: &Window) {
     let x = at.x + (area.width.saturating_sub(w) / 2) as i32;
     let y = at.y + (area.height.saturating_sub(h + reserve / 2) / 3) as i32;
     window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+}
+
+#[cfg(target_os = "linux")]
+fn linux_app_id(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() { "atlas".into() } else { slug.into() }
 }
 
 fn open_url(u: &str) {

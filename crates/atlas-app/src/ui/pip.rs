@@ -87,14 +87,12 @@ impl App for PipApp {
     }
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
+        crate::platform::os::apply_window_chrome(window, self.dark, false);
+        crate::platform::os::position_bottom_right(window);
         #[cfg(windows)]
         {
-            crate::platform::win32::apply_window_chrome(window, self.dark, false);
-            crate::platform::win32::position_bottom_right(window);
-            self.hwnd = crate::platform::win32::window_hwnd(window);
+            self.hwnd = crate::platform::os::window_hwnd(window);
         }
-        #[cfg(not(windows))]
-        let _ = window;
     }
 
     fn close_requested(&mut self, _ctx: &mut Context) -> bool {
@@ -160,8 +158,10 @@ impl App for PipApp {
         if drag_resp.pressed {
             #[cfg(windows)]
             if self.hwnd != 0 {
-                crate::platform::win32::start_window_drag(self.hwnd);
+                crate::platform::os::start_window_drag(self.hwnd);
             }
+            #[cfg(not(windows))]
+            ctx.drag_window();
         }
 
         if let Some((img, iw, ih)) = self.frame_img {

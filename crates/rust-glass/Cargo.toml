@@ -21,7 +21,7 @@ unicode-segmentation = "1"
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["parking_lot", "dx12", "metal", "vulkan"] }
+wgpu = { version = "30", default-features = false, features = ["parking_lot", "dx12", "metal", "vulkan", "gles"] }
 accesskit_winit = "0.34.2"
 pollster = "1"
 arboard = { version = "3", default-features = false }

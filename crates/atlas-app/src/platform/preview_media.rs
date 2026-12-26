@@ -1,7 +1,7 @@
 //! Async File Search media preview loader:
 //! - Static images (PNG, JPEG, WebP, BMP) decoded & resized cleanly via `image`
 //! - Animated GIFs decoded into timed RGBA frames via `image::codecs::gif`
-//! - Videos & PDFs rendered via Windows `IShellItemImageFactory` high-res thumbnails
+//! - Videos & PDFs rendered via Windows `IShellItemImageFactory`, or `pdftoppm`/`gs`/`ffmpeg` on Unix
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -151,11 +151,11 @@ fn load_media(path: &str, kind: MediaKind) -> PreviewMedia {
                 }
             })
             .unwrap_or(PreviewMedia::None),
-        MediaKind::Video => extract_shell_thumbnail(path)
+        MediaKind::Video => extract_video_thumbnail(path)
             .map(PreviewMedia::VideoPoster)
             .unwrap_or(PreviewMedia::None),
         MediaKind::Audio => PreviewMedia::None,
-        MediaKind::DocumentThumb => extract_shell_thumbnail(path)
+        MediaKind::DocumentThumb => extract_document_thumbnail(path)
             .map(PreviewMedia::Static)
             .unwrap_or(PreviewMedia::None),
     }
@@ -351,7 +351,193 @@ fn extract_shell_thumbnail(path: &str) -> Option<PreviewFrame> {
     }
 }
 
-#[cfg(not(windows))]
-fn extract_shell_thumbnail(_path: &str) -> Option<PreviewFrame> {
+#[cfg(windows)]
+fn extract_video_thumbnail(path: &str) -> Option<PreviewFrame> {
+    extract_shell_thumbnail(path)
+}
+
+#[cfg(windows)]
+fn extract_document_thumbnail(path: &str) -> Option<PreviewFrame> {
+    extract_shell_thumbnail(path)
+}
+
+#[cfg(unix)]
+const MAX_THUMB_PNG_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+fn extract_video_thumbnail(path: &str) -> Option<PreviewFrame> {
+    use std::process::Command;
+
+    for seek in ["1", "0"] {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-ss",
+            seek,
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ]);
+        if let Some(bytes) = run_stdout_capped(&mut cmd, MAX_THUMB_PNG_BYTES)
+            && let Some(frame) = decode_preview_png_bytes(&bytes)
+        {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn extract_document_thumbnail(path: &str) -> Option<PreviewFrame> {
+    let is_pdf = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !is_pdf {
+        return None;
+    }
+    extract_pdf_thumbnail_unix(path)
+}
+
+#[cfg(unix)]
+fn extract_pdf_thumbnail_unix(path: &str) -> Option<PreviewFrame> {
+    use std::process::Command;
+
+    let mut pdftoppm = Command::new("pdftoppm");
+    pdftoppm.args([
+        "-png",
+        "-f",
+        "1",
+        "-l",
+        "1",
+        "-scale-to",
+        "960",
+        "-singlefile",
+        "--",
+        path,
+    ]);
+    if let Some(bytes) = run_stdout_capped(&mut pdftoppm, MAX_THUMB_PNG_BYTES)
+        && let Some(frame) = decode_preview_png_bytes(&bytes)
+    {
+        return Some(frame);
+    }
+
+    let mut gs = Command::new("gs");
+    gs.args([
+        "-dSAFER",
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-sDEVICE=png16m",
+        "-r120",
+        "-dFirstPage=1",
+        "-dLastPage=1",
+        "-sOutputFile=-",
+        "-q",
+        "--",
+        path,
+    ]);
+    if let Some(bytes) = run_stdout_capped(&mut gs, MAX_THUMB_PNG_BYTES)
+        && let Some(frame) = decode_preview_png_bytes(&bytes)
+    {
+        return Some(frame);
+    }
+
+    None
+}
+
+#[cfg(unix)]
+fn run_stdout_capped(cmd: &mut std::process::Command, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut exceeded = false;
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    exceeded = true;
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    drop(stdout);
+
+    if exceeded {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let status = child.wait().ok()?;
+    if !status.success() || out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[cfg(unix)]
+fn decode_preview_png_bytes(bytes: &[u8]) -> Option<PreviewFrame> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let resized = if img.width() > MAX_PREVIEW_W || img.height() > MAX_PREVIEW_H {
+        img.resize(MAX_PREVIEW_W, MAX_PREVIEW_H, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let raw = rgba.into_raw();
+    let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 245);
+    Some(PreviewFrame {
+        width: w,
+        height: h,
+        rgba: raw,
+        delay: Duration::ZERO,
+        has_transparency,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn extract_video_thumbnail(_path: &str) -> Option<PreviewFrame> {
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
+fn extract_document_thumbnail(_path: &str) -> Option<PreviewFrame> {
     None
 }

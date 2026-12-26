@@ -47,6 +47,7 @@ impl IndexBuilder {
         idx
     }
 
+    #[allow(dead_code)]
     pub fn set_parent(&mut self, idx: u32, parent: u32) {
         self.entries[idx as usize].parent = parent;
     }
@@ -118,7 +119,9 @@ impl FileIndex {
                         if is_junk_component(name) {
                             return None;
                         }
-                        path.push('\\');
+                        if !path.ends_with(std::path::MAIN_SEPARATOR) {
+                            path.push(std::path::MAIN_SEPARATOR);
+                        }
                     }
                     path.push_str(name);
                 }

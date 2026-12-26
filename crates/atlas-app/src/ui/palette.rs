@@ -19,12 +19,10 @@ use rust_glass::widgets::press::PressEffect;
 use rust_glass::{Painter, Waker};
 
 use crate::platform::SystemActionKind;
-#[cfg(windows)]
-use crate::platform::emoji_render::EmojiRasterCache;
+use crate::platform::emoji::EmojiRasterCache;
 use crate::platform::media_player::{InlineMediaPlayer, format_duration};
 use crate::platform::preview_media::{MediaKind, MediaPreviewCache, PreviewMedia};
-#[cfg(windows)]
-use crate::platform::shell_icons::ShellIconCache;
+use crate::platform::icons::ShellIconCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
 use crate::services::calculator::{
     self, CalcConfig, CalcHistoryEntry, CalcKind, CalcLiveTag, CalcPayload, CalcResult,
@@ -246,7 +244,6 @@ pub struct AtlasApp {
     calc_history: CalculatorHistoryStore,
     calc_rates: CurrencyRateCache,
     calc_live: LiveDataCache,
-    #[cfg(windows)]
     shell_icons: ShellIconCache,
     toggle_requested: Arc<AtomicBool>,
     visible: bool,
@@ -274,7 +271,6 @@ pub struct AtlasApp {
     // Emoji & Symbols Picker state + native Windows DirectWrite color emoji cache
     emoji_store: EmojiStore,
     emoji_state: EmojiPickerState,
-    #[cfg(windows)]
     emoji_raster: EmojiRasterCache,
     gpu_emojis: HashMap<String, ImageId>,
     emoji_skeleton_imgs: Vec<ImageId>,
@@ -315,7 +311,7 @@ impl AtlasApp {
         frecency: FrecencyStore,
         apps: Arc<Mutex<Vec<AppEntry>>>,
         clipboard: ClipboardStore,
-        #[cfg(windows)] shell_icons: ShellIconCache,
+        shell_icons: ShellIconCache,
         toggle_requested: Arc<AtomicBool>,
         waker_slot: Arc<Mutex<Option<Waker>>>,
     ) -> Self {
@@ -327,7 +323,6 @@ impl AtlasApp {
         let calc_history = CalculatorHistoryStore::load(&data_dir);
         let calc_rates = CurrencyRateCache::load(&data_dir);
         let calc_live = LiveDataCache::new();
-        #[cfg(windows)]
         let emoji_raster = {
             let slot = waker_slot.clone();
             EmojiRasterCache::new(Arc::new(move || {
@@ -367,7 +362,6 @@ impl AtlasApp {
             calc_history,
             calc_rates,
             calc_live,
-            #[cfg(windows)]
             shell_icons,
             toggle_requested,
             visible: true,
@@ -388,7 +382,6 @@ impl AtlasApp {
             hidden_at: None,
             emoji_store,
             emoji_state,
-            #[cfg(windows)]
             emoji_raster,
             gpu_emojis: HashMap::new(),
             emoji_skeleton_imgs: Vec::new(),
@@ -587,14 +580,11 @@ impl AtlasApp {
         if let Some(&id) = self.gpu_icons.get(&key) {
             return Some(id);
         }
-        #[cfg(windows)]
         if let Some(px) = self.shell_icons.get_or_request_app(&key, exe_path, Some(exe_path)) {
             let id = ctx.add_image(px.width, px.height, px.rgba);
             self.gpu_icons.insert(key, id);
             return Some(id);
         }
-        #[cfg(not(windows))]
-        let _ = (ctx, exe_path);
         None
     }
 
@@ -603,7 +593,6 @@ impl AtlasApp {
         if let Some(&id) = self.gpu_icons.get(key) {
             return Some(id);
         }
-        #[cfg(windows)]
         let pixels = match &item.kind {
             PaletteItemKind::App(app) => self.shell_icons.get_or_request_app(
                 key,
@@ -629,17 +618,12 @@ impl AtlasApp {
             }
             _ => None,
         };
-        #[cfg(not(windows))]
-        let pixels: Option<()> = None;
 
-        #[cfg(windows)]
         if let Some(px) = pixels {
             let id = ctx.add_image(px.width, px.height, px.rgba);
             self.gpu_icons.insert(key.clone(), id);
             return Some(id);
         }
-        #[cfg(not(windows))]
-        let _ = (ctx, pixels);
         None
     }
 
@@ -985,10 +969,7 @@ impl AtlasApp {
                         self.rows.push(RowEntry::Section("Files".into()));
                         for hit in hits {
                             let idx = self.items.len();
-                            #[cfg(windows)]
                             let icon_key = Some(ShellIconCache::key_for_file(&hit.path, hit.is_dir));
-                            #[cfg(not(windows))]
-                            let icon_key = None;
                             self.items.push(PaletteItem {
                                 id: format!("file:{}", hit.path),
                                 title: hit.title.clone(),
@@ -1056,10 +1037,7 @@ impl AtlasApp {
                     self.rows.push(RowEntry::Section(section_title.into()));
                     for hit in hits {
                         let idx = self.items.len();
-                        #[cfg(windows)]
                         let icon_key = Some(ShellIconCache::key_for_file(&hit.path, hit.is_dir));
-                        #[cfg(not(windows))]
-                        let icon_key = None;
                         self.items.push(PaletteItem {
                             id: format!("file:{}", hit.path),
                             title: hit.title.clone(),
@@ -1107,12 +1085,9 @@ impl AtlasApp {
                             ClipboardKind::Text => (Icon::Copy, None),
                             ClipboardKind::Image { .. } => (Icon::Photo, None),
                             ClipboardKind::Files { paths } => {
-                                #[cfg(windows)]
                                 let key = paths.first().map(|p| {
                                     ShellIconCache::key_for_file(p, std::path::Path::new(p).is_dir())
                                 });
-                                #[cfg(not(windows))]
-                                let key = None;
                                 (Icon::Layers, key)
                             }
                             ClipboardKind::Link { .. } => (Icon::Link, None),
@@ -1199,8 +1174,7 @@ impl AtlasApp {
             if self.settings.emoji_primary_action == EmojiPrimaryAction::CopyToClipboard {
                 return Cow::Borrowed("Copy to Clipboard");
             }
-            #[cfg(windows)]
-            if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+            if let Some(app) = crate::platform::os::previous_foreground_app_name()
                 && !app.eq_ignore_ascii_case("Atlas")
             {
                 return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
@@ -1230,8 +1204,7 @@ impl AtlasApp {
             PaletteItemKind::Command(_) => Cow::Borrowed("Open Command"),
             PaletteItemKind::Quicklink(_) => Cow::Borrowed("Open Quicklink"),
             PaletteItemKind::Snippet(_) => {
-                #[cfg(windows)]
-                if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+                if let Some(app) = crate::platform::os::previous_foreground_app_name()
                     && !app.eq_ignore_ascii_case("Atlas")
                 {
                     return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
@@ -1243,8 +1216,7 @@ impl AtlasApp {
                 ClipboardDefaultAction::Copy => Cow::Borrowed("Copy to Clipboard"),
                 ClipboardDefaultAction::PastePlainText => Cow::Borrowed("Paste Plain Text"),
                 ClipboardDefaultAction::Paste => {
-                    #[cfg(windows)]
-                    if let Some(app) = crate::platform::win32::previous_foreground_app_name()
+                    if let Some(app) = crate::platform::os::previous_foreground_app_name()
                         && !app.eq_ignore_ascii_case("Atlas")
                     {
                         return Cow::Owned(format!("Paste to {}", truncate_chars(&app, 18)));
@@ -2466,14 +2438,12 @@ impl AtlasApp {
             PaletteItemKind::App(app) => {
                 self.frecency.record(&app.icon_key);
                 self.last_query_key.push('!');
-                #[cfg(windows)]
-                crate::platform::win32::open_path_or_app(&app.launch_target);
+                crate::platform::os::open_path_or_app(&app.launch_target);
                 self.hide(ctx);
             }
             PaletteItemKind::File(hit) => {
                 atlas_indexer::record_open(&hit.path);
-                #[cfg(windows)]
-                crate::platform::win32::open_path_or_app(&hit.path);
+                crate::platform::os::open_path_or_app(&hit.path);
                 self.hide(ctx);
             }
             PaletteItemKind::Clipboard(entry) => {
@@ -2504,15 +2474,13 @@ impl AtlasApp {
                 }
             }
             PaletteItemKind::Quicklink(ql) => {
-                #[cfg(windows)]
-                crate::platform::win32::open_path_or_app(&ql.target);
+                crate::platform::os::open_path_or_app(&ql.target);
                 self.hide(ctx);
             }
             PaletteItemKind::Snippet(sn) => {
                 ctx.copy_text(&sn.content);
                 self.hide(ctx);
-                #[cfg(windows)]
-                crate::platform::win32::paste_into_previous_window();
+                crate::platform::os::paste_into_previous_window();
             }
             PaletteItemKind::Command(cmd) => {
                 self.frecency.record(&format!("cmd:{:?}", cmd.id));
@@ -2535,8 +2503,7 @@ impl AtlasApp {
                                 ctx.copy_text(&entry.text);
                             }
                             self.hide(ctx);
-                            #[cfg(windows)]
-                            crate::platform::win32::paste_into_previous_window();
+                            crate::platform::os::paste_into_previous_window();
                             self.show_toast(
                                 format!("Pasted item {pos} of {total}"),
                                 Icon::Check,
@@ -2565,8 +2532,7 @@ impl AtlasApp {
                     BuiltinCommandId::QuitAtlas => ctx.close_window(),
                     _ => {
                         if let Some(sys) = cmd.system_action {
-                            #[cfg(windows)]
-                            crate::platform::win32::run_system_action(sys);
+                            crate::platform::os::run_system_action(sys);
                             if sys != SystemActionKind::EmptyRecycleBin {
                                 self.hide(ctx);
                             } else {
@@ -2633,8 +2599,7 @@ impl AtlasApp {
                 self.record_selected_calc();
                 ctx.copy_text(&t);
                 self.hide(ctx);
-                #[cfg(windows)]
-                crate::platform::win32::paste_into_previous_window();
+                crate::platform::os::paste_into_previous_window();
             }
             ActionEffect::RefreshCalcLive(tag) => match tag {
                 CalcLiveTag::Currency => {
@@ -2659,35 +2624,28 @@ impl AtlasApp {
                 self.show_toast("Cleared calculator history", Icon::Trash, ctx.time);
             }
             ActionEffect::CopyFile(p) => {
-                #[cfg(windows)]
-                let ok = crate::platform::win32::copy_file_to_clipboard(&p);
-                #[cfg(not(windows))]
-                let ok = false;
+                let ok = crate::platform::os::copy_file_to_clipboard(&p);
                 if ok {
                     self.show_toast("Copied File to Clipboard", Icon::Check, ctx.time);
                 }
             }
             ActionEffect::RevealInExplorer(p) => {
-                #[cfg(windows)]
-                crate::platform::win32::reveal_in_explorer(&p);
+                crate::platform::os::reveal_in_explorer(&p);
                 self.hide(ctx);
             }
             ActionEffect::OpenInTerminal(p) => {
-                #[cfg(windows)]
-                crate::platform::win32::open_in_terminal(&p);
+                crate::platform::os::open_in_terminal(&p);
                 self.hide(ctx);
             }
             ActionEffect::QuickLook | ActionEffect::TogglePreviewFullscreen => {
                 self.preview_fullscreen = !self.preview_fullscreen;
             }
             ActionEffect::OpenWith(p) => {
-                #[cfg(windows)]
-                crate::platform::win32::open_with_dialog(&p);
+                crate::platform::os::open_with_dialog(&p);
                 self.hide(ctx);
             }
             ActionEffect::ShowProperties(p) => {
-                #[cfg(windows)]
-                crate::platform::win32::show_file_properties(&p);
+                crate::platform::os::show_file_properties(&p);
                 self.hide(ctx);
             }
             ActionEffect::ToggleHiddenFiles => {
@@ -2726,10 +2684,7 @@ impl AtlasApp {
                 self.show_toast(format!("Saved Quicklink: {name}"), Icon::Star, ctx.time);
             }
             ActionEffect::DuplicateFile(p) => {
-                #[cfg(windows)]
-                let dup = crate::platform::win32::duplicate_file(&p);
-                #[cfg(not(windows))]
-                let dup: Option<String> = None;
+                let dup = crate::platform::os::duplicate_file(&p);
                 if dup.is_some() {
                     self.last_query_key.push('!');
                     self.show_toast("Duplicated File", Icon::Check, ctx.time);
@@ -2737,10 +2692,7 @@ impl AtlasApp {
             }
             ActionEffect::MoveToTrash(p) => {
                 self.stop_media(ctx);
-                #[cfg(windows)]
-                let ok = crate::platform::win32::move_to_recycle_bin(&p);
-                #[cfg(not(windows))]
-                let ok = false;
+                let ok = crate::platform::os::move_to_recycle_bin(&p);
                 if ok {
                     self.file_preview = None;
                     self.last_query_key.push('!');
@@ -2804,8 +2756,7 @@ impl AtlasApp {
                     if !keep_open {
                         self.hide(ctx);
                     }
-                    #[cfg(windows)]
-                    crate::platform::win32::paste_into_previous_window();
+                    crate::platform::os::paste_into_previous_window();
                     if keep_open {
                         self.show_toast(format!("Pasted {glyph}"), Icon::Check, ctx.time);
                     }
@@ -2879,8 +2830,7 @@ impl AtlasApp {
                 self.show_toast("Refreshing Link Preview", Icon::Link, ctx.time);
             }
             ActionEffect::OpenUrl(url) => {
-                #[cfg(windows)]
-                crate::platform::win32::open_path_or_app(&url);
+                crate::platform::os::open_path_or_app(&url);
                 self.hide(ctx);
             }
             ActionEffect::PasteClipboard(entry) => {
@@ -2892,8 +2842,7 @@ impl AtlasApp {
                     self.last_query_key.push('!');
                 }
                 self.hide(ctx);
-                #[cfg(windows)]
-                crate::platform::win32::paste_into_previous_window();
+                crate::platform::os::paste_into_previous_window();
             }
             ActionEffect::CopyClipboard(entry) => {
                 if !copy_entry_to_clipboard(&entry) {
@@ -2913,16 +2862,14 @@ impl AtlasApp {
                     self.clipboard.touch_copied(entry.id);
                     self.last_query_key.push('!');
                 }
-                #[cfg(windows)]
-                crate::platform::win32::paste_into_previous_window();
+                crate::platform::os::paste_into_previous_window();
                 self.show_toast("Pasted to active app", Icon::Check, ctx.time);
             }
             ActionEffect::PasteClipboardPlainText(text) => {
                 let plain = text.replace("\r\n", "\n").trim().to_string();
                 ctx.copy_text(&plain);
                 self.hide(ctx);
-                #[cfg(windows)]
-                crate::platform::win32::paste_into_previous_window();
+                crate::platform::os::paste_into_previous_window();
             }
             ActionEffect::RenameClipboard(id, current) => {
                 self.modal = Some(ClipboardModal::Rename {
@@ -2951,24 +2898,11 @@ impl AtlasApp {
                 self.show_toast("Saved as Snippet", Icon::Check, ctx.time);
             }
             ActionEffect::SaveImageAsFile(src, default_name) => {
-                #[cfg(windows)]
-                crate::platform::win32::save_file_as_dialog(src, default_name);
-                #[cfg(not(windows))]
-                let _ = (src, default_name);
+                crate::platform::os::save_file_as_dialog(src, default_name);
                 self.show_toast("Opened Save Dialog", Icon::Download, ctx.time);
             }
             ActionEffect::OcrImageToClipboard(img_path, cached_ocr) => {
-                let extracted = cached_ocr.or_else(|| {
-                    #[cfg(windows)]
-                    {
-                        crate::platform::win32::ocr_image_file(&img_path)
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = img_path;
-                        None
-                    }
-                });
+                let extracted = cached_ocr.or_else(|| crate::platform::os::ocr_image_file(&img_path));
                 if let Some(text) = extracted {
                     ctx.copy_text(&text);
                     self.show_toast("Copied text from image", Icon::Check, ctx.time);
@@ -3232,8 +3166,7 @@ impl AtlasApp {
                     self.hide(ctx);
                 }
                 FeedbackOutcome::Submit(url) => {
-                    #[cfg(windows)]
-                    crate::platform::win32::open_path_or_app(&url);
+                    crate::platform::os::open_path_or_app(&url);
                     self.feedback_state.clear_draft(&self.data_dir);
                     let back = self.feedback_return_mode;
                     self.switch_mode(back, ctx);
@@ -4215,30 +4148,25 @@ impl AtlasApp {
     }
 
     fn sync_settings_app_icons(&mut self, ctx: &mut Context, apps: &[AppEntry]) {
-        #[cfg(windows)]
-        {
-            let mut uploaded = 0usize;
-            for app in apps {
-                if self.gpu_icons.contains_key(&app.icon_key) {
-                    continue;
-                }
-                if let Some(px) = self.shell_icons.get_or_request_app(
-                    &app.icon_key,
-                    &app.launch_target,
-                    app.file_path.as_deref(),
-                ) {
-                    let id = ctx.add_image(px.width, px.height, px.rgba);
-                    self.gpu_icons.insert(app.icon_key.clone(), id);
-                    uploaded += 1;
-                    if uploaded >= 16 {
-                        ctx.request_repaint();
-                        break;
-                    }
+        let mut uploaded = 0usize;
+        for app in apps {
+            if self.gpu_icons.contains_key(&app.icon_key) {
+                continue;
+            }
+            if let Some(px) = self.shell_icons.get_or_request_app(
+                &app.icon_key,
+                &app.launch_target,
+                app.file_path.as_deref(),
+            ) {
+                let id = ctx.add_image(px.width, px.height, px.rgba);
+                self.gpu_icons.insert(app.icon_key.clone(), id);
+                uploaded += 1;
+                if uploaded >= 16 {
+                    ctx.request_repaint();
+                    break;
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = (ctx, apps);
     }
 
     fn apply_settings_action(&mut self, act: SettingsAction, ctx: &mut Context) {
@@ -4257,21 +4185,13 @@ impl AtlasApp {
                 if chrome_changed {
                     self.pending_chrome_sync = true;
                 }
-                #[cfg(windows)]
                 if hotkey_changed {
-                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
-                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
+                    crate::platform::os::update_global_hotkey(&self.settings.hotkey);
+                    crate::platform::os::update_command_hotkeys(&self.settings.hotkeys);
                 }
-                #[cfg(not(windows))]
-                let _ = hotkey_changed;
-                #[cfg(windows)]
                 if launch_login_changed {
-                    crate::platform::win32::set_launch_at_login(
-                        self.settings.launch_at_login,
-                    );
+                    crate::platform::os::set_launch_at_login(self.settings.launch_at_login);
                 }
-                #[cfg(not(windows))]
-                let _ = launch_login_changed;
                 if clipboard_changed {
                     self.clipboard.set_enabled(self.settings.enabled_clipboard);
                     self.clipboard
@@ -4374,14 +4294,9 @@ impl AtlasApp {
                     .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
                 self.clipboard
                     .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
-                #[cfg(windows)]
-                {
-                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
-                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
-                    crate::platform::win32::set_launch_at_login(
-                        self.settings.launch_at_login,
-                    );
-                }
+                crate::platform::os::update_global_hotkey(&self.settings.hotkey);
+                crate::platform::os::update_command_hotkeys(&self.settings.hotkeys);
+                crate::platform::os::set_launch_at_login(self.settings.launch_at_login);
                 self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
                 self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
                 self.emoji_state.dirty = true;
@@ -4403,12 +4318,9 @@ impl AtlasApp {
                     .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
                 self.clipboard
                     .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
-                #[cfg(windows)]
-                {
-                    crate::platform::win32::update_global_hotkey(&self.settings.hotkey);
-                    crate::platform::win32::update_command_hotkeys(&self.settings.hotkeys);
-                    crate::platform::win32::set_launch_at_login(self.settings.launch_at_login);
-                }
+                crate::platform::os::update_global_hotkey(&self.settings.hotkey);
+                crate::platform::os::update_command_hotkeys(&self.settings.hotkeys);
+                crate::platform::os::set_launch_at_login(self.settings.launch_at_login);
                 self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
                 self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
                 self.emoji_state.dirty = true;
@@ -4428,8 +4340,7 @@ impl AtlasApp {
 
     /// Handles global launcher toggle OR direct per-command / per-app global hotkeys.
     fn handle_global_hotkey_trigger(&mut self, ctx: &mut Context) {
-        #[cfg(windows)]
-        if let Some(target) = crate::platform::win32::take_pending_hotkey_target() {
+        if let Some(target) = crate::platform::os::take_pending_hotkey_target() {
             if let Some(cmd_name) = target.strip_prefix("cmd:") {
                 match cmd_name {
                     "ClipboardHistory" => {
@@ -4469,7 +4380,7 @@ impl AtlasApp {
                             } else if !copy_entry_to_clipboard(&entry) {
                                 ctx.copy_text(&entry.text);
                             }
-                            crate::platform::win32::paste_into_previous_window();
+                            crate::platform::os::paste_into_previous_window();
                         }
                     }
                     "ResetPasteSequence" => {
@@ -4478,12 +4389,12 @@ impl AtlasApp {
                     }
                     "ToggleCompactMode" => self.toggle_compact_mode(ctx),
                     "ToggleAppearance" => self.toggle_appearance(ctx),
-                    "LockScreen" => crate::platform::win32::run_system_action(SystemActionKind::LockScreen),
+                    "LockScreen" => crate::platform::os::run_system_action(SystemActionKind::LockScreen),
                     "EmptyRecycleBin" => {
-                        crate::platform::win32::run_system_action(SystemActionKind::EmptyRecycleBin)
+                        crate::platform::os::run_system_action(SystemActionKind::EmptyRecycleBin)
                     }
                     "WindowsSettings" => {
-                        crate::platform::win32::run_system_action(SystemActionKind::WindowsSettings)
+                        crate::platform::os::run_system_action(SystemActionKind::WindowsSettings)
                     }
                     _ => {}
                 }
@@ -4498,7 +4409,7 @@ impl AtlasApp {
                 .cloned();
             if let Some(app) = maybe_app {
                 let toggle = self.settings.app_hotkey_action == AppHotkeyAction::ToggleVisibility;
-                crate::platform::win32::open_or_toggle_app(
+                crate::platform::os::open_or_toggle_app(
                     &app.launch_target,
                     app.file_path.as_deref(),
                     toggle,
@@ -4929,31 +4840,26 @@ impl App for AtlasApp {
     }
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
-        #[cfg(windows)]
-        {
-            let squircle = self.settings.corner_style == CornerStyle::Squircle;
-            crate::platform::win32::apply_window_chrome(window, self.settings.dark, squircle);
-            crate::platform::win32::position_on_cursor_monitor(window, PANEL_HEIGHT);
-        }
-        #[cfg(not(windows))]
-        let _ = window;
+        let squircle = self.settings.corner_style == CornerStyle::Squircle;
+        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle);
+        crate::platform::os::position_on_cursor_monitor(window, PANEL_HEIGHT);
     }
 
     fn window_shown(&mut self, window: &rust_glass::winit::window::Window) {
-        #[cfg(windows)]
-        {
-            let squircle = self.settings.corner_style == CornerStyle::Squircle;
-            let anchor_h = match self.mode {
-                PaletteMode::Settings => SETTINGS_HEIGHT,
-                PaletteMode::SendFeedback => FEEDBACK_HEIGHT,
-                _ => PANEL_HEIGHT,
-            };
-            crate::platform::win32::apply_window_chrome(window, self.settings.dark, squircle);
-            crate::platform::win32::position_on_cursor_monitor(window, anchor_h);
-            crate::platform::win32::force_foreground_focus(window);
-        }
-        #[cfg(not(windows))]
-        let _ = window;
+        let squircle = self.settings.corner_style == CornerStyle::Squircle;
+        let anchor_h = match self.mode {
+            PaletteMode::Settings => SETTINGS_HEIGHT,
+            PaletteMode::SendFeedback => FEEDBACK_HEIGHT,
+            _ => PANEL_HEIGHT,
+        };
+        crate::platform::os::show_window(window);
+        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle);
+        crate::platform::os::position_on_cursor_monitor(window, anchor_h);
+        crate::platform::os::force_foreground_focus(window);
+    }
+
+    fn window_hidden(&mut self, window: &rust_glass::winit::window::Window) {
+        crate::platform::os::hide_window(window);
     }
 
     fn on_wake(&mut self, ctx: &mut Context) {
@@ -5089,7 +4995,6 @@ impl App for AtlasApp {
                 &apps_snap,
                 &self.commands,
                 &self.gpu_icons,
-                #[cfg(windows)]
                 &self.emoji_raster,
                 &mut self.gpu_emojis,
                 self.frecency.is_empty(),
@@ -5127,8 +5032,7 @@ impl App for AtlasApp {
                     self.hide(ctx);
                 }
                 FeedbackOutcome::Submit(url) => {
-                    #[cfg(windows)]
-                    crate::platform::win32::open_path_or_app(&url);
+                    crate::platform::os::open_path_or_app(&url);
                     self.feedback_state.clear_draft(&self.data_dir);
                     let back = self.feedback_return_mode;
                     self.switch_mode(back, ctx);
@@ -5147,7 +5051,6 @@ impl App for AtlasApp {
                 &mut self.emoji_state,
                 &self.emoji_store,
                 tone,
-                #[cfg(windows)]
                 &self.emoji_raster,
                 &mut self.gpu_emojis,
                 tokens,
@@ -5192,7 +5095,6 @@ impl App for AtlasApp {
                 &mut self.emoji_state,
                 &self.emoji_store,
                 tone,
-                #[cfg(windows)]
                 &self.emoji_raster,
                 &mut self.gpu_emojis,
                 &self.emoji_skeleton_imgs,
@@ -7316,7 +7218,6 @@ impl App for AtlasApp {
                 ctx,
                 &mut self.emoji_state,
                 &self.emoji_store,
-                #[cfg(windows)]
                 &self.emoji_raster,
                 &mut self.gpu_emojis,
                 tokens,

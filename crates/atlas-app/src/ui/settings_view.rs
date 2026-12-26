@@ -15,8 +15,7 @@ use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::Waker;
 
-#[cfg(windows)]
-use crate::platform::emoji_render::EmojiRasterCache;
+use crate::platform::emoji::EmojiRasterCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
 use crate::services::commands::BuiltinCommand;
 use crate::services::emoji::SkinTone;
@@ -382,14 +381,12 @@ impl SettingsUiState {
             feedback: HotkeyFeedback::Idle,
             opened_at: Instant::now(),
         });
-        #[cfg(windows)]
-        crate::platform::win32::set_hotkey_recording(true);
+        crate::platform::os::set_hotkey_recording(true);
     }
 
     pub fn close_hotkey_recorder(&mut self) {
         self.hotkey_recorder = None;
-        #[cfg(windows)]
-        crate::platform::win32::set_hotkey_recording(false);
+        crate::platform::os::set_hotkey_recording(false);
     }
 
     pub fn select_tab(&mut self, next: SettingsTab, anchor: Option<&'static str>) {
@@ -811,7 +808,7 @@ pub fn draw_settings_window(
     apps: &[AppEntry],
     commands: &[BuiltinCommand],
     gpu_icons: &HashMap<String, ImageId>,
-    #[cfg(windows)] emoji_raster: &EmojiRasterCache,
+    emoji_raster: &EmojiRasterCache,
     gpu_emojis: &mut HashMap<String, ImageId>,
     frecency_empty: bool,
     calc_rates_status: &str,
@@ -2346,7 +2343,6 @@ pub fn draw_settings_window(
                     settings.emoji_skin_tone = i as u8;
                     action = SettingsAction::simple_changed();
                 }
-                #[cfg(windows)]
                 let img_id = {
                     let key = EmojiRasterCache::cache_key(hand, false);
                     if let Some(&id) = gpu_emojis.get(&key) {
@@ -2358,11 +2354,6 @@ pub fn draw_settings_window(
                     } else {
                         None
                     }
-                };
-                #[cfg(not(windows))]
-                let img_id: Option<ImageId> = {
-                    let _ = (hand, &gpu_emojis);
-                    None
                 };
                 let mut p = ctx.painter(detail_layer, body_rect);
                 p.fill(br, Corner::Radius(8.0), if active { tokens.selection() } else if resp.hovered { tokens.row_hover() } else { tokens.card_fill() });
@@ -2525,22 +2516,19 @@ pub fn draw_settings_window(
             let ef1 = mark_anchor("backup_export", y, ui_state);
             draw_row_title_sub(ctx, detail_layer, body_rect, er1, "Export Backup", Some("The ticked items, as one .atlas.json file."), ef1, tokens);
             if draw_pill_button(ctx, detail_layer, body_rect, rect(er1.max.x - 102.0, er1.center().y - 13.0, 88.0, 26.0), "bk_exp_btn", "Export...", false, ui_state.backup_sel.any(), interactive, tokens) {
-                #[cfg(windows)]
-                {
-                    let flag = ui_state.dialog_open.clone();
-                    let sink = ui_state.pending_dialog_results.clone();
-                    let waker_ref = waker_slot.clone();
-                    flag.store(true, Ordering::Release);
-                    crate::platform::win32::pick_json_save_dialog("Atlas-Backup.atlas.json".into(), move |picked| {
-                        if let Some(p) = picked {
-                            sink.lock().unwrap().push(PendingDialogResult::ExportBackup(PathBuf::from(p)));
-                        }
-                        flag.store(false, Ordering::Release);
-                        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
-                            w.wake();
-                        }
-                    });
-                }
+                let flag = ui_state.dialog_open.clone();
+                let sink = ui_state.pending_dialog_results.clone();
+                let waker_ref = waker_slot.clone();
+                flag.store(true, Ordering::Release);
+                crate::platform::os::pick_json_save_dialog("Atlas-Backup.atlas.json".into(), move |picked| {
+                    if let Some(p) = picked {
+                        sink.lock().unwrap().push(PendingDialogResult::ExportBackup(PathBuf::from(p)));
+                    }
+                    flag.store(false, Ordering::Release);
+                    if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                        w.wake();
+                    }
+                });
             }
             y += 56.0;
             draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
@@ -2614,22 +2602,19 @@ pub fn draw_settings_window(
             draw_card_bg(ctx, detail_layer, body_rect, imp_r, tokens);
             draw_row_title_sub(ctx, detail_layer, body_rect, imp_r, "Backup File", Some("An .atlas.json file exported from Atlas."), imf, tokens);
             if draw_pill_button(ctx, detail_layer, body_rect, rect(imp_r.max.x - 102.0, imp_r.center().y - 13.0, 88.0, 26.0), "bk_imp_btn", "Choose...", false, true, interactive, tokens) {
-                #[cfg(windows)]
-                {
-                    let flag = ui_state.dialog_open.clone();
-                    let sink = ui_state.pending_dialog_results.clone();
-                    let waker_ref = waker_slot.clone();
-                    flag.store(true, Ordering::Release);
-                    crate::platform::win32::pick_json_open_dialog(move |picked| {
-                        if let Some(p) = picked {
-                            sink.lock().unwrap().push(PendingDialogResult::ImportBackup(PathBuf::from(p)));
-                        }
-                        flag.store(false, Ordering::Release);
-                        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
-                            w.wake();
-                        }
-                    });
-                }
+                let flag = ui_state.dialog_open.clone();
+                let sink = ui_state.pending_dialog_results.clone();
+                let waker_ref = waker_slot.clone();
+                flag.store(true, Ordering::Release);
+                crate::platform::os::pick_json_open_dialog(move |picked| {
+                    if let Some(p) = picked {
+                        sink.lock().unwrap().push(PendingDialogResult::ImportBackup(PathBuf::from(p)));
+                    }
+                    flag.store(false, Ordering::Release);
+                    if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                        w.wake();
+                    }
+                });
             }
             y = imp_r.max.y + 18.0;
 
@@ -2642,8 +2627,7 @@ pub fn draw_settings_window(
             let sff = mark_anchor("settings_file", y, ui_state);
             draw_row_title_sub(ctx, detail_layer, body_rect, sf1, "Local Settings JSON", Some(&truncate_str(&sf_disp, 58)), sff, tokens);
             if draw_pill_button(ctx, detail_layer, body_rect, rect(sf1.max.x - 154.0, sf1.center().y - 13.0, 140.0, 26.0), "sf_reveal_btn", "Show in File Explorer", false, true, interactive, tokens) {
-                #[cfg(windows)]
-                crate::platform::win32::reveal_in_explorer(&sf_disp);
+                crate::platform::os::reveal_in_explorer(&sf_disp);
             }
             y += 56.0;
             draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
@@ -2741,8 +2725,7 @@ pub fn draw_settings_window(
                     if *target == "feedback" {
                         action = SettingsAction::OpenFeedback;
                     } else {
-                        #[cfg(windows)]
-                        crate::platform::win32::open_path_or_app(target);
+                        crate::platform::os::open_path_or_app(target);
                     }
                 }
                 let tl = ctx.text.layout(title, &TextStyle::new(13.0).weight(Weight::Medium));
@@ -3512,24 +3495,19 @@ fn spawn_folder_picker(
     waker_slot: &Arc<Mutex<Option<Waker>>>,
     make_res: fn(String) -> PendingDialogResult,
 ) {
-    #[cfg(windows)]
-    {
-        let flag = ui_state.dialog_open.clone();
-        let sink = ui_state.pending_dialog_results.clone();
-        let waker_ref = waker_slot.clone();
-        flag.store(true, Ordering::Release);
-        crate::platform::win32::pick_folder_dialog(move |picked| {
-            if let Some(p) = picked {
-                sink.lock().unwrap().push(make_res(p));
-            }
-            flag.store(false, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
-                w.wake();
-            }
-        });
-    }
-    #[cfg(not(windows))]
-    let _ = (ui_state, waker_slot, make_res);
+    let flag = ui_state.dialog_open.clone();
+    let sink = ui_state.pending_dialog_results.clone();
+    let waker_ref = waker_slot.clone();
+    flag.store(true, Ordering::Release);
+    crate::platform::os::pick_folder_dialog(move |picked| {
+        if let Some(p) = picked {
+            sink.lock().unwrap().push(make_res(p));
+        }
+        flag.store(false, Ordering::Release);
+        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            w.wake();
+        }
+    });
 }
 
 fn toggle_set(set: &mut HashSet<String>, key: &str) {

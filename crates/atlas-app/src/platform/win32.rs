@@ -1386,3 +1386,9 @@ pub fn duplicate_file(path: &str) -> Option<String> {
     }
     None
 }
+
+/// No-op on Windows (`winit::Window::set_visible(false)` hides the HWND directly).
+pub fn hide_window(_window: &Window) {}
+
+/// No-op on Windows (`winit::Window::set_visible(true)` shows the HWND directly).
+pub fn show_window(_window: &Window) {}

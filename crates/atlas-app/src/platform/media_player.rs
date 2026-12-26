@@ -1,4 +1,4 @@
-//! In-preview Video & Audio playback engine powered by `ffmpeg`/`ffprobe` + `rodio` (WASAPI).
+//! In-preview Video & Audio playback engine powered by `ffmpeg`/`ffprobe` + `rodio` (WASAPI / ALSA / PipeWire).
 //! Supports Play/Pause, live Seek, Volume/Mute, and Playback Speed (0.5x..2.0x) with clean teardown.
 
 use std::io::Read;
@@ -274,6 +274,7 @@ fn probe_media(path: &str) -> Option<MediaMeta> {
         "format=duration:stream=width,height",
         "-of",
         "default=noprint_wrappers=1",
+        "-i",
         path,
     ])
     .stdout(Stdio::piped())
@@ -327,6 +328,9 @@ fn run_video_stream(
     waker_ref: Arc<Mutex<Option<Waker>>>,
     dur: f64,
 ) {
+    if gen_ref.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-v",
@@ -350,14 +354,34 @@ fn run_video_stream(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let Ok(mut child) = cmd.spawn() else {
-        playing_ref.store(false, Ordering::Release);
+        if gen_ref.load(Ordering::Acquire) == epoch {
+            playing_ref.store(false, Ordering::Release);
+            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                w.wake();
+            }
+        }
         return;
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
+        if gen_ref.load(Ordering::Acquire) == epoch {
+            playing_ref.store(false, Ordering::Release);
+            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                w.wake();
+            }
+        }
         return;
     };
-    kids_ref.lock().unwrap().push(child);
+    {
+        let mut kids = kids_ref.lock().unwrap();
+        if gen_ref.load(Ordering::Acquire) != epoch {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        kids.push(child);
+    }
 
     let frame_bytes = (width * height * 4) as usize;
     let mut buf = vec![0u8; frame_bytes];
@@ -424,12 +448,28 @@ fn run_audio_stream(
     drive_clock: bool,
     dur: f64,
 ) {
+    let stop_clock_if_current = || {
+        if drive_clock && gen_ref.load(Ordering::Acquire) == epoch {
+            playing_ref.store(false, Ordering::Release);
+            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                w.wake();
+            }
+        }
+    };
+    if gen_ref.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let Ok((_stream, handle)) = OutputStream::try_default() else {
+        stop_clock_if_current();
         return;
     };
     let Ok(sink) = Sink::try_new(&handle) else {
+        stop_clock_if_current();
         return;
     };
+    if gen_ref.load(Ordering::Acquire) != epoch {
+        return;
+    }
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -456,13 +496,24 @@ fn run_audio_stream(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let Ok(mut child) = cmd.spawn() else {
+        stop_clock_if_current();
         return;
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
+        stop_clock_if_current();
         return;
     };
-    kids_ref.lock().unwrap().push(child);
+    {
+        let mut kids = kids_ref.lock().unwrap();
+        if gen_ref.load(Ordering::Acquire) != epoch {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        kids.push(child);
+    }
 
     // ~100ms chunks of stereo s16le PCM
     let chunk_bytes = (AUDIO_RATE as usize / 10) * AUDIO_CHANNELS as usize * 2;

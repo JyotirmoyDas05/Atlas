@@ -222,6 +222,8 @@ pub enum HostCommand {
     Show,
     /// Resize the window to logical points `(width, height)`.
     Resize(f32, f32),
+    /// Begin an interactive compositor window drag on the current pointer press.
+    Drag,
 }
 
 /// Wakes the window from another thread, for example when a download
@@ -1282,6 +1284,10 @@ impl Context {
     /// Resizes the window to logical points `(width, height)`.
     pub fn resize_window(&mut self, w: f32, h: f32) {
         self.host_commands.push(HostCommand::Resize(w, h));
+    }
+    /// Starts an interactive window drag (used on Wayland / frameless windows).
+    pub fn drag_window(&mut self) {
+        self.host_commands.push(HostCommand::Drag);
     }
     /// Closes the window and exits the event loop.
     pub fn close_window(&mut self) {
