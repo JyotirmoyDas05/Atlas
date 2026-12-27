@@ -1,6 +1,7 @@
 //! Popups and tooltips. A popup grows out of the control that opened it.
 
 use crate::animation::{POINTS, Spring, SpringRect, Tuning};
+use crate::color::Color;
 use crate::context::{Context, Id, Order, Response, Sense};
 use crate::geometry::{Rect, Vec2, lerp, smoothstep, vec2};
 use crate::input::Key;
@@ -88,7 +89,15 @@ pub fn popup(ctx: &mut Context, id: Id, anchor: Rect, width: f32, f: impl FnOnce
     let presence = popup_presence(t);
     let mut g = Glass::new(shape, corner, m).presence(presence);
     let a = ctx.prepare_glass(key, &mut g, false);
-    ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+    if ctx.theme.reduce_transparency {
+        let bg = if ctx.theme.dark { Color::hex(0x202025) } else { Color::hex(0xFFFFFF) };
+        let rim = if ctx.theme.dark { Color::white(0.14) } else { Color::black(0.14) };
+        let mut p = ctx.painter(layer, Rect::EVERYTHING);
+        p.fill(shape, corner, bg.fade(presence));
+        p.stroke(shape, corner, 1.0, rim.fade(presence));
+    } else {
+        ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+    }
 
     // Content is laid out at full size and revealed as the bubble opens.
     let show = smoothstep(0.30, 0.85, t);
@@ -107,15 +116,17 @@ pub fn popup(ctx: &mut Context, id: Id, anchor: Rect, width: f32, f: impl FnOnce
         f(&mut ui);
         used = vec2(width, ui.used().height() + 16.0);
     }
-    // The content comes into focus as the bubble opens. The blur fades with
-    // the bubble, so it never outlasts it.
-    let blur = BLUR_WHILE_FORMING * (1.0 - smoothstep(0.30, 0.95, t));
-    let inside = if ctx.theme.windows_rounded {
-        Corner::Circular((radius - 1.0).max(0.0))
-    } else {
-        Corner::Radius((radius - 1.0).max(0.0))
-    };
-    forming_blur(&mut ctx.painter(layer, Rect::EVERYTHING), shape.shrink(1.0), inside, blur, presence);
+    if !ctx.theme.reduce_transparency {
+        // The content comes into focus as the bubble opens. The blur fades with
+        // the bubble, so it never outlasts it.
+        let blur = BLUR_WHILE_FORMING * (1.0 - smoothstep(0.30, 0.95, t));
+        let inside = if ctx.theme.windows_rounded {
+            Corner::Circular((radius - 1.0).max(0.0))
+        } else {
+            Corner::Radius((radius - 1.0).max(0.0))
+        };
+        forming_blur(&mut ctx.painter(layer, Rect::EVERYTHING), shape.shrink(1.0), inside, blur, presence);
+    }
     if (used - s.size).length() > 0.5 {
         s.size = used;
         ctx.request_repaint();

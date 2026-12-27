@@ -1023,10 +1023,6 @@ pub fn draw_skin_tone_overlay(
         return EmojiSubViewOutcome::Closed;
     }
 
-    let mut g = Glass::new(card_r, Corner::Radius(12.0), tokens.floating_glass());
-    g.darkness = if dark { 1.0 } else { 0.0 };
-    ctx.prepare_glass(Id::new("glass_skin_tone"), &mut g, false);
-
     let title_l = ctx.text.layout(
         &format!("Skin Tone — {}", item.name),
         &TextStyle::new(13.0).weight(Weight::Semibold),
@@ -1066,11 +1062,17 @@ pub fn draw_skin_tone_overlay(
     {
         let mut p = ctx.painter(pop_layer, screen);
         p.fill(screen, Corner::Radius(0.0), Color::black(0.32));
-        p.glass(&g);
+        p.shadow(card_r.translate(vec2(0.0, 6.0)), Corner::Radius(12.0), 20.0, Color::black(0.36));
         p.fill(
             card_r,
             Corner::Radius(12.0),
-            if dark { Color::rgba(0.11, 0.12, 0.13, 0.94) } else { Color::white(0.95) },
+            if tokens.is_opaque() {
+                tokens.elevated_surface()
+            } else if dark {
+                Color::rgba(0.11, 0.12, 0.13, 0.94)
+            } else {
+                Color::white(0.95)
+            },
         );
         p.stroke(card_r, Corner::Radius(12.0), 1.0, tokens.border());
         p.text(vec2(card_r.min.x + 16.0, card_r.min.y + 14.0), &title_l, tokens.text_primary());

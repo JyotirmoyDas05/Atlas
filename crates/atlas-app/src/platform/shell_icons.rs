@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use crate::sync::MutexExt;
 
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
@@ -434,8 +435,8 @@ impl ShellIconCache {
                         (key, px)
                     }
                 };
-                map_w.lock().unwrap().insert(key.clone(), px);
-                pending_w.lock().unwrap().remove(&key);
+                map_w.lock_ok().insert(key.clone(), px);
+                pending_w.lock_ok().remove(&key);
                 wake();
             }
             CoUninitialize();
@@ -468,10 +469,10 @@ impl ShellIconCache {
         launch_target: &str,
         file_path: Option<&str>,
     ) -> Option<IconPixels> {
-        if let Some(cached) = self.map.lock().unwrap().get(key) {
+        if let Some(cached) = self.map.lock_ok().get(key) {
             return cached.clone();
         }
-        if self.pending.lock().unwrap().insert(key.to_string()) {
+        if self.pending.lock_ok().insert(key.to_string()) {
             let _ = self.tx.send(IconRequest::App {
                 key: key.to_string(),
                 launch_target: launch_target.to_string(),
@@ -483,10 +484,10 @@ impl ShellIconCache {
 
     pub fn get_or_request_file(&self, path: &str, is_dir: bool) -> Option<IconPixels> {
         let key = Self::key_for_file(path, is_dir);
-        if let Some(cached) = self.map.lock().unwrap().get(&key) {
+        if let Some(cached) = self.map.lock_ok().get(&key) {
             return cached.clone();
         }
-        if self.pending.lock().unwrap().insert(key.clone()) {
+        if self.pending.lock_ok().insert(key.clone()) {
             let _ = self.tx.send(IconRequest::File {
                 key,
                 path: path.to_string(),

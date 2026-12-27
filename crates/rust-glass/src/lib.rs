@@ -69,6 +69,7 @@ pub use theme::{Surface, Theme};
 pub use ui::{Ui, Widget};
 /// The windowing library rust-glass runs on, for [`App::window_created`].
 pub use winit;
+pub use zeno;
 
 /// Everything an app usually needs: `use rust_glass::prelude::*;`
 pub mod prelude {

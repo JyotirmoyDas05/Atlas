@@ -2,7 +2,7 @@
 //! Each icon combines a rich gradient origin layer, a translucent frosted-glass front layer,
 //! and a top-fading specular rim highlight so built-in commands match native OS app icon weight.
 
-use zeno::{Cap, Fill, Join, Mask, Stroke, Transform};
+use rust_glass::zeno::{Cap, Fill, Join, Mask, Stroke, Transform};
 
 use crate::services::commands::BuiltinCommandId;
 
@@ -618,7 +618,7 @@ pub fn render_brand_asset(asset: BrandAsset, size: u32) -> Option<(u32, u32, Vec
     let tf = resvg::tiny_skia::Transform::from_scale(sx, sy);
     resvg::render(&tree, tf, &mut pixmap.as_mut());
     let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a > 0 && a < 255 {
             px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;

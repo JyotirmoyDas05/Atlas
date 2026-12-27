@@ -136,7 +136,7 @@ fn rasterize_svg(data: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u
     let tf = resvg::tiny_skia::Transform::from_scale(pw as f32 / sw, ph as f32 / sh);
     resvg::render(&tree, tf, &mut pixmap.as_mut());
     let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a > 0 && a < 255 {
             px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;

@@ -14,6 +14,13 @@ pub enum CornerStyle {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeStyle {
+    #[default]
+    Glass,
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchSensitivity {
     Low,
     #[default]
@@ -133,6 +140,10 @@ fn default_seq_timeout() -> Option<u64> {
     Some(60)
 }
 
+fn default_clipboard_retention() -> Option<u32> {
+    Some(30)
+}
+
 fn default_clipboard_excluded() -> Vec<String> {
     vec![
         "1Password".into(),
@@ -146,6 +157,7 @@ fn default_clipboard_excluded() -> Vec<String> {
 pub struct AtlasSettings {
     // Appearance & Window
     pub dark: bool,
+    pub theme_style: ThemeStyle,
     pub corner_style: CornerStyle,
     pub compact_mode: bool,
     pub dismiss_on_blur: bool,
@@ -215,7 +227,8 @@ pub struct AtlasSettings {
     pub snippets: Vec<SnippetEntry>,
 
     // Clipboard History
-    /// Optional retention window in days for unpinned clipboard items (`None` = unlimited).
+    /// Optional retention window in days for unpinned clipboard items (default 30 days; `None` = unlimited).
+    #[serde(default = "default_clipboard_retention")]
     pub clipboard_retention_days: Option<u32>,
     /// Automatically extract searchable text from copied images via native Windows OCR.
     pub clipboard_ocr_enabled: bool,
@@ -254,6 +267,7 @@ impl Default for AtlasSettings {
     fn default() -> Self {
         Self {
             dark: true,
+            theme_style: ThemeStyle::Glass,
             corner_style: CornerStyle::Squircle,
             compact_mode: false,
             dismiss_on_blur: true,
@@ -288,7 +302,7 @@ impl Default for AtlasSettings {
             excluded_paths: Vec::new(),
             quicklinks: Vec::new(),
             snippets: Vec::new(),
-            clipboard_retention_days: None,
+            clipboard_retention_days: default_clipboard_retention(),
             clipboard_ocr_enabled: true,
             clipboard_default_action: ClipboardDefaultAction::Paste,
             clipboard_prefer_plain_text: false,

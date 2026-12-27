@@ -110,6 +110,8 @@ pub trait App {
     fn window_shown(&mut self, _window: &winit::window::Window) {}
     /// Called whenever the window is hidden via [`Context::hide_window`].
     fn window_hidden(&mut self, _window: &winit::window::Window) {}
+    /// Called whenever the window surface is resized or reconfigured.
+    fn window_resized(&mut self, _window: &winit::window::Window) {}
     /// Called when [`Waker::wake`] fires from another thread, even while the
     /// window is hidden (when Windows will not deliver `RedrawRequested`).
     fn on_wake(&mut self, _ctx: &mut Context) {}
@@ -703,6 +705,7 @@ impl<A: App> Host<A> {
             if let Some(dc) = &live.dcomp {
                 dc.commit();
             }
+            self.app.window_resized(&live.window);
         }
         let now = Instant::now();
         let mut interval = 0.0;

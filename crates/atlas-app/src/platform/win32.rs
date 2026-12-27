@@ -382,7 +382,7 @@ pub fn hwnd_from_window(window: &Window) -> Option<HWND> {
 
 /// Configures live acrylic backdrop + window shape (native rounded or squircle region),
 /// dark/light immersive theme, and hides the palette from Taskbar & Alt+Tab.
-pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool) {
+pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: bool) {
     let Some(hwnd) = hwnd_from_window(window) else {
         return;
     };
@@ -417,6 +417,7 @@ pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool) {
 
         // squircle: Windows.UI.Composition HostBackdropBrush + GaussianBlur + D2D squircle clip.
         // rounded: native DWM acrylic + round corners + shadow.
+        // opaque: disable all behind-window blur/backdrop effects.
         let corner: DWM_WINDOW_CORNER_PREFERENCE =
             if squircle { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
         let _ = DwmSetWindowAttribute(
@@ -425,22 +426,25 @@ pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool) {
             &corner as *const _ as *const _,
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
-        let backdrop: DWM_SYSTEMBACKDROP_TYPE =
-            if squircle { DWMSBT_NONE } else { DWMSBT_TRANSIENTWINDOW };
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = if squircle || opaque {
+            DWMSBT_NONE
+        } else {
+            DWMSBT_TRANSIENTWINDOW
+        };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop as *const _ as *const _,
             std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
-        let use_host_backdrop = BOOL::from(squircle);
+        let use_host_backdrop = BOOL::from(squircle && !opaque);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_HOSTBACKDROPBRUSH,
             &use_host_backdrop as *const _ as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
-        if squircle {
+        if squircle && !opaque {
             let radius_px = WINDOW_RADIUS * window.scale_factor() as f32;
             SQUIRCLE_RADIUS_PX.store(radius_px.to_bits(), Ordering::Relaxed);
             SQUIRCLE_ON.store(true, Ordering::Relaxed);

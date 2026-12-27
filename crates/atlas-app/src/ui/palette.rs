@@ -41,12 +41,14 @@ use crate::services::file_search::{
 use crate::services::frecency::FrecencyStore;
 use crate::services::settings::{
     AppHotkeyAction, AtlasSettings, ClipboardDefaultAction, CornerStyle, EmojiPrimaryAction,
-    QuicklinkEntry, SnippetEntry,
+    QuicklinkEntry, SnippetEntry, ThemeStyle,
 };
+use crate::sync::MutexExt;
 use crate::theme::{
-    BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LIST_INSET_X,
-    MENU_BUTTON_SIZE, MENU_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PaletteTokens, ROW_HEIGHT,
-    SECTION_HEADER_HEIGHT, WINDOW_RADIUS,
+    BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LINUX_ROUNDED_RADIUS,
+    LIST_INSET_X, MENU_BUTTON_SIZE, MENU_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PaletteTokens,
+    ROW_HEIGHT, SECTION_HEADER_HEIGHT, SF_PRO_BOLD, SF_PRO_MEDIUM, SF_PRO_REGULAR, SF_PRO_SEMIBOLD,
+    WINDOW_RADIUS,
 };
 use crate::ui::emoji_picker::{
     EmojiPickerState, EmojiSubViewOutcome, GridInteraction, draw_edit_keywords_view,
@@ -61,11 +63,6 @@ use crate::ui::settings_view::{
     SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsAction, SettingsTab, SettingsUiState,
     draw_settings_window, handle_settings_keyboard,
 };
-
-const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Regular.otf");
-const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
-const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Semibold.otf");
-const SF_PRO_BOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Bold.otf");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteMode {
@@ -187,6 +184,7 @@ enum ActionEffect {
     OpenSettingsTab(SettingsTab),
     ToggleCompactMode,
     ToggleTheme,
+    ToggleThemeStyle,
     ToggleCornerStyle,
     Quit,
 }
@@ -238,7 +236,7 @@ pub struct AtlasApp {
     disarm_pointer: Option<Vec2>,
 
     // Shared background state
-    apps: Arc<Mutex<Vec<AppEntry>>>,
+    apps: Arc<Mutex<Arc<[AppEntry]>>>,
     commands: Vec<BuiltinCommand>,
     clipboard: ClipboardStore,
     calc_history: CalculatorHistoryStore,
@@ -309,7 +307,7 @@ impl AtlasApp {
         data_dir: PathBuf,
         settings: AtlasSettings,
         frecency: FrecencyStore,
-        apps: Arc<Mutex<Vec<AppEntry>>>,
+        apps: Arc<Mutex<Arc<[AppEntry]>>>,
         clipboard: ClipboardStore,
         shell_icons: ShellIconCache,
         toggle_requested: Arc<AtomicBool>,
@@ -326,7 +324,7 @@ impl AtlasApp {
         let emoji_raster = {
             let slot = waker_slot.clone();
             EmojiRasterCache::new(Arc::new(move || {
-                if let Some(w) = slot.lock().unwrap().as_ref() {
+                if let Some(w) = slot.lock_ok().as_ref() {
                     w.wake();
                 }
             }))
@@ -667,7 +665,7 @@ impl AtlasApp {
         };
         let calc_rates_gen = self.calc_rates.generation();
         let calc_live_gen = self.calc_live.generation();
-        let app_count = self.apps.lock().unwrap().len();
+        let app_count = self.apps.lock_ok().len();
         let idx_gen = atlas_indexer::status().generation;
         let key = format!(
             "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -723,7 +721,7 @@ impl AtlasApp {
                 // Collect Applications & Built-in Commands first so exact alias matches always rank #1
                 let mut matched_apps: Vec<(i32, AppEntry)> = Vec::new();
                 if self.settings.enabled_apps && (!q.is_empty() || self.settings.show_suggestions) {
-                    let apps_guard = self.apps.lock().unwrap();
+                    let apps_guard = self.apps.lock_ok();
                     matched_apps = apps_guard
                         .iter()
                         .filter(|a| self.settings.is_item_enabled(&a.icon_key))
@@ -1290,16 +1288,29 @@ impl AtlasApp {
                 effect: ActionEffect::ToggleCompactMode,
             },
             ContextAction {
-                title: if self.settings.dark {
-                    "Switch to Light Glass".into()
-                } else {
-                    "Switch to Dark Glass".into()
+                title: match (self.settings.dark, self.settings.theme_style) {
+                    (true, ThemeStyle::Glass) => "Switch to Light Glass".into(),
+                    (false, ThemeStyle::Glass) => "Switch to Dark Glass".into(),
+                    (true, ThemeStyle::Opaque) => "Switch to Light Opaque".into(),
+                    (false, ThemeStyle::Opaque) => "Switch to Dark Opaque".into(),
                 },
                 shortcut: "",
                 icon: if self.settings.dark { Icon::Sun } else { Icon::Moon },
                 destructive: false,
                 starts_section: false,
                 effect: ActionEffect::ToggleTheme,
+            },
+            ContextAction {
+                title: if self.settings.theme_style == ThemeStyle::Opaque {
+                    "Switch to Liquid Glass".into()
+                } else {
+                    "Switch to Opaque Theme".into()
+                },
+                shortcut: "",
+                icon: Icon::Layers,
+                destructive: false,
+                starts_section: false,
+                effect: ActionEffect::ToggleThemeStyle,
             },
             ContextAction {
                 title: if self.settings.corner_style == CornerStyle::Squircle {
@@ -2985,6 +2996,19 @@ impl AtlasApp {
             ActionEffect::OpenSettingsTab(tab) => self.open_settings_tab(tab, ctx),
             ActionEffect::ToggleCompactMode => self.toggle_compact_mode(ctx),
             ActionEffect::ToggleTheme => self.toggle_appearance(ctx),
+            ActionEffect::ToggleThemeStyle => {
+                self.settings.theme_style = match self.settings.theme_style {
+                    ThemeStyle::Glass => ThemeStyle::Opaque,
+                    ThemeStyle::Opaque => ThemeStyle::Glass,
+                };
+                self.save_settings();
+                self.pending_chrome_sync = true;
+                let label = match self.settings.theme_style {
+                    ThemeStyle::Glass => "Liquid Glass",
+                    ThemeStyle::Opaque => "Opaque",
+                };
+                self.show_toast(format!("Theme: {label}"), Icon::Layers, ctx.time);
+            }
             ActionEffect::ToggleCornerStyle => {
                 self.settings.corner_style = match self.settings.corner_style {
                     CornerStyle::Squircle => CornerStyle::Rounded,
@@ -2998,11 +3022,15 @@ impl AtlasApp {
                 };
                 self.show_toast(label, Icon::Window, ctx.time);
             }
-            ActionEffect::Quit => ctx.close_window(),
+            ActionEffect::Quit => {
+                self.clipboard.flush_save();
+                ctx.close_window();
+            }
         }
     }
 
     fn hide(&mut self, ctx: &mut Context) {
+        self.clipboard.flush_save();
         if self.mode == PaletteMode::SendFeedback {
             self.feedback_state.save_draft(&self.data_dir);
         }
@@ -4126,7 +4154,7 @@ impl AtlasApp {
             gel.apply(&mut g);
             {
                 let mut p = ctx.painter(bar_layer, screen);
-                p.glass(&g);
+                tokens.draw_glass_surface(&mut p, &g, gel.rect, tokens.capsule_corner());
                 p.icon(
                     gel.rect.center(),
                     16.0 * gel.scale,
@@ -4228,8 +4256,8 @@ impl AtlasApp {
                                 scanned.push(extra);
                             }
                         }
-                        *apps_ref.lock().unwrap() = scanned;
-                        if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+                        *apps_ref.lock_ok() = Arc::from(scanned);
+                        if let Some(w) = waker_slot.lock_ok().as_ref() {
                             w.wake();
                         }
                     });
@@ -4841,25 +4869,43 @@ impl App for AtlasApp {
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         let squircle = self.settings.corner_style == CornerStyle::Squircle;
-        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle);
+        let opaque = self.settings.theme_style == ThemeStyle::Opaque;
+        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle, opaque);
         crate::platform::os::position_on_cursor_monitor(window, PANEL_HEIGHT);
     }
 
     fn window_shown(&mut self, window: &rust_glass::winit::window::Window) {
         let squircle = self.settings.corner_style == CornerStyle::Squircle;
+        let opaque = self.settings.theme_style == ThemeStyle::Opaque;
         let anchor_h = match self.mode {
             PaletteMode::Settings => SETTINGS_HEIGHT,
             PaletteMode::SendFeedback => FEEDBACK_HEIGHT,
             _ => PANEL_HEIGHT,
         };
         crate::platform::os::show_window(window);
-        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle);
+        crate::platform::os::apply_window_chrome(window, self.settings.dark, squircle, opaque);
         crate::platform::os::position_on_cursor_monitor(window, anchor_h);
         crate::platform::os::force_foreground_focus(window);
     }
 
     fn window_hidden(&mut self, window: &rust_glass::winit::window::Window) {
         crate::platform::os::hide_window(window);
+    }
+
+    fn window_resized(&mut self, window: &rust_glass::winit::window::Window) {
+        #[cfg(unix)]
+        {
+            let squircle = self.settings.corner_style == CornerStyle::Squircle;
+            let opaque = self.settings.theme_style == ThemeStyle::Opaque;
+            let corner = if squircle {
+                crate::platform::linux_blur::BlurCorner::Squircle(WINDOW_RADIUS as i32)
+            } else {
+                crate::platform::linux_blur::BlurCorner::Circular(LINUX_ROUNDED_RADIUS as i32)
+            };
+            crate::platform::linux_blur::apply_window_blur(window, !opaque, corner, false);
+        }
+        #[cfg(not(unix))]
+        let _ = window;
     }
 
     fn on_wake(&mut self, ctx: &mut Context) {
@@ -4897,7 +4943,7 @@ impl App for AtlasApp {
         {
             self.calc_rates.set_waker(waker.clone());
             self.calc_live.set_waker(waker.clone());
-            *self.waker_slot.lock().unwrap() = Some(waker);
+            *self.waker_slot.lock_ok() = Some(waker);
             self.waker_registered = true;
         }
 
@@ -4937,27 +4983,39 @@ impl App for AtlasApp {
             ctx.show_window();
         }
 
-        let tokens = PaletteTokens::new(self.settings.dark, self.settings.corner_style);
+        let tokens = PaletteTokens::new(
+            self.settings.dark,
+            self.settings.corner_style,
+            self.settings.theme_style,
+        );
         ctx.theme.dark = self.settings.dark;
         ctx.theme.windows_rounded = tokens.is_rounded();
         ctx.theme.reduce_motion = !self.settings.animations_enabled;
+        ctx.theme.reduce_transparency = tokens.is_opaque();
         ctx.theme.glass_tint = self.settings.glass_tint;
         ctx.theme.regular = tokens.floating_glass();
         ctx.clear_color = tokens.panel_scrim();
 
-        // squircle: aa scrim + rim, corners stay transparent
-        if !tokens.is_rounded() {
+        // Squircle (all platforms) and Rounded (Linux/Wayland, where there is no DWM clip):
+        // render AA rounded scrim + rim while keeping outer corners transparent.
+        if !tokens.is_rounded() || cfg!(unix) {
             ctx.clear_color = Color::TRANSPARENT;
+            let corner = if tokens.is_rounded() {
+                Corner::Circular(LINUX_ROUNDED_RADIUS)
+            } else {
+                Corner::Radius(WINDOW_RADIUS)
+            };
+            let fill_color = if tokens.is_rounded() {
+                tokens.panel_scrim()
+            } else {
+                tokens.squircle_scrim()
+            };
             let screen = ctx.screen;
             let bg_layer = ctx.layer(Id::new("window_bg"), Order::Background);
-            ctx.painter(bg_layer, screen).fill(
-                screen,
-                Corner::Radius(WINDOW_RADIUS),
-                tokens.squircle_scrim(),
-            );
+            ctx.painter(bg_layer, screen).fill(screen, corner, fill_color);
             let rim_layer = ctx.layer(Id::new("window_rim"), Order::Tooltip);
             let mut p = ctx.painter(rim_layer, screen);
-            p.stroke(screen, Corner::Radius(WINDOW_RADIUS), 1.0, tokens.border());
+            p.stroke(screen, corner, 1.0, tokens.border());
         }
 
         self.update_hover_arming(ctx);
@@ -4972,7 +5030,7 @@ impl App for AtlasApp {
 
         // Tinycast-ratio Settings View short-circuit
         if self.mode == PaletteMode::Settings {
-            let apps_snap = self.apps.lock().unwrap().clone();
+            let apps_snap = Arc::clone(&self.apps.lock_ok());
             if self.settings_ui.tab == SettingsTab::Applications {
                 self.sync_settings_app_icons(ctx, &apps_snap);
             }
@@ -6620,7 +6678,7 @@ impl App for AtlasApp {
                 g.presence = fade;
                 let ext_img = self.gpu_icons.get(ext_icon_key).copied();
                 let mut p = ctx.painter(bar_layer, screen);
-                p.glass(&g);
+                tokens.draw_glass_surface(&mut p, &g, gel.rect, tokens.capsule_corner());
 
                 if let Some(el) = &ext_lbl_layout {
                     let ir = rect(gel.rect.min.x + 8.0, gel.rect.center().y - 10.0, 20.0, 20.0);
@@ -6781,7 +6839,7 @@ impl App for AtlasApp {
             cap_gel.apply(&mut g);
             g.presence = capsule_fade;
             let mut p = ctx.painter(bar_layer, screen);
-            p.glass(&g);
+            tokens.draw_glass_surface(&mut p, &g, cap_gel.rect, tokens.capsule_corner());
 
             if has_primary && primary_hover > 0.01 {
                 p.fill(draw_primary, tokens.capsule_corner(), tokens.row_hover().fade(primary_hover));
@@ -6987,7 +7045,7 @@ impl App for AtlasApp {
                 g.darkness = if self.settings.dark { 1.0 } else { 0.0 };
                 ctx.prepare_glass(Id::new("glass_fs_close"), &mut g, false);
                 let mut p = ctx.painter(fs_layer, fs_rect);
-                p.glass(&g);
+                tokens.draw_glass_surface(&mut p, &g, close_r, Corner::Capsule);
                 p.icon(close_r.center(), 14.0, Icon::Close, tokens.text_primary());
             }
             if close_resp.clicked {
@@ -7312,7 +7370,7 @@ impl App for AtlasApp {
 
                     {
                         let mut p = ctx.painter(m_layer, screen);
-                        p.glass(&g);
+                        tokens.draw_glass_surface(&mut p, &g, card_r, tokens.card_corner());
                         p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
                         p.fill(input_r, tokens.row_corner(), tokens.control_surface());
                         p.stroke(input_r, tokens.row_corner(), 1.0, tokens.border());
@@ -7377,7 +7435,7 @@ impl App for AtlasApp {
                     }
                     {
                         let mut p = ctx.painter(m_layer, screen);
-                        p.glass(&g);
+                        tokens.draw_glass_surface(&mut p, &g, card_r, tokens.card_corner());
                         p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
                         for (i, ((rr, hov), ol)) in row_resps.iter().zip(&opt_layouts).enumerate() {
                             if i == selected || *hov {
@@ -7419,7 +7477,7 @@ impl App for AtlasApp {
                     }
                     {
                         let mut p = ctx.painter(m_layer, screen);
-                        p.glass(&g);
+                        tokens.draw_glass_surface(&mut p, &g, card_r, tokens.card_corner());
                         p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 18.0), &title_l, tokens.text_primary());
                         p.text(vec2(card_r.min.x + 18.0, card_r.min.y + 48.0), &desc_l, tokens.text_secondary());
                         p.fill(cancel_r, tokens.row_corner(), if c_resp.hovered { tokens.selection() } else { tokens.control_surface() });
@@ -7460,7 +7518,7 @@ impl AtlasApp {
                 g.darkness = if self.settings.dark { 1.0 } else { 0.0 };
                 ctx.prepare_glass(Id::new("glass_toast"), &mut g, false);
                 let mut p = ctx.painter(toast_layer, screen);
-                p.glass(&g);
+                tokens.draw_glass_surface(&mut p, &g, pill_r, tokens.capsule_corner());
                 // Subtle accent wash + glowing Raycast-style status dot
                 p.fill(pill_r, tokens.capsule_corner(), hud.accent.fade(0.14));
                 p.stroke(pill_r, tokens.capsule_corner(), 0.85, hud.accent.fade(0.32));
@@ -8103,7 +8161,7 @@ fn draw_media_control_bar(
     ctx.prepare_glass(Id::new(("glass_media_bar", fullscreen as u8)), &mut g, false);
 
     let mut p = ctx.painter(layer, clip);
-    p.glass(&g);
+    tokens.draw_glass_surface(&mut p, &g, bar_r, tokens.capsule_corner());
 
     // Play / Pause icon
     p.icon(

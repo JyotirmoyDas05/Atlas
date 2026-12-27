@@ -2,6 +2,7 @@
 
 mod platform;
 mod services;
+mod sync;
 mod theme;
 mod ui;
 
@@ -13,10 +14,11 @@ use directories::ProjectDirs;
 use rust_glass::{Options, Waker, run};
 
 use platform::icons::ShellIconCache;
-use services::apps::{scan_extra_app_scopes, scan_installed_apps};
+use services::apps::{AppEntry, scan_extra_app_scopes, scan_installed_apps};
 use services::clipboard::ClipboardStore;
 use services::frecency::FrecencyStore;
 use services::settings::AtlasSettings;
+use sync::MutexExt;
 use theme::{COMPACT_HEIGHT, PANEL_HEIGHT, PANEL_WIDTH};
 use ui::palette::AtlasApp;
 
@@ -43,7 +45,12 @@ fn main() -> Result<(), String> {
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
-        return ui::pip::run_pip_window(video_path.clone(), start_pos, settings.dark);
+        return ui::pip::run_pip_window(
+            video_path.clone(),
+            start_pos,
+            settings.dark,
+            settings.theme_style,
+        );
     }
 
     // Unix IPC CLI flags (`--toggle`, `--cmd <id>`) and single-instance parity
@@ -101,14 +108,14 @@ fn main() -> Result<(), String> {
     let wake: Arc<dyn Fn() + Send + Sync> = {
         let slot = waker_slot.clone();
         Arc::new(move || {
-            if let Some(w) = slot.lock().unwrap().as_ref() {
+            if let Some(w) = slot.lock_ok().as_ref() {
                 w.wake();
             }
         })
     };
 
     // 1. Fast native Windows Shell app discovery (shell:AppsFolder + user Search Scopes)
-    let apps = Arc::new(Mutex::new(Vec::new()));
+    let apps: Arc<Mutex<Arc<[AppEntry]>>> = Arc::new(Mutex::new(Arc::from([])));
     {
         let apps_ref = apps.clone();
         let wake_apps = wake.clone();
@@ -136,7 +143,7 @@ fn main() -> Result<(), String> {
                 },
                 t0.elapsed()
             );
-            *apps_ref.lock().unwrap() = scanned;
+            *apps_ref.lock_ok() = Arc::from(scanned);
             wake_apps();
         });
     }

@@ -70,7 +70,8 @@
         { "name": "Custom per-command global hotkeys", "status": "done", "path": "crates/atlas-app/src/platform/win32.rs" },
         { "name": "Short command aliases in root bar", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Linux multi-WM backend (Hyprland/Sway/Niri/i3/KDE/X11), live hotkeys & IPC", "status": "done", "path": "crates/atlas-app/src/platform/linux.rs" },
-        { "name": "XDG .desktop app discovery & SVG/PNG icon cache", "status": "done", "path": "crates/atlas-app/src/platform/linux_icons.rs" }
+        { "name": "XDG .desktop app discovery & SVG/PNG icon cache", "status": "done", "path": "crates/atlas-app/src/platform/linux_icons.rs" },
+        { "name": "Native Wayland background blur (ext-background-effect-v1 / KWin fallback)", "status": "done", "path": "crates/atlas-app/src/platform/linux_blur.rs" }
       ]
     },
     {
@@ -169,10 +170,10 @@
       "id": "clipboard",
       "label": "Clipboard",
       "tier": "medium",
-      "summary": "Unlimited disk-persisted clipboard history with rich types, OpenGraph link previews, filters, and media playback.",
+      "summary": "Bounded disk-persisted clipboard history (0700/0600, atomic debounced writes) with rich types, OpenGraph link previews, filters, and media playback.",
       "items": [
-        { "name": "GetClipboardSequenceNumber watcher", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "Unlimited history store (optional retention)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "GetClipboardSequenceNumber / wl-paste --watch watcher", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Bounded history store (30-day default, 500 unpinned cap)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
         { "name": "Persistent disk history & media cache", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
         { "name": "Searchable Clipboard History view", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Type filter dropdown (7 Raycast filters)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
@@ -197,7 +198,8 @@
       "summary": "Tinycast-ratio multi-tab Liquid Glass Settings window with global search, aliases, hotkeys, appearance, and per-extension panes.",
       "items": [
         { "name": "Atlas Settings view (Ctrl+, & Ctrl+Alt+,)", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
-        { "name": "Dark / Light glass appearance selector", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Dark / Light glass & Opaque appearance selector", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
+        { "name": "Zero-blur Opaque matte theme (Dark & Light)", "status": "done", "path": "crates/atlas-app/src/theme.rs" },
         { "name": "Squircle / Rounded corner style toggle", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
         { "name": "Visual Compact / Expanded Window Mode cards", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },
         { "name": "Auto-dismiss on blur & Pop to Root timeout", "status": "done", "path": "crates/atlas-app/src/ui/settings_view.rs" },

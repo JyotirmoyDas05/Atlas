@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, Sink};
 use rust_glass::Waker;
+use crate::sync::MutexExt;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -74,8 +75,8 @@ impl InlineMediaPlayer {
         let p = path.to_string();
         std::thread::spawn(move || {
             if let Some(m) = probe_media(&p) {
-                *meta.lock().unwrap() = m;
-                if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+                *meta.lock_ok() = m;
+                if let Some(w) = waker_slot.lock_ok().as_ref() {
                     w.wake();
                 }
             }
@@ -104,7 +105,7 @@ impl InlineMediaPlayer {
     }
 
     pub fn duration_secs(&self) -> f64 {
-        self.meta.lock().unwrap().duration_secs
+        self.meta.lock_ok().duration_secs
     }
 
     pub fn position_secs(&self) -> f64 {
@@ -112,7 +113,7 @@ impl InlineMediaPlayer {
     }
 
     pub fn take_new_frame(&self, last_seq: u64) -> Option<(u64, u32, u32, Vec<u8>)> {
-        let guard = self.latest_frame.lock().unwrap();
+        let guard = self.latest_frame.lock_ok();
         let f = guard.as_ref()?;
         if f.seq > last_seq {
             Some((f.seq, f.width, f.height, f.rgba.clone()))
@@ -167,7 +168,7 @@ impl InlineMediaPlayer {
 
     fn bump_generation_and_kill(&self) -> u64 {
         let epoch = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut kids = self.children.lock().unwrap();
+        let mut kids = self.children.lock_ok();
         for mut c in kids.drain(..) {
             let _ = c.kill();
             let _ = c.wait();
@@ -217,7 +218,7 @@ impl InlineMediaPlayer {
         // Spawn video RGBA frame stream at crisp 720p HD (never downscaled to blurry 480x300)
         if self.is_video {
             let (vw, vh) = {
-                let m = self.meta.lock().unwrap();
+                let m = self.meta.lock_ok();
                 fit_even_dims(m.width, m.height, 1280, 720)
             };
             let gen_ref = self.generation.clone();
@@ -356,7 +357,7 @@ fn run_video_stream(
     let Ok(mut child) = cmd.spawn() else {
         if gen_ref.load(Ordering::Acquire) == epoch {
             playing_ref.store(false, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         }
@@ -367,14 +368,14 @@ fn run_video_stream(
         let _ = child.wait();
         if gen_ref.load(Ordering::Acquire) == epoch {
             playing_ref.store(false, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         }
         return;
     };
     {
-        let mut kids = kids_ref.lock().unwrap();
+        let mut kids = kids_ref.lock_ok();
         if gen_ref.load(Ordering::Acquire) != epoch {
             let _ = child.kill();
             let _ = child.wait();
@@ -407,7 +408,7 @@ fn run_video_stream(
         let cur_ms = ((start_secs + media_offset) * 1000.0) as u64;
         pos_ref.store(cur_ms, Ordering::Release);
         {
-            let mut slot = frame_ref.lock().unwrap();
+            let mut slot = frame_ref.lock_ok();
             let seq = slot.as_ref().map(|f| f.seq + 1).unwrap_or(1);
             *slot = Some(VideoFrame {
                 width,
@@ -416,7 +417,7 @@ fn run_video_stream(
                 seq,
             });
         }
-        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+        if let Some(w) = waker_ref.lock_ok().as_ref() {
             w.wake();
         }
         frame_idx += 1;
@@ -427,7 +428,7 @@ fn run_video_stream(
             pos_ref.store((dur * 1000.0) as u64, Ordering::Release);
         }
         playing_ref.store(false, Ordering::Release);
-        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+        if let Some(w) = waker_ref.lock_ok().as_ref() {
             w.wake();
         }
     }
@@ -451,7 +452,7 @@ fn run_audio_stream(
     let stop_clock_if_current = || {
         if drive_clock && gen_ref.load(Ordering::Acquire) == epoch {
             playing_ref.store(false, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         }
@@ -506,7 +507,7 @@ fn run_audio_stream(
         return;
     };
     {
-        let mut kids = kids_ref.lock().unwrap();
+        let mut kids = kids_ref.lock_ok();
         if gen_ref.load(Ordering::Acquire) != epoch {
             let _ = child.kill();
             let _ = child.wait();
@@ -528,7 +529,7 @@ fn run_audio_stream(
             if drive_clock {
                 let cur = start_secs + started.elapsed().as_secs_f64() * speed;
                 pos_ref.store((cur * 1000.0) as u64, Ordering::Release);
-                if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                if let Some(w) = waker_ref.lock_ok().as_ref() {
                     w.wake();
                 }
             }
@@ -542,7 +543,9 @@ fn run_audio_stream(
             Ok(n) => n,
         };
         let samples: Vec<i16> = raw[..n - (n % 2)]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         if !samples.is_empty() {
@@ -551,7 +554,7 @@ fn run_audio_stream(
         if drive_clock {
             let cur = start_secs + started.elapsed().as_secs_f64() * speed;
             pos_ref.store((cur * 1000.0) as u64, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         }
@@ -563,7 +566,7 @@ fn run_audio_stream(
         if drive_clock {
             let cur = start_secs + started.elapsed().as_secs_f64() * speed;
             pos_ref.store((cur * 1000.0) as u64, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         }
@@ -576,7 +579,7 @@ fn run_audio_stream(
             pos_ref.store((dur * 1000.0) as u64, Ordering::Release);
         }
         playing_ref.store(false, Ordering::Release);
-        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+        if let Some(w) = waker_ref.lock_ok().as_ref() {
             w.wake();
         }
     }

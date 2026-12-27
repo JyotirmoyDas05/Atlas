@@ -656,10 +656,9 @@ fn try_until_since(
         (cleaned[..idx].trim(), false, cleaned[idx + 7..].trim())
     } else if let Some(idx) = cleaned.find(" till ") {
         (cleaned[..idx].trim(), false, cleaned[idx + 6..].trim())
-    } else if let Some(idx) = cleaned.find(" since ") {
-        (cleaned[..idx].trim(), true, cleaned[idx + 7..].trim())
     } else {
-        return None;
+        let idx = cleaned.find(" since ")?;
+        (cleaned[..idx].trim(), true, cleaned[idx + 7..].trim())
     };
 
     let unit = parse_time_unit_name(unit_str)?;
@@ -742,10 +741,9 @@ fn try_date_span(lower: &str, _now: LocalNow, today: CivilDate) -> Option<CalcRe
 
     let (a_str, b_str) = if let Some(idx) = rest.find(" and ") {
         (rest[..idx].trim(), rest[idx + 5..].trim())
-    } else if let Some(idx) = rest.find(" to ") {
-        (rest[..idx].trim(), rest[idx + 4..].trim())
     } else {
-        return None;
+        let idx = rest.find(" to ")?;
+        (rest[..idx].trim(), rest[idx + 4..].trim())
     };
 
     // Clock-to-clock span (`from 9:15 to 17:45`).
