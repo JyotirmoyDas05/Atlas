@@ -2,6 +2,7 @@
 name = "atlas"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -14,14 +15,13 @@ atlas-indexer = { path = "../atlas-indexer" }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 directories = "6"
 emojis = "0.9.1"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 log = "0.4"
-resvg = "0.45"
+resvg = { version = "0.45", default-features = false }
 rodio = { version = "0.20", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zeno = "0.3.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-backend = { version = "0.3", features = ["client_system"] }

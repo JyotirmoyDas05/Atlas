@@ -170,10 +170,10 @@
       "id": "clipboard",
       "label": "Clipboard",
       "tier": "medium",
-      "summary": "Unlimited disk-persisted clipboard history with rich types, OpenGraph link previews, filters, and media playback.",
+      "summary": "Bounded disk-persisted clipboard history (0700/0600, atomic debounced writes) with rich types, OpenGraph link previews, filters, and media playback.",
       "items": [
-        { "name": "GetClipboardSequenceNumber watcher", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
-        { "name": "Unlimited history store (optional retention)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "GetClipboardSequenceNumber / wl-paste --watch watcher", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
+        { "name": "Bounded history store (30-day default, 500 unpinned cap)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
         { "name": "Persistent disk history & media cache", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },
         { "name": "Searchable Clipboard History view", "status": "done", "path": "crates/atlas-app/src/ui/palette.rs" },
         { "name": "Type filter dropdown (7 Raycast filters)", "status": "done", "path": "crates/atlas-app/src/services/clipboard.rs" },

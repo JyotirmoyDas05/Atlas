@@ -238,10 +238,9 @@ fn parse_weather_query(raw: &str) -> Option<String> {
         &trimmed[trimmed.len() - rest.len()..]
     } else if let Some(rest) = lower.strip_prefix("weather ") {
         &trimmed[trimmed.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_suffix(" weather") {
-        trimmed[..rest.len()].trim()
     } else {
-        return None;
+        let rest = lower.strip_suffix(" weather")?;
+        trimmed[..rest.len()].trim()
     };
     let clean = city.trim().trim_matches(|c: char| c == ',' || c == '.');
     if clean.is_empty() || clean.len() > 60 {

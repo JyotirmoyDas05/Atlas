@@ -4,18 +4,16 @@
 //! Wayland/X11 clipboard, terminal-aware paste, XDG desktop/file actions, Trash, OCR, and dialogs.
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rust_glass::winit::dpi::PhysicalPosition;
 use rust_glass::winit::window::{Theme, Window, WindowLevel};
@@ -37,15 +35,6 @@ static PREV_FOREGROUND_EXE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static ATLAS_MAIN_ADDR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static REGISTERED_LAUNCHER_BIND: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static REGISTERED_CMD_BINDS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
-
-static CLIPBOARD_SEQ: AtomicU32 = AtomicU32::new(0);
-static CLIPBOARD_STATE: OnceLock<Mutex<ClipboardHashState>> = OnceLock::new();
-
-struct ClipboardHashState {
-    types_hash: u64,
-    content_hash: u64,
-    last_image_poll: Option<Instant>,
-}
 
 fn hotkey_spec_slot() -> &'static Mutex<String> {
     HOTKEY_SPEC.get_or_init(|| Mutex::new("Alt+Space".into()))
@@ -85,16 +74,6 @@ fn registered_cmd_binds_slot() -> &'static Mutex<Vec<(String, String)>> {
 
 fn atlas_main_addr_slot() -> &'static Mutex<Option<String>> {
     ATLAS_MAIN_ADDR.get_or_init(|| Mutex::new(None))
-}
-
-fn clipboard_state_slot() -> &'static Mutex<ClipboardHashState> {
-    CLIPBOARD_STATE.get_or_init(|| {
-        Mutex::new(ClipboardHashState {
-            types_hash: 0,
-            content_hash: 0,
-            last_image_poll: None,
-        })
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,12 +290,6 @@ fn xdg_data_home() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".local/share")))
-}
-
-fn hash_bytes(data: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    data.hash(&mut h);
-    h.finish()
 }
 
 /// Returns the Unix domain socket path used for single-instance toggle & command IPC.
@@ -1456,81 +1429,62 @@ pub fn set_launch_at_login(enabled: bool) {
     }
 }
 
-/// Lightweight clipboard sequence counter using `wl-paste` type/content hashing on Wayland.
-pub fn clipboard_sequence() -> u32 {
-    if !is_wayland() || !command_exists("wl-paste") {
-        return CLIPBOARD_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    }
-    let Some(types_raw) = run_stdout("wl-paste", &["--list-types"]) else {
-        return CLIPBOARD_SEQ.load(Ordering::Acquire);
-    };
-    let types = types_raw.trim();
-    if types.is_empty() {
-        return CLIPBOARD_SEQ.load(Ordering::Acquire);
-    }
+const MAX_CLIP_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const CLIP_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let types_hash = hash_bytes(types.as_bytes());
-    let has_uri = types.lines().any(|l| l.trim() == "text/uri-list");
-    let has_image = types.lines().any(|l| l.trim().starts_with("image/"));
-    let has_text = types.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("text/plain") || t == "UTF8_STRING" || t == "STRING"
-    });
-
-    let mut state = clipboard_state_slot().lock().unwrap();
-    let types_changed = types_hash != state.types_hash;
-
-    let content_hash = if has_uri {
-        run_stdout_bytes("wl-paste", &["--no-newline", "--type", "text/uri-list"])
-            .map(|b| hash_bytes(&b))
-            .unwrap_or(state.content_hash)
-    } else if has_image {
-        // Avoid re-reading multi-MB PNGs on every 260ms tick unless the MIME list changed or >=1s passed.
-        let due = types_changed
-            || state
-                .last_image_poll
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-        if due {
-            state.last_image_poll = Some(Instant::now());
-            let mime = types
-                .lines()
-                .map(str::trim)
-                .find(|t| *t == "image/png")
-                .or_else(|| types.lines().map(str::trim).find(|t| t.starts_with("image/")))
-                .unwrap_or("image/png");
-            run_stdout_bytes("wl-paste", &["--type", mime])
-                .map(|b| hash_bytes(&b))
-                .unwrap_or(state.content_hash)
-        } else {
-            state.content_hash
-        }
-    } else if has_text {
-        run_stdout_bytes("wl-paste", &["--no-newline"])
-            .map(|b| hash_bytes(&b))
-            .unwrap_or(state.content_hash)
-    } else {
-        types_hash
-    };
-
-    if types_changed || content_hash != state.content_hash {
-        state.types_hash = types_hash;
-        state.content_hash = content_hash;
-        return CLIPBOARD_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    }
-    CLIPBOARD_SEQ.load(Ordering::Acquire)
+/// Returns `true` if `wl-paste` is installed on `PATH` (cached once per process).
+pub fn has_wl_paste() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| command_exists("wl-paste"))
 }
 
-fn run_stdout_bytes(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new(program)
+/// Returns `true` if `wl-paste` advertises a password-manager or concealed/sensitive MIME hint.
+pub fn is_sensitive_clipboard_types(types: &str) -> bool {
+    types.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower == "x-kde-passwordmanagerhint"
+            || lower == "application/x-nspasteboard-concealed"
+            || lower == "org.nspasteboard.concealedtype"
+            || lower == "org.gnome.clipboard.sensitive"
+    })
+}
+
+/// Runs `program` with `args`, capturing up to `max_bytes` from stdout within `timeout`.
+/// Kills the child process if output exceeds `max_bytes` or `timeout` elapses.
+pub fn run_stdout_bytes_limited(
+    program: &str,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut stdout = child.stdout.take()?;
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.by_ref().take((max_bytes as u64).saturating_add(1));
+        let ok = limited.read_to_end(&mut buf).is_ok() && buf.len() <= max_bytes;
+        let _ = tx.send(ok.then_some(buf));
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Some(bytes)) => {
+            let status = child.wait().ok()?;
+            status.success().then_some(bytes)
+        }
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
     }
-    Some(out.stdout)
 }
 
 struct DesktopExec {
@@ -2157,27 +2111,8 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> bool {
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
-/// Reads `text/uri-list` file paths from the clipboard via `wl-paste` (or `xclip` fallback).
-pub fn clipboard_drop_files() -> Option<Vec<String>> {
-    let raw = if is_wayland() && command_exists("wl-paste") {
-        let types = run_stdout("wl-paste", &["--list-types"])?;
-        if !types.lines().any(|l| l.trim() == "text/uri-list") {
-            return None;
-        }
-        run_stdout("wl-paste", &["--type", "text/uri-list"])?
-    } else if command_exists("xclip") {
-        let targets = run_stdout("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"])?;
-        if !targets.lines().any(|l| l.trim() == "text/uri-list") {
-            return None;
-        }
-        run_stdout(
-            "xclip",
-            &["-selection", "clipboard", "-o", "-t", "text/uri-list"],
-        )?
-    } else {
-        return None;
-    };
-
+/// Parses a `text/uri-list` payload into local filesystem paths (capped at 64 entries).
+pub fn parse_uri_list_str(raw: &str) -> Option<Vec<String>> {
     let mut paths = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -2192,6 +2127,50 @@ pub fn clipboard_drop_files() -> Option<Vec<String>> {
         }
     }
     if paths.is_empty() { None } else { Some(paths) }
+}
+
+/// Reads `text/uri-list` file paths from the clipboard via `wl-paste` (or `xclip` fallback).
+pub fn clipboard_drop_files() -> Option<Vec<String>> {
+    let raw_bytes = if is_wayland() && has_wl_paste() {
+        let types_bytes =
+            run_stdout_bytes_limited("wl-paste", &["--list-types"], 64 * 1024, CLIP_CMD_TIMEOUT)?;
+        let types = std::str::from_utf8(&types_bytes).ok()?;
+        if is_sensitive_clipboard_types(types)
+            || !types.lines().any(|l| l.trim() == "text/uri-list")
+        {
+            return None;
+        }
+        run_stdout_bytes_limited(
+            "wl-paste",
+            &["--type", "text/uri-list"],
+            MAX_CLIP_TEXT_BYTES,
+            CLIP_CMD_TIMEOUT,
+        )?
+    } else if command_exists("xclip") {
+        let targets_bytes = run_stdout_bytes_limited(
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "TARGETS"],
+            64 * 1024,
+            CLIP_CMD_TIMEOUT,
+        )?;
+        let targets = std::str::from_utf8(&targets_bytes).ok()?;
+        if is_sensitive_clipboard_types(targets)
+            || !targets.lines().any(|l| l.trim() == "text/uri-list")
+        {
+            return None;
+        }
+        run_stdout_bytes_limited(
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "text/uri-list"],
+            MAX_CLIP_TEXT_BYTES,
+            CLIP_CMD_TIMEOUT,
+        )?
+    } else {
+        return None;
+    };
+
+    let raw = std::str::from_utf8(&raw_bytes).ok()?;
+    parse_uri_list_str(raw)
 }
 
 /// Detects the active non-Atlas window across Hyprland, Niri, Sway, i3, KDE, or X11
@@ -2756,5 +2735,13 @@ mod tests {
             shell_single_quote("/home/a'b/atlas"),
             "'/home/a'\\''b/atlas'"
         );
+    }
+
+    #[test]
+    fn detects_password_manager_clipboard_hints() {
+        assert!(is_sensitive_clipboard_types("text/plain\nx-kde-passwordManagerHint\n"));
+        assert!(is_sensitive_clipboard_types("org.gnome.clipboard.Sensitive\ntext/plain"));
+        assert!(is_sensitive_clipboard_types("org.nspasteboard.ConcealedType"));
+        assert!(!is_sensitive_clipboard_types("text/plain;charset=utf-8\nUTF8_STRING\n"));
     }
 }

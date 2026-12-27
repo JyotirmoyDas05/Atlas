@@ -15,6 +15,7 @@ use image::AnimationDecoder;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use rust_glass::Waker;
+use crate::sync::MutexExt;
 
 const MAX_PREVIEW_W: u32 = 1920;
 const MAX_PREVIEW_H: u32 = 1200;
@@ -97,15 +98,15 @@ impl MediaPreviewCache {
             while let Ok((path, kind)) = rx.recv() {
                 let media = load_media(&path, kind);
                 {
-                    let mut map = loaded_bg.lock().unwrap();
+                    let mut map = loaded_bg.lock_ok();
                     // Keep cache bounded to ~24 recent previews
                     if map.len() > 24 {
                         map.clear();
                     }
                     map.insert(path.clone(), media);
                 }
-                inflight_bg.lock().unwrap().remove(&path);
-                if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+                inflight_bg.lock_ok().remove(&path);
+                if let Some(w) = waker_slot.lock_ok().as_ref() {
                     w.wake();
                 }
             }
@@ -119,10 +120,10 @@ impl MediaPreviewCache {
     }
 
     pub fn get_or_request(&self, path: &str, kind: MediaKind) -> Option<PreviewMedia> {
-        if let Some(m) = self.loaded.lock().unwrap().get(path) {
+        if let Some(m) = self.loaded.lock_ok().get(path) {
             return Some(m.clone());
         }
-        let mut set = self.inflight.lock().unwrap();
+        let mut set = self.inflight.lock_ok();
         if set.insert(path.to_string()) {
             let _ = self.tx.send((path.to_string(), kind));
         }
@@ -186,7 +187,7 @@ fn decode_svg(path: &str) -> Option<PreviewFrame> {
     resvg::render(&tree, tf, &mut pixmap.as_mut());
     // tiny_skia produces premultiplied RGBA; convert back to straight RGBA for wgpu upload
     let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a > 0 && a < 255 {
             px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
@@ -216,7 +217,7 @@ fn decode_static_image(path: &str) -> Option<PreviewFrame> {
         return None;
     }
     let raw = rgba.into_raw();
-    let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 245);
+    let has_transparency = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 245);
     Some(PreviewFrame {
         width: w,
         height: h,
@@ -243,7 +244,7 @@ fn decode_gif(path: &str) -> Option<Vec<PreviewFrame>> {
         let (w, h) = rgba.dimensions();
         if w > 0 && h > 0 {
             let raw = rgba.into_raw();
-            let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 245);
+            let has_transparency = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 245);
             frames.push(PreviewFrame {
                 width: w,
                 height: h,
@@ -522,7 +523,7 @@ fn decode_preview_png_bytes(bytes: &[u8]) -> Option<PreviewFrame> {
         return None;
     }
     let raw = rgba.into_raw();
-    let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 245);
+    let has_transparency = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 245);
     Some(PreviewFrame {
         width: w,
         height: h,

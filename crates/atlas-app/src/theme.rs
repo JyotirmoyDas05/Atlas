@@ -7,6 +7,11 @@ use crate::services::settings::{CornerStyle, ThemeStyle};
 
 pub const PANEL_WIDTH: f32 = 750.0;
 pub const PANEL_HEIGHT: f32 = 475.0;
+
+pub const SF_PRO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SF-Pro-Display-Regular.otf");
+pub const SF_PRO_MEDIUM: &[u8] = include_bytes!("../assets/fonts/SF-Pro-Display-Medium.otf");
+pub const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/SF-Pro-Display-Semibold.otf");
+pub const SF_PRO_BOLD: &[u8] = include_bytes!("../assets/fonts/SF-Pro-Display-Bold.otf");
 /// Squircle window corner radius (pt).
 pub const WINDOW_RADIUS: f32 = 24.0;
 /// Circular window corner radius (pt) used in `CornerStyle::Rounded` on Linux/Wayland.

@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use image::imageops::FilterType;
+use crate::sync::MutexExt;
 
 const EMOJI_TEX_SIZE: u32 = 96;
 const MAX_GLYPH_SPAN: u32 = 84;
@@ -69,8 +70,8 @@ impl EmojiRasterCache {
                 };
 
                 {
-                    let mut c = cache_bg.lock().unwrap();
-                    let mut p = pending_bg.lock().unwrap();
+                    let mut c = cache_bg.lock_ok();
+                    let mut p = pending_bg.lock_ok();
                     for (k, bmp) in results {
                         p.remove(&k);
                         c.insert(k, bmp);
@@ -94,10 +95,10 @@ impl EmojiRasterCache {
     /// Returns cached RGBA bitmap if ready, or schedules background rendering on first request.
     pub fn request(&self, glyph: &str, is_symbol: bool) -> Option<EmojiBitmap> {
         let key = Self::cache_key(glyph, is_symbol);
-        if let Some(found) = self.cache.lock().unwrap().get(&key) {
+        if let Some(found) = self.cache.lock_ok().get(&key) {
             return found.clone();
         }
-        let mut pend = self.pending.lock().unwrap();
+        let mut pend = self.pending.lock_ok();
         if pend.insert(key.clone()) {
             let _ = self.tx.send(RenderReq {
                 key,

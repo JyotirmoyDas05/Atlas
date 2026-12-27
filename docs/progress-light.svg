@@ -177,8 +177,8 @@
   <line x1="534" y1="82.0" x2="731.6" y2="82.0" stroke="#ffffff" stroke-width="1"/>
   <clipPath id="clip-clipboard"><rect x="537.0" y="65.0" width="191.6" height="17.0"/></clipPath>
   <text x="538.5" y="77.2" clip-path="url(#clip-clipboard)" font-size="10.5" font-weight="600" fill="#1f2328">Clipboard</text>
-  <rect x="538.6" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · GetClipboardSequenceNumber watcher — Complete</title></rect>
-  <rect x="576.5" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · Unlimited history store (optional retention) — Complete</title></rect>
+  <rect x="538.6" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · GetClipboardSequenceNumber / wl-paste --watch watcher — Complete</title></rect>
+  <rect x="576.5" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · Bounded history store (30-day default, 500 unpinned cap) — Complete</title></rect>
   <rect x="614.4" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · Persistent disk history &amp; media cache — Complete</title></rect>
   <rect x="652.4" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · Searchable Clipboard History view — Complete</title></rect>
   <rect x="690.3" y="92.0" width="36.7" height="36.7" fill="#1a7f37"><title>Clipboard · Type filter dropdown (7 Raycast filters) — Complete</title></rect>

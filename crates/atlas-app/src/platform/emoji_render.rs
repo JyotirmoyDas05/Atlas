@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use crate::sync::MutexExt;
 
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -87,8 +88,8 @@ impl EmojiRasterCache {
                     results.push((req.key, bmp));
                 }
                 {
-                    let mut c = cache_bg.lock().unwrap();
-                    let mut p = pending_bg.lock().unwrap();
+                    let mut c = cache_bg.lock_ok();
+                    let mut p = pending_bg.lock_ok();
                     for (k, bmp) in results {
                         p.remove(&k);
                         c.insert(k, bmp);
@@ -116,10 +117,10 @@ impl EmojiRasterCache {
     /// Returns cached RGBA bitmap if ready, or schedules background rendering on first request.
     pub fn request(&self, glyph: &str, is_symbol: bool) -> Option<EmojiBitmap> {
         let key = Self::cache_key(glyph, is_symbol);
-        if let Some(found) = self.cache.lock().unwrap().get(&key) {
+        if let Some(found) = self.cache.lock_ok().get(&key) {
             return found.clone();
         }
-        let mut pend = self.pending.lock().unwrap();
+        let mut pend = self.pending.lock_ok();
         if pend.insert(key.clone()) {
             let _ = self.tx.send(RenderReq {
                 key,

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::apps::fuzzy_score;
 use crate::theme::PaletteTokens;
+use crate::sync::MutexExt;
 
 pub const FEEDBACK_WIDTH: f32 = 500.0;
 pub const FEEDBACK_HEIGHT: f32 = 656.0;
@@ -171,7 +172,7 @@ impl FeedbackState {
                 .take(MAX_ATTACHED_FILES)
                 .map(|path| AttachedFile { path, ready: true })
                 .collect();
-            *state.attached_files.lock().unwrap() = valid_files;
+            *state.attached_files.lock_ok() = valid_files;
         }
         state
     }
@@ -231,7 +232,7 @@ impl FeedbackState {
         self.description.clear();
         self.desc_cursor = 0;
         self.desc_scroll = 0.0;
-        self.attached_files.lock().unwrap().clear();
+        self.attached_files.lock_ok().clear();
         self.file_dialog_open.store(false, Ordering::Release);
         self.include_logs = true;
         self.open_dropdown = None;
@@ -293,7 +294,7 @@ impl FeedbackState {
         }
         let path_str = path.to_string_lossy().into_owned();
         {
-            let mut guard = self.attached_files.lock().unwrap();
+            let mut guard = self.attached_files.lock_ok();
             if guard.iter().any(|f| f.path == path_str) {
                 return Ok(());
             }
@@ -310,7 +311,7 @@ impl FeedbackState {
     }
 
     pub fn all_files_ready(&self) -> bool {
-        self.attached_files.lock().unwrap().iter().all(|f| f.ready)
+        self.attached_files.lock_ok().iter().all(|f| f.ready)
     }
 
     pub fn can_submit(&self) -> bool {
@@ -460,7 +461,7 @@ fn spawn_file_loader(
         {
             entry.ready = true;
         }
-        if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+        if let Some(w) = waker_slot.lock_ok().as_ref() {
             w.wake();
         }
     });
@@ -930,7 +931,7 @@ pub fn draw_feedback_view(
         ctx.cursor = Cursor::Pointer;
     }
 
-    let files_snapshot = state.attached_files.lock().unwrap().clone();
+    let files_snapshot = state.attached_files.lock_ok().clone();
     let mut open_picker = plus_resp.clicked && form_interactive;
 
     {
@@ -1060,7 +1061,7 @@ pub fn draw_feedback_view(
         crate::platform::os::pick_feedback_files_dialog(move |picked| {
             let mut added: Vec<(String, u64)> = Vec::new();
             {
-                let mut g = files_ref.lock().unwrap();
+                let mut g = files_ref.lock_ok();
                 for p in picked {
                     let size = std::fs::metadata(&p)
                         .ok()
@@ -1082,14 +1083,14 @@ pub fn draw_feedback_view(
                 spawn_file_loader(files_ref.clone(), p, sz, waker_ref.clone());
             }
             dialog_flag.store(false, Ordering::Release);
-            if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+            if let Some(w) = waker_ref.lock_ok().as_ref() {
                 w.wake();
             }
         });
     }
 
     if let Some(i) = remove_idx {
-        let mut g = state.attached_files.lock().unwrap();
+        let mut g = state.attached_files.lock_ok();
         if i < g.len() {
             g.remove(i);
         }
@@ -1336,10 +1337,6 @@ pub fn draw_feedback_view(
         }
         state.dropdown_scroll = state.dropdown_scroll.clamp(0.0, dd_max_scroll);
 
-        let mut g = Glass::new(pop_r, Corner::Radius(10.0), tokens.floating_glass());
-        g.darkness = if dark { 1.0 } else { 0.0 };
-        ctx.prepare_glass(Id::new("glass_fb_dd"), &mut g, false);
-
         let search_disp = if state.dropdown_search.is_empty() {
             "Search..."
         } else {
@@ -1387,7 +1384,7 @@ pub fn draw_feedback_view(
 
         {
             let mut p = ctx.painter(pop_layer, screen);
-            tokens.draw_glass_surface(&mut p, &g, pop_r, Corner::Radius(10.0));
+            p.shadow(pop_r.translate(vec2(0.0, 5.0)), Corner::Radius(10.0), 16.0, Color::black(0.32));
             p.fill(
                 pop_r,
                 Corner::Radius(10.0),

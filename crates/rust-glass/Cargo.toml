@@ -21,17 +21,24 @@ unicode-segmentation = "1"
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["parking_lot", "dx12", "metal", "vulkan", "gles"] }
+wgpu = { version = "30", default-features = false, features = ["parking_lot"] }
 accesskit_winit = "0.34.2"
 pollster = "1"
 arboard = { version = "3", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12", "vulkan", "gles"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "gles"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["webgpu"] }

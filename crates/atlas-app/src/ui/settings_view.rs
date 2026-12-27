@@ -25,6 +25,7 @@ use crate::services::settings::{
     EmojiPrimaryAction, QuicklinkEntry, SearchSensitivity, SnippetEntry, ThemeStyle,
     export_backup_to_file, import_backup_from_file,
 };
+use crate::sync::MutexExt;
 use crate::theme::PaletteTokens;
 
 pub const SETTINGS_WIDTH: f32 = 900.0;
@@ -2532,10 +2533,10 @@ pub fn draw_settings_window(
                 flag.store(true, Ordering::Release);
                 crate::platform::os::pick_json_save_dialog("Atlas-Backup.atlas.json".into(), move |picked| {
                     if let Some(p) = picked {
-                        sink.lock().unwrap().push(PendingDialogResult::ExportBackup(PathBuf::from(p)));
+                        sink.lock_ok().push(PendingDialogResult::ExportBackup(PathBuf::from(p)));
                     }
                     flag.store(false, Ordering::Release);
-                    if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                    if let Some(w) = waker_ref.lock_ok().as_ref() {
                         w.wake();
                     }
                 });
@@ -2618,10 +2619,10 @@ pub fn draw_settings_window(
                 flag.store(true, Ordering::Release);
                 crate::platform::os::pick_json_open_dialog(move |picked| {
                     if let Some(p) = picked {
-                        sink.lock().unwrap().push(PendingDialogResult::ImportBackup(PathBuf::from(p)));
+                        sink.lock_ok().push(PendingDialogResult::ImportBackup(PathBuf::from(p)));
                     }
                     flag.store(false, Ordering::Release);
-                    if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+                    if let Some(w) = waker_ref.lock_ok().as_ref() {
                         w.wake();
                     }
                 });
@@ -2876,10 +2877,6 @@ pub fn draw_settings_window(
         {
             ui_state.open_dropdown = None;
         } else {
-            let mut g = Glass::new(pop_r, Corner::Radius(10.0), tokens.floating_glass());
-            g.darkness = if dark { 1.0 } else { 0.0 };
-            ctx.prepare_glass(Id::new("glass_set_dd"), &mut g, false);
-
             let mut picked = None;
             let mut row_info = Vec::with_capacity(opts.len());
             for (i, (lbl, active)) in opts.iter().enumerate() {
@@ -2896,7 +2893,7 @@ pub fn draw_settings_window(
             }
             {
                 let mut p = ctx.painter(pop_layer, screen);
-                tokens.draw_glass_surface(&mut p, &g, pop_r, Corner::Radius(10.0));
+                p.shadow(pop_r.translate(vec2(0.0, 5.0)), Corner::Radius(10.0), 16.0, Color::black(0.32));
                 p.fill(
                     pop_r,
                     Corner::Radius(10.0),
@@ -3020,10 +3017,6 @@ pub fn draw_settings_window(
         {
             ui_state.close_hotkey_recorder();
         } else {
-            let mut g = Glass::new(card_r, Corner::Radius(12.0), tokens.floating_glass());
-            g.darkness = if dark { 1.0 } else { 0.0 };
-            ctx.prepare_glass(Id::new("glass_hk_rec"), &mut g, false);
-
             let cur_bound = if rec.target_key == "__launcher__" {
                 settings.hotkey.clone()
             } else {
@@ -3128,7 +3121,7 @@ pub fn draw_settings_window(
             let show_enter = !matches!(rec.feedback, HotkeyFeedback::Conflict { .. });
 
             let mut p = ctx.painter(pop_layer, screen);
-            tokens.draw_glass_surface(&mut p, &g, card_r, Corner::Radius(12.0));
+            p.shadow(card_r.translate(vec2(0.0, 5.0)), Corner::Radius(12.0), 18.0, Color::black(0.36));
             p.fill(card_r, Corner::Radius(12.0), base_bg);
             if top_grad.a > 0.001 {
                 p.gradient(body_r, Corner::Radius(12.0), top_grad, bot_grad, vec2(0.0, 1.0));
@@ -3540,10 +3533,10 @@ fn spawn_folder_picker(
     flag.store(true, Ordering::Release);
     crate::platform::os::pick_folder_dialog(move |picked| {
         if let Some(p) = picked {
-            sink.lock().unwrap().push(make_res(p));
+            sink.lock_ok().push(make_res(p));
         }
         flag.store(false, Ordering::Release);
-        if let Some(w) = waker_ref.lock().unwrap().as_ref() {
+        if let Some(w) = waker_ref.lock_ok().as_ref() {
             w.wake();
         }
     });

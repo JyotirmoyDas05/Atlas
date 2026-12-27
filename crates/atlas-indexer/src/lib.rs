@@ -10,8 +10,20 @@ mod watch;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
+
+fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_ok<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_ok<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +80,7 @@ struct EngineState {
 static ENGINE: OnceLock<Arc<EngineState>> = OnceLock::new();
 
 fn set_status(state: &EngineState, status: IndexStatus) {
-    let mut current = state.status.lock().unwrap();
+    let mut current = lock_ok(&state.status);
     let watch = std::mem::take(&mut current.watch);
     let generation = current.generation;
     *current = status;
@@ -107,10 +119,10 @@ fn snapshot_disk_bytes(data_dir: &std::path::Path) -> u64 {
 fn rebuild(state: &EngineState, on_update: &Option<Arc<dyn Fn() + Send + Sync>>) {
     let started = Instant::now();
     let (roots, skip_dirs, use_ignore_files) = {
-        let cfg = state.live_cfg.lock().unwrap();
+        let cfg = lock_ok(&state.live_cfg);
         (cfg.roots.clone(), cfg.skip_dirs.clone(), cfg.use_ignore_files)
     };
-    let (cur_files, cur_dirs) = state.index.read().unwrap().count_breakdown();
+    let (cur_files, cur_dirs) = read_ok(&state.index).count_breakdown();
     set_status(
         state,
         IndexStatus {
@@ -147,7 +159,7 @@ fn rebuild(state: &EngineState, on_update: &Option<Arc<dyn Fn() + Send + Sync>>)
     let count = index.len();
     let (files_count, dirs_count) = index.count_breakdown();
     let index = Arc::new(index);
-    *state.index.write().unwrap() = index.clone();
+    *write_ok(&state.index) = index.clone();
     let _ = store::save_snapshot(&state.data_dir, &index);
     set_status(
         state,
@@ -162,7 +174,7 @@ fn rebuild(state: &EngineState, on_update: &Option<Arc<dyn Fn() + Send + Sync>>)
             ..Default::default()
         },
     );
-    state.status.lock().unwrap().generation += 1;
+    lock_ok(&state.status).generation += 1;
     if let Some(cb) = on_update {
         cb();
     }
@@ -198,7 +210,7 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
         if let Ok(snapshot) = store::load_snapshot(&state.data_dir) {
             let count = snapshot.len();
             let (files_count, dirs_count) = snapshot.count_breakdown();
-            *state.index.write().unwrap() = Arc::new(snapshot);
+            *write_ok(&state.index) = Arc::new(snapshot);
             set_status(
                 &state,
                 IndexStatus {
@@ -224,7 +236,7 @@ pub fn start(config: IndexConfig, on_update: Option<Arc<dyn Fn() + Send + Sync>>
 
             let (tx, rx) = channel();
             let mode = watch::spawn(tx, &roots);
-            state.status.lock().unwrap().watch = mode.into();
+            lock_ok(&state.status).watch = mode.into();
             if mode == "none" {
                 return;
             }
@@ -252,10 +264,10 @@ pub fn search(query: &str, limit: usize) -> Vec<SearchHit> {
         return Vec::new();
     };
     let limit = limit.clamp(1, 500);
-    let index = state.index.read().unwrap().clone();
+    let index = read_ok(&state.index).clone();
     let hits = engine::search(&index, query, limit);
 
-    let frecency = state.frecency.lock().unwrap();
+    let frecency = lock_ok(&state.frecency);
     let mut items: Vec<SearchHit> = hits
         .into_iter()
         .filter_map(|hit| {
@@ -282,7 +294,7 @@ pub fn search(query: &str, limit: usize) -> Vec<SearchHit> {
 
 pub fn status() -> IndexStatus {
     match ENGINE.get() {
-        Some(state) => state.status.lock().unwrap().clone(),
+        Some(state) => lock_ok(&state.status).clone(),
         None => IndexStatus {
             state: "stopped".into(),
             ..Default::default()
@@ -296,7 +308,7 @@ pub fn update_config(roots: Vec<PathBuf>, skip_dirs: Vec<String>, use_ignore_fil
         return;
     };
     {
-        let mut cfg = state.live_cfg.lock().unwrap();
+        let mut cfg = lock_ok(&state.live_cfg);
         cfg.roots = if roots.is_empty() { default_roots() } else { roots };
         cfg.skip_dirs = skip_dirs;
         cfg.use_ignore_files = use_ignore_files;
@@ -323,7 +335,7 @@ pub fn record_open(path: &str) {
     let Some(state) = ENGINE.get() else {
         return;
     };
-    let mut frecency = state.frecency.lock().unwrap();
+    let mut frecency = lock_ok(&state.frecency);
     frecency.record(path);
     frecency.save(&state.data_dir);
 }

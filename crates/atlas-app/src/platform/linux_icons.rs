@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use image::imageops::FilterType;
+use crate::sync::MutexExt;
 
 #[derive(Clone)]
 pub struct IconPixels {
@@ -651,7 +652,7 @@ fn decode_svg_icon(path: &Path, target_size: u32) -> Option<IconPixels> {
 
     // tiny_skia renders premultiplied RGBA; convert back to straight RGBA8 for wgpu.
     let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a > 0 && a < 255 {
             px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
@@ -659,7 +660,7 @@ fn decode_svg_icon(path: &Path, target_size: u32) -> Option<IconPixels> {
             px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
         }
     }
-    if !rgba.chunks_exact(4).any(|px| px[3] > 8) {
+    if !rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 8) {
         return None;
     }
     Some(IconPixels {
@@ -682,7 +683,7 @@ fn decode_raster_icon(path: &Path, target_size: u32) -> Option<IconPixels> {
         return None;
     }
     let rgba = rgba_img.into_raw();
-    if !rgba.chunks_exact(4).any(|px| px[3] > 8) {
+    if !rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 8) {
         return None;
     }
     Some(IconPixels {
@@ -851,8 +852,8 @@ impl ShellIconCache {
                         (key, px)
                     }
                 };
-                map_w.lock().unwrap().insert(key.clone(), px);
-                pending_w.lock().unwrap().remove(&key);
+                map_w.lock_ok().insert(key.clone(), px);
+                pending_w.lock_ok().remove(&key);
                 wake();
             }
         });
@@ -884,10 +885,10 @@ impl ShellIconCache {
         launch_target: &str,
         file_path: Option<&str>,
     ) -> Option<IconPixels> {
-        if let Some(cached) = self.map.lock().unwrap().get(key) {
+        if let Some(cached) = self.map.lock_ok().get(key) {
             return cached.clone();
         }
-        if self.pending.lock().unwrap().insert(key.to_string()) {
+        if self.pending.lock_ok().insert(key.to_string()) {
             let _ = self.tx.send(IconRequest::App {
                 key: key.to_string(),
                 launch_target: launch_target.to_string(),
@@ -899,10 +900,10 @@ impl ShellIconCache {
 
     pub fn get_or_request_file(&self, path: &str, is_dir: bool) -> Option<IconPixels> {
         let key = Self::key_for_file(path, is_dir);
-        if let Some(cached) = self.map.lock().unwrap().get(&key) {
+        if let Some(cached) = self.map.lock_ok().get(&key) {
             return cached.clone();
         }
-        if self.pending.lock().unwrap().insert(key.clone()) {
+        if self.pending.lock_ok().insert(key.clone()) {
             let _ = self.tx.send(IconRequest::File {
                 key,
                 path: path.to_string(),

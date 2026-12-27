@@ -1,19 +1,34 @@
-//! Unlimited, disk-persisted Windows clipboard history service supporting Text, Images,
-//! Files (CF_HDROP), Links (with live OpenGraph cards & favicons), Emails, and Colors.
+//! Bounded, disk-persisted clipboard history service supporting Text, Images,
+//! Files (CF_HDROP / text/uri-list), Links (with live OpenGraph cards & favicons),
+//! Emails, and Colors. Uses owner-only file permissions on Unix (`0o700`/`0o600`),
+//! atomic debounced writes, password-manager MIME filtering, and event-driven
+//! `wl-paste --watch` on Wayland compositors supporting data-control.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rust_glass::Icon;
 use serde::{Deserialize, Serialize};
 
 use crate::services::opengraph;
+use crate::sync::MutexExt;
+
+const MAX_UNPINNED_CLIPBOARD_ENTRIES: usize = 500;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+#[cfg(unix)]
+const MAX_WAYLAND_TEXT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_WAYLAND_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(unix)]
+const WAYLAND_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Raycast-matching Clipboard History type filters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,6 +178,133 @@ pub struct ClipboardEntry {
     pub content_hash: u64,
 }
 
+struct SaveQueueState {
+    pending: Option<Vec<ClipboardEntry>>,
+    flush_now: bool,
+}
+
+struct HistoryWriter {
+    state: Mutex<SaveQueueState>,
+    cv: Condvar,
+}
+
+impl HistoryWriter {
+    fn spawn(root_dir: PathBuf) -> Arc<Self> {
+        let writer = Arc::new(Self {
+            state: Mutex::new(SaveQueueState {
+                pending: None,
+                flush_now: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let bg = writer.clone();
+        std::thread::spawn(move || {
+            let hist_path = root_dir.join("history.json");
+            loop {
+                let snapshot = {
+                    let mut guard = bg.state.lock_ok();
+                    while guard.pending.is_none() {
+                        guard.flush_now = false;
+                        guard = bg.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if !guard.flush_now {
+                        let (mut g, _) = bg
+                            .cv
+                            .wait_timeout(guard, SAVE_DEBOUNCE)
+                            .unwrap_or_else(|e| e.into_inner());
+                        g.flush_now = false;
+                        g.pending.take()
+                    } else {
+                        guard.flush_now = false;
+                        guard.pending.take()
+                    }
+                };
+                if let Some(list) = snapshot {
+                    if let Ok(json) = serde_json::to_vec(&list) {
+                        write_private_atomic(&hist_path, &json);
+                    }
+                    cleanup_orphan_images(&root_dir, &list);
+                }
+            }
+        });
+        writer
+    }
+
+    fn schedule(&self, list: Vec<ClipboardEntry>) {
+        let mut guard = self.state.lock_ok();
+        guard.pending = Some(list);
+        self.cv.notify_one();
+    }
+
+    fn flush(&self) {
+        let mut guard = self.state.lock_ok();
+        if guard.pending.is_some() {
+            guard.flush_now = true;
+            self.cv.notify_one();
+        }
+    }
+}
+
+fn ensure_private_dir(path: &Path) {
+    let _ = fs::create_dir_all(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn set_private_file_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) {
+    let tmp_path = path.with_extension("json.tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&tmp_path) {
+        let ok = file.write_all(bytes).is_ok() && file.sync_all().is_ok();
+        drop(file);
+        if ok {
+            set_private_file_mode(&tmp_path);
+            if fs::rename(&tmp_path, path).is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+}
+
+fn cleanup_orphan_images(root_dir: &Path, list: &[ClipboardEntry]) {
+    let live: HashSet<&Path> = list
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ClipboardKind::Image { image_path, .. } => Some(Path::new(image_path.as_str())),
+            _ => None,
+        })
+        .collect();
+    let Ok(rd) = fs::read_dir(root_dir.join("images")) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() && !live.contains(path.as_path()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 type OgSenderSlot = Arc<Mutex<Option<Sender<(u64, String)>>>>;
 type OcrSenderSlot = Arc<Mutex<Option<Sender<(u64, String)>>>>;
 
@@ -173,13 +315,14 @@ pub struct ClipboardStore {
     next_id: Arc<Mutex<u64>>,
     generation: Arc<AtomicU64>,
     retention_days: Arc<Mutex<Option<u32>>>,
-    ocr_enabled: Arc<std::sync::atomic::AtomicBool>,
-    show_link_previews: Arc<std::sync::atomic::AtomicBool>,
-    enabled: Arc<std::sync::atomic::AtomicBool>,
+    ocr_enabled: Arc<AtomicBool>,
+    show_link_previews: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
     excluded_apps: Arc<Mutex<Vec<String>>>,
     seq_cursor: Arc<Mutex<usize>>,
     seq_last_used: Arc<Mutex<Option<std::time::Instant>>>,
     seq_timeout_secs: Arc<Mutex<Option<u64>>>,
+    writer: Arc<HistoryWriter>,
     og_tx: OgSenderSlot,
     ocr_tx: OcrSenderSlot,
 }
@@ -187,16 +330,23 @@ pub struct ClipboardStore {
 impl ClipboardStore {
     pub fn load(data_dir: &Path, retention_days: Option<u32>) -> Self {
         let root_dir = data_dir.join("clipboard");
-        let _ = fs::create_dir_all(root_dir.join("images"));
-        let _ = fs::create_dir_all(root_dir.join("og"));
+        ensure_private_dir(&root_dir);
+        ensure_private_dir(&root_dir.join("images"));
+        ensure_private_dir(&root_dir.join("og"));
 
         let hist_path = root_dir.join("history.json");
+        set_private_file_mode(&hist_path);
         let mut entries: Vec<ClipboardEntry> = fs::read_to_string(&hist_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let before = entries.len();
         prune_expired(&mut entries, retention_days);
+        let writer = HistoryWriter::spawn(root_dir.clone());
+        if entries.len() != before {
+            writer.schedule(entries.clone());
+        }
         let max_id = entries.iter().map(|e| e.id).max().unwrap_or(0);
 
         Self {
@@ -205,21 +355,26 @@ impl ClipboardStore {
             next_id: Arc::new(Mutex::new(max_id + 1)),
             generation: Arc::new(AtomicU64::new(1)),
             retention_days: Arc::new(Mutex::new(retention_days)),
-            ocr_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            show_link_previews: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ocr_enabled: Arc::new(AtomicBool::new(true)),
+            show_link_previews: Arc::new(AtomicBool::new(true)),
+            enabled: Arc::new(AtomicBool::new(true)),
             excluded_apps: Arc::new(Mutex::new(Vec::new())),
             seq_cursor: Arc::new(Mutex::new(0)),
             seq_last_used: Arc::new(Mutex::new(None)),
             seq_timeout_secs: Arc::new(Mutex::new(Some(60))),
+            writer,
             og_tx: Arc::new(Mutex::new(None)),
             ocr_tx: Arc::new(Mutex::new(None)),
         }
     }
 
+    pub fn flush_save(&self) {
+        self.writer.flush();
+    }
+
     pub fn set_retention_days(&self, days: Option<u32>) {
-        *self.retention_days.lock().unwrap() = days;
-        let mut list = self.entries.lock().unwrap();
+        *self.retention_days.lock_ok() = days;
+        let mut list = self.entries.lock_ok();
         let before = list.len();
         prune_expired(&mut list, days);
         if list.len() != before {
@@ -236,7 +391,7 @@ impl ClipboardStore {
     }
 
     pub fn set_sequence_timeout_secs(&self, secs: Option<u64>) {
-        *self.seq_timeout_secs.lock().unwrap() = secs;
+        *self.seq_timeout_secs.lock_ok() = secs;
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -244,14 +399,13 @@ impl ClipboardStore {
     }
 
     pub fn set_excluded_apps(&self, apps: Vec<String>) {
-        *self.excluded_apps.lock().unwrap() = apps;
+        *self.excluded_apps.lock_ok() = apps;
     }
 
     fn is_app_excluded(&self, app_name: &str) -> bool {
         let lower = app_name.to_ascii_lowercase();
         self.excluded_apps
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .any(|a| !a.trim().is_empty() && lower.contains(&a.trim().to_ascii_lowercase()))
     }
@@ -262,16 +416,13 @@ impl ClipboardStore {
 
     fn bump_and_save(&self, list: &[ClipboardEntry]) {
         self.generation.fetch_add(1, Ordering::Release);
-        let path = self.root_dir.join("history.json");
-        if let Ok(json) = serde_json::to_string(list) {
-            let _ = fs::write(path, json);
-        }
+        self.writer.schedule(list.to_vec());
     }
 
     pub fn start_watcher(&self, on_change: Option<Arc<dyn Fn() + Send + Sync>>) {
         // 1. Background OpenGraph + Favicon fetcher thread
         let (tx, rx) = mpsc::channel::<(u64, String)>();
-        *self.og_tx.lock().unwrap() = Some(tx.clone());
+        *self.og_tx.lock_ok() = Some(tx.clone());
         {
             let store = self.clone();
             let wake_og = on_change.clone();
@@ -284,7 +435,7 @@ impl ClipboardStore {
                     let res = opengraph::fetch_link_metadata(&url, &og_dir);
                     let mut changed = false;
                     {
-                        let mut list = store.entries.lock().unwrap();
+                        let mut list = store.entries.lock_ok();
                         if let Some(e) = list.iter_mut().find(|e| e.id == entry_id)
                             && let ClipboardKind::Link {
                                 title,
@@ -319,7 +470,7 @@ impl ClipboardStore {
 
         // Queue OG fetch for persisted links not yet fetched or still using old low-res cache
         {
-            let list = self.entries.lock().unwrap();
+            let list = self.entries.lock_ok();
             for e in list.iter() {
                 if let ClipboardKind::Link {
                     url,
@@ -338,9 +489,9 @@ impl ClipboardStore {
             }
         }
 
-        // 1b. Background Windows WinRT OCR worker so copied images are searchable by text!
+        // 1b. Background OCR worker so copied images are searchable by text
         let (ocr_tx, ocr_rx) = mpsc::channel::<(u64, String)>();
-        *self.ocr_tx.lock().unwrap() = Some(ocr_tx.clone());
+        *self.ocr_tx.lock_ok() = Some(ocr_tx.clone());
         {
             let store = self.clone();
             let wake_ocr = on_change.clone();
@@ -352,7 +503,7 @@ impl ClipboardStore {
                     let recognized = crate::platform::os::ocr_image_file(&img_path);
                     let mut changed = false;
                     {
-                        let mut list = store.entries.lock().unwrap();
+                        let mut list = store.entries.lock_ok();
                         if let Some(e) = list.iter_mut().find(|e| e.id == entry_id) {
                             e.ocr_text = recognized;
                             e.ocr_done = true;
@@ -370,7 +521,7 @@ impl ClipboardStore {
         }
         // Queue OCR for persisted images that haven't been indexed yet
         {
-            let list = self.entries.lock().unwrap();
+            let list = self.entries.lock_ok();
             for e in list.iter() {
                 if !e.ocr_done
                     && let ClipboardKind::Image { image_path, .. } = &e.kind
@@ -380,84 +531,219 @@ impl ClipboardStore {
             }
         }
 
-        // 2. Background OS clipboard sequence watcher
+        // 2. Background OS clipboard watcher:
+        //    - Wayland with `wl-paste` + data-control: event-driven `wl-paste --watch` (zero idle polling)
+        //    - Wayland without `wl-paste` / data-control (e.g. GNOME): relaxed 750ms arboard fallback
+        //    - Windows: lightweight `GetClipboardSequenceNumber()` polling at 350ms
         let store = self.clone();
         std::thread::spawn(move || {
+            #[cfg(unix)]
+            if is_wayland_session() && crate::platform::os::has_wl_paste() {
+                let mut child = std::process::Command::new("wl-paste")
+                    .args(["--watch", "echo", "1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                if let Ok(ref mut proc_child) = child
+                    && let Some(stdout) = proc_child.stdout.take()
+                {
+                    let reader = BufReader::new(stdout);
+                    let mut events = 0usize;
+                    for line in reader.lines() {
+                        if line.is_err() {
+                            break;
+                        }
+                        events += 1;
+                        if store.capture_wayland_once() && let Some(wake) = &on_change {
+                            wake();
+                        }
+                    }
+                    let _ = proc_child.kill();
+                    let _ = proc_child.wait();
+                    if events > 0 {
+                        log::debug!("wl-paste --watch exited after {events} events; falling back to polling");
+                    }
+                }
+            }
+
             let mut last_seq = 0u32;
+            let mut last_arboard_hash = 0u64;
             let mut cb = arboard::Clipboard::new().ok();
+            let poll_interval = if cfg!(windows) {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_millis(750)
+            };
             loop {
-                let seq = crate::platform::os::clipboard_sequence();
+                if !store.enabled.load(Ordering::Acquire) {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
 
-                if seq != last_seq {
+                #[cfg(windows)]
+                {
+                    let seq = crate::platform::os::clipboard_sequence();
+                    if seq == last_seq {
+                        std::thread::sleep(poll_interval);
+                        continue;
+                    }
                     last_seq = seq;
-                    if !store.enabled.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(260));
-                        continue;
-                    }
-                    let source = crate::platform::os::active_clipboard_source();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = &mut last_seq;
+                }
 
-                    if let Some((ref app_name, _)) = source
-                        && store.is_app_excluded(app_name)
+                let source = crate::platform::os::active_clipboard_source();
+                if let Some((ref app_name, _)) = source
+                    && store.is_app_excluded(app_name)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+
+                let mut captured = false;
+
+                // Priority 1: Copied Files (CF_HDROP / text/uri-list)
+                #[cfg(windows)]
+                if let Some(paths) = crate::platform::os::clipboard_drop_files() {
+                    captured = store.push_files(paths, source.clone());
+                }
+
+                #[cfg(unix)]
+                if !captured {
+                    if is_wayland_session() && crate::platform::os::has_wl_paste() {
+                        captured = store.capture_wayland_once();
+                    } else if !is_wayland_session()
+                        && let Some(paths) = crate::platform::os::clipboard_drop_files()
                     {
-                        std::thread::sleep(Duration::from_millis(260));
-                        continue;
-                    }
-
-                    let mut captured = false;
-
-                    // Priority 1: Copied Files (CF_HDROP / text/uri-list)
-                    if let Some(paths) = crate::platform::os::clipboard_drop_files() {
                         captured = store.push_files(paths, source.clone());
                     }
+                }
 
-                    // Priority 2: Copied Image / Text (prefer wl-paste on Wayland since
-                    // unfocused clients or XWayland-only arboard may miss or lag Wayland selections)
-                    #[cfg(unix)]
-                    if !captured && is_wayland_session() {
-                        if let Some((w, h, rgba)) = wayland_paste_image() {
-                            captured = store.push_image(w, h, &rgba, source.clone());
-                        } else if let Some(text) = wayland_paste_text()
-                            && !text.trim().is_empty()
-                        {
-                            captured = store.push_text(text, source.clone());
-                        }
+                if !captured {
+                    if cb.is_none() {
+                        cb = arboard::Clipboard::new().ok();
                     }
-
-                    if !captured {
-                        if cb.is_none() {
-                            cb = arboard::Clipboard::new().ok();
-                        }
-                        if let Some(c) = cb.as_mut() {
-                            if let Ok(img) = c.get_image()
-                                && img.width > 0
-                                && img.height > 0
-                            {
+                    if let Some(c) = cb.as_mut() {
+                        if let Ok(text) = c.get_text() {
+                            if !text.trim().is_empty() {
+                                let h = hash_bytes(text.as_bytes());
+                                if h != last_arboard_hash {
+                                    last_arboard_hash = h;
+                                    captured = store.push_text(text, source.clone());
+                                }
+                            }
+                        } else if let Ok(img) = c.get_image()
+                            && img.width > 0
+                            && img.height > 0
+                        {
+                            let h = hash_bytes(&img.bytes);
+                            if h != last_arboard_hash {
+                                last_arboard_hash = h;
                                 captured = store.push_image(
                                     img.width as u32,
                                     img.height as u32,
                                     &img.bytes,
-                                    source.clone(),
+                                    source,
                                 );
-                            } else if let Ok(text) = c.get_text()
-                                && !text.trim().is_empty()
-                            {
-                                captured = store.push_text(text, source);
                             }
                         }
                     }
-
-                    if captured && let Some(wake) = &on_change {
-                        wake();
-                    }
                 }
-                std::thread::sleep(Duration::from_millis(350));
+
+                if captured && let Some(wake) = &on_change {
+                    wake();
+                }
+                std::thread::sleep(poll_interval);
             }
         });
     }
 
+    /// Reads Wayland clipboard once using a single `--list-types` call, skipping disabled
+    /// state, excluded apps, and password-manager MIME hints before reading payload bytes.
+    #[cfg(unix)]
+    fn capture_wayland_once(&self) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let source = crate::platform::os::active_clipboard_source();
+        if let Some((ref app_name, _)) = source
+            && self.is_app_excluded(app_name)
+        {
+            return false;
+        }
+        let Some(types_raw) = crate::platform::os::run_stdout_bytes_limited(
+            "wl-paste",
+            &["--list-types"],
+            64 * 1024,
+            WAYLAND_READ_TIMEOUT,
+        ) else {
+            return false;
+        };
+        let Ok(types) = std::str::from_utf8(&types_raw) else {
+            return false;
+        };
+        if crate::platform::os::is_sensitive_clipboard_types(types) {
+            return false;
+        }
+
+        if types.lines().any(|l| l.trim() == "text/uri-list")
+            && let Some(bytes) = crate::platform::os::run_stdout_bytes_limited(
+                "wl-paste",
+                &["--no-newline", "--type", "text/uri-list"],
+                MAX_WAYLAND_TEXT_BYTES,
+                WAYLAND_READ_TIMEOUT,
+            )
+            && let Ok(raw) = std::str::from_utf8(&bytes)
+            && let Some(paths) = crate::platform::os::parse_uri_list_str(raw)
+        {
+            return self.push_files(paths, source);
+        }
+
+        if let Some(mime) = types
+            .lines()
+            .map(str::trim)
+            .find(|t| *t == "image/png")
+            .or_else(|| types.lines().map(str::trim).find(|t| t.starts_with("image/")))
+            && let Some(bytes) = crate::platform::os::run_stdout_bytes_limited(
+                "wl-paste",
+                &["--type", mime],
+                MAX_WAYLAND_IMAGE_BYTES,
+                WAYLAND_READ_TIMEOUT,
+            )
+            && let Ok(img) = image::load_from_memory(&bytes)
+        {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w > 0 && h > 0 {
+                return self.push_image(w, h, rgba.as_raw(), source);
+            }
+        }
+
+        let has_text = types.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("text/plain") || t == "UTF8_STRING" || t == "STRING"
+        });
+        if has_text
+            && let Some(bytes) = crate::platform::os::run_stdout_bytes_limited(
+                "wl-paste",
+                &["--no-newline"],
+                MAX_WAYLAND_TEXT_BYTES,
+                WAYLAND_READ_TIMEOUT,
+            )
+            && let Ok(text) = String::from_utf8(bytes)
+            && !text.trim().is_empty()
+        {
+            return self.push_text(text, source);
+        }
+        false
+    }
+
     pub fn request_og_refresh(&self, id: u64) {
         let url = {
-            let list = self.entries.lock().unwrap();
+            let list = self.entries.lock_ok();
             list.iter().find_map(|e| {
                 if e.id == id
                     && let ClipboardKind::Link { url, .. } = &e.kind
@@ -468,7 +754,7 @@ impl ClipboardStore {
                 }
             })
         };
-        if let (Some(url), Some(tx)) = (url, self.og_tx.lock().unwrap().as_ref()) {
+        if let (Some(url), Some(tx)) = (url, self.og_tx.lock_ok().as_ref()) {
             let _ = tx.send((id, url));
         }
     }
@@ -527,6 +813,7 @@ impl ClipboardStore {
             if buf.save(&img_path).is_err() {
                 return false;
             }
+            set_private_file_mode(&img_path);
         }
         let byte_size = fs::metadata(&img_path).map(|m| m.len()).unwrap_or(expected as u64);
         let path_str = img_path.to_string_lossy().into_owned();
@@ -548,10 +835,10 @@ impl ClipboardStore {
             source,
         );
         if inserted && self.ocr_enabled.load(Ordering::Acquire) {
-            let entry_id = self.entries.lock().unwrap().iter().find_map(|e| {
+            let entry_id = self.entries.lock_ok().iter().find_map(|e| {
                 if e.content_hash == hash { Some(e.id) } else { None }
             });
-            if let (Some(id), Some(tx)) = (entry_id, self.ocr_tx.lock().unwrap().as_ref()) {
+            if let (Some(id), Some(tx)) = (entry_id, self.ocr_tx.lock_ok().as_ref()) {
                 let _ = tx.send((id, path_str));
             }
         }
@@ -582,10 +869,10 @@ impl ClipboardStore {
 
         let inserted = self.insert_entry(kind, text, preview, chars, words, lines, hash, source);
         if inserted && let Some(url) = is_link_url {
-            let entry_id = self.entries.lock().unwrap().iter().find_map(|e| {
+            let entry_id = self.entries.lock_ok().iter().find_map(|e| {
                 if e.content_hash == hash { Some(e.id) } else { None }
             });
-            if let (Some(id), Some(tx)) = (entry_id, self.og_tx.lock().unwrap().as_ref()) {
+            if let (Some(id), Some(tx)) = (entry_id, self.og_tx.lock_ok().as_ref()) {
                 let _ = tx.send((id, url));
             }
         }
@@ -604,7 +891,7 @@ impl ClipboardStore {
         content_hash: u64,
         source: Option<(String, Option<String>)>,
     ) -> bool {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         // Skip if identical to the most recent unpinned/top entry
         if list.first().is_some_and(|e| e.content_hash == content_hash && e.text == text) {
             return false;
@@ -655,7 +942,7 @@ impl ClipboardStore {
         }
         list.retain(|e| !(e.content_hash == content_hash && e.text == text));
 
-        let mut id_guard = self.next_id.lock().unwrap();
+        let mut id_guard = self.next_id.lock_ok();
         let id = *id_guard;
         *id_guard += 1;
 
@@ -691,9 +978,9 @@ impl ClipboardStore {
             },
         );
         // Reset Paste Sequentially cursor whenever a new item is copied
-        *self.seq_cursor.lock().unwrap() = 0;
+        *self.seq_cursor.lock_ok() = 0;
 
-        let retention = *self.retention_days.lock().unwrap();
+        let retention = *self.retention_days.lock_ok();
         prune_expired(&mut list, retention);
         // Keep pinned items first while preserving reverse-chronological order within each group
         list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.copied_at.cmp(&a.copied_at)));
@@ -702,12 +989,12 @@ impl ClipboardStore {
     }
 
     pub fn snapshot(&self) -> Vec<ClipboardEntry> {
-        self.entries.lock().unwrap().clone()
+        self.entries.lock_ok().clone()
     }
 
     /// Moves an entry to the top of its section and bumps `copied_at` + `copy_count`.
     pub fn touch_copied(&self, id: u64) {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         if let Some(e) = list.iter_mut().find(|e| e.id == id) {
             if e.first_copied_at == 0 {
                 e.first_copied_at = e.copied_at;
@@ -721,13 +1008,13 @@ impl ClipboardStore {
 
     /// Returns the next clipboard entry in sequential paste order and advances the cursor.
     pub fn paste_sequentially_next(&self) -> Option<(ClipboardEntry, usize, usize)> {
-        let list = self.entries.lock().unwrap();
+        let list = self.entries.lock_ok();
         if list.is_empty() {
             return None;
         }
-        let mut cur = self.seq_cursor.lock().unwrap();
-        let mut last = self.seq_last_used.lock().unwrap();
-        if let Some(timeout) = *self.seq_timeout_secs.lock().unwrap()
+        let mut cur = self.seq_cursor.lock_ok();
+        let mut last = self.seq_last_used.lock_ok();
+        if let Some(timeout) = *self.seq_timeout_secs.lock_ok()
             && let Some(prev_t) = *last
             && prev_t.elapsed().as_secs() >= timeout
         {
@@ -741,12 +1028,12 @@ impl ClipboardStore {
     }
 
     pub fn reset_paste_sequence(&self) {
-        *self.seq_cursor.lock().unwrap() = 0;
-        *self.seq_last_used.lock().unwrap() = None;
+        *self.seq_cursor.lock_ok() = 0;
+        *self.seq_last_used.lock_ok() = None;
     }
 
     pub fn toggle_pin(&self, id: u64) -> Option<bool> {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         let mut new_state = None;
         if let Some(e) = list.iter_mut().find(|e| e.id == id) {
             e.pinned = !e.pinned;
@@ -758,7 +1045,7 @@ impl ClipboardStore {
     }
 
     pub fn rename_entry(&self, id: u64, new_title: String) {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         if let Some(e) = list.iter_mut().find(|e| e.id == id) {
             let trimmed = new_title.trim().to_string();
             e.custom_title = if trimmed.is_empty() { None } else { Some(trimmed) };
@@ -773,7 +1060,7 @@ impl ClipboardStore {
         }
         let mut og_url: Option<String> = None;
         {
-            let mut list = self.entries.lock().unwrap();
+            let mut list = self.entries.lock_ok();
             if let Some(e) = list.iter_mut().find(|e| e.id == id) {
                 let kind = classify_text(trimmed);
                 if let ClipboardKind::Link { url, .. } = &kind {
@@ -794,13 +1081,13 @@ impl ClipboardStore {
                 self.bump_and_save(&list);
             }
         }
-        if let (Some(url), Some(tx)) = (og_url, self.og_tx.lock().unwrap().as_ref()) {
+        if let (Some(url), Some(tx)) = (og_url, self.og_tx.lock_ok().as_ref()) {
             let _ = tx.send((id, url));
         }
     }
 
     pub fn delete(&self, id: u64) -> bool {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         let before = list.len();
         list.retain(|e| e.id != id);
         if list.len() != before {
@@ -812,7 +1099,7 @@ impl ClipboardStore {
     }
 
     pub fn delete_recent_secs(&self, within_secs: u64) -> usize {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         let cutoff = now_unix_secs().saturating_sub(within_secs);
         let before = list.len();
         list.retain(|e| e.pinned || e.copied_at < cutoff);
@@ -824,7 +1111,7 @@ impl ClipboardStore {
     }
 
     pub fn clear_unpinned(&self) -> usize {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock_ok();
         let before = list.len();
         list.retain(|e| e.pinned);
         let removed = before.saturating_sub(list.len());
@@ -860,13 +1147,25 @@ pub fn copy_entry_to_clipboard(entry: &ClipboardEntry) -> bool {
             #[cfg(unix)]
             if is_wayland_session() {
                 let mut png_bytes = std::io::Cursor::new(Vec::new());
-                if image::DynamicImage::ImageRgba8(rgba.clone())
+                let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+                if dyn_img
                     .write_to(&mut png_bytes, image::ImageFormat::Png)
                     .is_ok()
                     && wayland_copy_bytes(Some("image/png"), &png_bytes.into_inner())
                 {
                     return true;
                 }
+                let raw = dyn_img.into_rgba8();
+                let Ok(mut cb) = arboard::Clipboard::new() else {
+                    return false;
+                };
+                return cb
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: std::borrow::Cow::Owned(raw.into_raw()),
+                    })
+                    .is_ok();
             }
             let Ok(mut cb) = arboard::Clipboard::new() else {
                 return false;
@@ -900,49 +1199,6 @@ fn is_wayland_session() -> bool {
 }
 
 #[cfg(unix)]
-fn wayland_paste_stdout(args: &[&str]) -> Option<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    let out = Command::new("wl-paste")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
-#[cfg(unix)]
-fn wayland_paste_image() -> Option<(u32, u32, Vec<u8>)> {
-    let types_raw = wayland_paste_stdout(&["--list-types"])?;
-    let types = std::str::from_utf8(&types_raw).ok()?;
-    let mime = types
-        .lines()
-        .map(str::trim)
-        .find(|t| *t == "image/png")
-        .or_else(|| types.lines().map(str::trim).find(|t| t.starts_with("image/")))?;
-    let bytes = wayland_paste_stdout(&["--type", mime])?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    (w > 0 && h > 0).then_some((w, h, rgba.into_raw()))
-}
-
-#[cfg(unix)]
-fn wayland_paste_text() -> Option<String> {
-    let types_raw = wayland_paste_stdout(&["--list-types"])?;
-    let types = std::str::from_utf8(&types_raw).ok()?;
-    let has_text = types.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("text/plain") || t == "UTF8_STRING" || t == "STRING"
-    });
-    if !has_text {
-        return None;
-    }
-    let bytes = wayland_paste_stdout(&["--no-newline"])?;
-    String::from_utf8(bytes).ok()
-}
-
-#[cfg(unix)]
 fn wayland_copy_bytes(mime: Option<&str>, data: &[u8]) -> bool {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -967,11 +1223,22 @@ fn wayland_copy_bytes(mime: Option<&str>, data: &[u8]) -> bool {
 }
 
 fn prune_expired(list: &mut Vec<ClipboardEntry>, retention_days: Option<u32>) {
-    let Some(days) = retention_days else {
-        return; // Unlimited by default!
-    };
-    let cutoff = now_unix_secs().saturating_sub(days as u64 * 86_400);
-    list.retain(|e| e.pinned || e.copied_at >= cutoff);
+    if let Some(days) = retention_days {
+        let cutoff = now_unix_secs().saturating_sub(days as u64 * 86_400);
+        list.retain(|e| e.pinned || e.copied_at >= cutoff);
+    }
+    // Always enforce a bounded cap on unpinned history even when retention_days is None.
+    let mut unpinned_seen = 0usize;
+    list.retain(|e| {
+        if e.pinned {
+            true
+        } else if unpinned_seen < MAX_UNPINNED_CLIPBOARD_ENTRIES {
+            unpinned_seen += 1;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -1285,5 +1552,65 @@ mod tests {
         assert_eq!(parse_color("#0f8"), Some((0x00, 0xFF, 0x88, 255)));
         assert_eq!(parse_color("rgb(12, 34, 56)"), Some((12, 34, 56, 255)));
         assert!(matches!(classify_text("just plain text"), ClipboardKind::Text));
+    }
+
+    #[test]
+    fn prune_enforces_retention_and_unpinned_cap_while_keeping_pinned() {
+        let now = now_unix_secs();
+        let make = |id: u64, copied_at: u64, pinned: bool| ClipboardEntry {
+            id,
+            kind: ClipboardKind::Text,
+            text: format!("item-{id}"),
+            preview: format!("item-{id}"),
+            custom_title: None,
+            ocr_text: None,
+            ocr_done: false,
+            chars: 6,
+            words: 1,
+            lines: 1,
+            source_app: None,
+            source_exe: None,
+            copied_at,
+            first_copied_at: copied_at,
+            copy_count: 1,
+            pinned,
+            content_hash: id,
+        };
+
+        let mut list = vec![
+            make(1, now - 40 * 86_400, true),  // old but pinned: kept
+            make(2, now - 40 * 86_400, false), // old unpinned: pruned
+        ];
+        for i in 3..(3 + MAX_UNPINNED_CLIPBOARD_ENTRIES as u64 + 10) {
+            list.push(make(i, now, false));
+        }
+
+        prune_expired(&mut list, Some(30));
+        assert!(list.iter().any(|e| e.id == 1));
+        assert!(!list.iter().any(|e| e.id == 2));
+        let unpinned = list.iter().filter(|e| !e.pinned).count();
+        assert_eq!(unpinned, MAX_UNPINNED_CLIPBOARD_ENTRIES);
+
+        // Even with retention_days = None, unpinned entries stay capped.
+        let mut unlimited = (0..(MAX_UNPINNED_CLIPBOARD_ENTRIES as u64 + 25))
+            .map(|i| make(i, now, false))
+            .collect();
+        prune_expired(&mut unlimited, None);
+        assert_eq!(unlimited.len(), MAX_UNPINNED_CLIPBOARD_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_atomic_sets_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atlas-clip-test-{}", std::process::id()));
+        ensure_private_dir(&dir);
+        let path = dir.join("history.json");
+        write_private_atomic(&path, b"[]");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

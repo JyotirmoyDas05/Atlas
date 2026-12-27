@@ -46,7 +46,7 @@ A native **Windows 11** and **Linux (Wayland / Hyprland)** command palette and l
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
-| `Clipboard` | 100% | 17 | 0 | 0 | Unlimited disk-persisted clipboard history with rich types, OpenGraph link previews, filters, and media playback. |
+| `Clipboard` | 100% | 17 | 0 | 0 | Bounded disk-persisted clipboard history (0700/0600, atomic debounced writes) with rich types, OpenGraph link previews, filters, and media playback. |
 | `Settings` | 100% | 13 | 0 | 0 | Tinycast-ratio multi-tab Liquid Glass Settings window with global search, aliases, hotkeys, appearance, and per-extension panes. |
 | `Quicklinks` | 62.5% | 5 | 0 | 3 | Saved URL/file shortcuts with dynamic placeholders and management UI. |
 | `Calculator` | 100% | 11 | 0 | 0 | Natural-language math, typed units, live fiat/crypto currencies, timezones & date math, colors, weather, stocks, history, and Settings. |

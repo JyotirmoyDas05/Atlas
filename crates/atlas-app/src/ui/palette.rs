@@ -43,10 +43,12 @@ use crate::services::settings::{
     AppHotkeyAction, AtlasSettings, ClipboardDefaultAction, CornerStyle, EmojiPrimaryAction,
     QuicklinkEntry, SnippetEntry, ThemeStyle,
 };
+use crate::sync::MutexExt;
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LINUX_ROUNDED_RADIUS,
     LIST_INSET_X, MENU_BUTTON_SIZE, MENU_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PaletteTokens,
-    ROW_HEIGHT, SECTION_HEADER_HEIGHT, WINDOW_RADIUS,
+    ROW_HEIGHT, SECTION_HEADER_HEIGHT, SF_PRO_BOLD, SF_PRO_MEDIUM, SF_PRO_REGULAR, SF_PRO_SEMIBOLD,
+    WINDOW_RADIUS,
 };
 use crate::ui::emoji_picker::{
     EmojiPickerState, EmojiSubViewOutcome, GridInteraction, draw_edit_keywords_view,
@@ -61,11 +63,6 @@ use crate::ui::settings_view::{
     SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsAction, SettingsTab, SettingsUiState,
     draw_settings_window, handle_settings_keyboard,
 };
-
-const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Regular.otf");
-const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
-const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Semibold.otf");
-const SF_PRO_BOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Bold.otf");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteMode {
@@ -239,7 +236,7 @@ pub struct AtlasApp {
     disarm_pointer: Option<Vec2>,
 
     // Shared background state
-    apps: Arc<Mutex<Vec<AppEntry>>>,
+    apps: Arc<Mutex<Arc<[AppEntry]>>>,
     commands: Vec<BuiltinCommand>,
     clipboard: ClipboardStore,
     calc_history: CalculatorHistoryStore,
@@ -310,7 +307,7 @@ impl AtlasApp {
         data_dir: PathBuf,
         settings: AtlasSettings,
         frecency: FrecencyStore,
-        apps: Arc<Mutex<Vec<AppEntry>>>,
+        apps: Arc<Mutex<Arc<[AppEntry]>>>,
         clipboard: ClipboardStore,
         shell_icons: ShellIconCache,
         toggle_requested: Arc<AtomicBool>,
@@ -327,7 +324,7 @@ impl AtlasApp {
         let emoji_raster = {
             let slot = waker_slot.clone();
             EmojiRasterCache::new(Arc::new(move || {
-                if let Some(w) = slot.lock().unwrap().as_ref() {
+                if let Some(w) = slot.lock_ok().as_ref() {
                     w.wake();
                 }
             }))
@@ -668,7 +665,7 @@ impl AtlasApp {
         };
         let calc_rates_gen = self.calc_rates.generation();
         let calc_live_gen = self.calc_live.generation();
-        let app_count = self.apps.lock().unwrap().len();
+        let app_count = self.apps.lock_ok().len();
         let idx_gen = atlas_indexer::status().generation;
         let key = format!(
             "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -724,7 +721,7 @@ impl AtlasApp {
                 // Collect Applications & Built-in Commands first so exact alias matches always rank #1
                 let mut matched_apps: Vec<(i32, AppEntry)> = Vec::new();
                 if self.settings.enabled_apps && (!q.is_empty() || self.settings.show_suggestions) {
-                    let apps_guard = self.apps.lock().unwrap();
+                    let apps_guard = self.apps.lock_ok();
                     matched_apps = apps_guard
                         .iter()
                         .filter(|a| self.settings.is_item_enabled(&a.icon_key))
@@ -3025,11 +3022,15 @@ impl AtlasApp {
                 };
                 self.show_toast(label, Icon::Window, ctx.time);
             }
-            ActionEffect::Quit => ctx.close_window(),
+            ActionEffect::Quit => {
+                self.clipboard.flush_save();
+                ctx.close_window();
+            }
         }
     }
 
     fn hide(&mut self, ctx: &mut Context) {
+        self.clipboard.flush_save();
         if self.mode == PaletteMode::SendFeedback {
             self.feedback_state.save_draft(&self.data_dir);
         }
@@ -4255,8 +4256,8 @@ impl AtlasApp {
                                 scanned.push(extra);
                             }
                         }
-                        *apps_ref.lock().unwrap() = scanned;
-                        if let Some(w) = waker_slot.lock().unwrap().as_ref() {
+                        *apps_ref.lock_ok() = Arc::from(scanned);
+                        if let Some(w) = waker_slot.lock_ok().as_ref() {
                             w.wake();
                         }
                     });
@@ -4942,7 +4943,7 @@ impl App for AtlasApp {
         {
             self.calc_rates.set_waker(waker.clone());
             self.calc_live.set_waker(waker.clone());
-            *self.waker_slot.lock().unwrap() = Some(waker);
+            *self.waker_slot.lock_ok() = Some(waker);
             self.waker_registered = true;
         }
 
@@ -5029,7 +5030,7 @@ impl App for AtlasApp {
 
         // Tinycast-ratio Settings View short-circuit
         if self.mode == PaletteMode::Settings {
-            let apps_snap = self.apps.lock().unwrap().clone();
+            let apps_snap = Arc::clone(&self.apps.lock_ok());
             if self.settings_ui.tab == SettingsTab::Applications {
                 self.sync_settings_app_icons(ctx, &apps_snap);
             }

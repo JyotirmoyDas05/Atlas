@@ -12,15 +12,13 @@ use rust_glass::{Options, Waker, run};
 
 use crate::platform::media_player::{InlineMediaPlayer, format_duration};
 use crate::services::settings::{CornerStyle, ThemeStyle};
-use crate::theme::PaletteTokens;
+use crate::sync::MutexExt;
+use crate::theme::{PaletteTokens, SF_PRO_MEDIUM, SF_PRO_REGULAR, SF_PRO_SEMIBOLD};
 
 pub const PIP_WIDTH: f32 = 432.0;
 pub const PIP_HEIGHT: f32 = 252.0;
 
 const PIP_SPEED_POPUP: &str = "atlas_pip_speed_popup";
-const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Regular.otf");
-const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
-const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Semibold.otf");
 
 pub fn run_pip_window(
     path: String,
@@ -115,7 +113,7 @@ impl App for PipApp {
         if !self.waker_registered
             && let Some(w) = ctx.waker()
         {
-            *self.waker_slot.lock().unwrap() = Some(w);
+            *self.waker_slot.lock_ok() = Some(w);
             self.waker_registered = true;
         }
         if self.player.is_none() {
