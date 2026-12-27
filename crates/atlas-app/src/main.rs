@@ -43,7 +43,12 @@ fn main() -> Result<(), String> {
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
-        return ui::pip::run_pip_window(video_path.clone(), start_pos, settings.dark);
+        return ui::pip::run_pip_window(
+            video_path.clone(),
+            start_pos,
+            settings.dark,
+            settings.theme_style,
+        );
     }
 
     // Unix IPC CLI flags (`--toggle`, `--cmd <id>`) and single-instance parity

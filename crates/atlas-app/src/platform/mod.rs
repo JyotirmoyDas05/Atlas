@@ -3,6 +3,8 @@ pub mod emoji_render;
 #[cfg(unix)]
 pub mod linux;
 #[cfg(unix)]
+pub mod linux_blur;
+#[cfg(unix)]
 pub mod linux_emoji;
 #[cfg(unix)]
 pub mod linux_icons;

@@ -14,6 +14,13 @@ pub enum CornerStyle {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeStyle {
+    #[default]
+    Glass,
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchSensitivity {
     Low,
     #[default]
@@ -146,6 +153,7 @@ fn default_clipboard_excluded() -> Vec<String> {
 pub struct AtlasSettings {
     // Appearance & Window
     pub dark: bool,
+    pub theme_style: ThemeStyle,
     pub corner_style: CornerStyle,
     pub compact_mode: bool,
     pub dismiss_on_blur: bool,
@@ -254,6 +262,7 @@ impl Default for AtlasSettings {
     fn default() -> Self {
         Self {
             dark: true,
+            theme_style: ThemeStyle::Glass,
             corner_style: CornerStyle::Squircle,
             compact_mode: false,
             dismiss_on_blur: true,

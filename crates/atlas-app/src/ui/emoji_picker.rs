@@ -1066,11 +1066,17 @@ pub fn draw_skin_tone_overlay(
     {
         let mut p = ctx.painter(pop_layer, screen);
         p.fill(screen, Corner::Radius(0.0), Color::black(0.32));
-        p.glass(&g);
+        tokens.draw_glass_surface(&mut p, &g, card_r, Corner::Radius(12.0));
         p.fill(
             card_r,
             Corner::Radius(12.0),
-            if dark { Color::rgba(0.11, 0.12, 0.13, 0.94) } else { Color::white(0.95) },
+            if tokens.is_opaque() {
+                tokens.elevated_surface()
+            } else if dark {
+                Color::rgba(0.11, 0.12, 0.13, 0.94)
+            } else {
+                Color::white(0.95)
+            },
         );
         p.stroke(card_r, Corner::Radius(12.0), 1.0, tokens.border());
         p.text(vec2(card_r.min.x + 16.0, card_r.min.y + 14.0), &title_l, tokens.text_primary());

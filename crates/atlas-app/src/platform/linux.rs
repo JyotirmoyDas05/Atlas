@@ -397,14 +397,22 @@ pub fn previous_foreground_app_name() -> Option<String> {
     prev_app_slot().lock().ok().and_then(|g| g.clone())
 }
 
-/// Configures transparent/frameless window properties; on Hyprland we rely on
-/// `rust-glass` squircle rendering + compositor blur.
-pub fn apply_window_chrome(window: &Window, dark: bool, _squircle: bool) {
+/// Configures transparent/frameless window properties and native Wayland compositor blur
+/// (`ext-background-effect-v1` on GNOME 51+ / Mutter, KDE Plasma 6.7+, Niri; falling back
+/// to `org_kde_kwin_blur` on older KWin). Disables blur when `opaque` is true.
+pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: bool) {
     window.set_decorations(false);
     window.set_transparent(true);
     window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
     window.set_window_level(WindowLevel::AlwaysOnTop);
     MAIN_WINDOW_TOPMOST.store(true, Ordering::Release);
+
+    let corner = if squircle {
+        super::linux_blur::BlurCorner::Squircle(crate::theme::WINDOW_RADIUS as i32)
+    } else {
+        super::linux_blur::BlurCorner::Circular(crate::theme::LINUX_ROUNDED_RADIUS as i32)
+    };
+    super::linux_blur::apply_window_blur(window, !opaque, corner, true);
 }
 
 fn hyprland_active_workspace_id() -> Option<i64> {

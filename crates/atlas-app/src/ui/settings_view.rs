@@ -22,8 +22,8 @@ use crate::services::emoji::SkinTone;
 use crate::services::file_search::format_byte_count;
 use crate::services::settings::{
     AppHotkeyAction, AtlasSettings, BackupSelection, ClipboardDefaultAction, CornerStyle,
-    EmojiPrimaryAction, QuicklinkEntry, SearchSensitivity, SnippetEntry, export_backup_to_file,
-    import_backup_from_file,
+    EmojiPrimaryAction, QuicklinkEntry, SearchSensitivity, SnippetEntry, ThemeStyle,
+    export_backup_to_file, import_backup_from_file,
 };
 use crate::theme::PaletteTokens;
 
@@ -196,7 +196,7 @@ const SEARCH_CATALOG: &[SearchCatalogEntry] = &[
     SearchCatalogEntry { tab: SettingsTab::General, title: "Pop to Root Search", section: "General", anchor: "pop_root", keywords: "reset root timeout immediately seconds", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Escape Key Behavior", section: "General", anchor: "esc_behavior", keywords: "escape esc close back dismiss", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Auto-dismiss when clicking outside", section: "General", anchor: "dismiss_blur", keywords: "blur focus outside hide close", is_pane: false },
-    SearchCatalogEntry { tab: SettingsTab::General, title: "Appearance", section: "Appearance", anchor: "appearance", keywords: "dark light theme glass mode", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::General, title: "Appearance", section: "Appearance", anchor: "appearance", keywords: "dark light opaque solid matte theme glass mode", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Corner Style", section: "Appearance", anchor: "corner_style", keywords: "squircle rounded corners window acrylic", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Show animations", section: "Appearance", anchor: "animations", keywords: "motion spring reduce animation", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Glass Tint", section: "Appearance", anchor: "glass_tint", keywords: "opacity blur transparency slider tint", is_pane: false },
@@ -1352,7 +1352,13 @@ pub fn draw_settings_window(
             let ar1 = rect(content_x, y, content_w, a_rows[0]);
             let af1 = mark_anchor("appearance", y, ui_state);
             draw_row_title_sub(ctx, detail_layer, body_rect, ar1, "Appearance", None, af1, tokens);
-            let app_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, ar1, "dd_appear", if settings.dark { "Dark Glass" } else { "Light Glass" }, ui_state.open_dropdown == Some(SettingsDropdown::Appearance), interactive, tokens);
+            let appearance_label = match (settings.dark, settings.theme_style) {
+                (true, ThemeStyle::Glass) => "Dark Glass",
+                (false, ThemeStyle::Glass) => "Light Glass",
+                (true, ThemeStyle::Opaque) => "Dark Opaque",
+                (false, ThemeStyle::Opaque) => "Light Opaque",
+            };
+            let app_btn = draw_dropdown_pill(ctx, detail_layer, body_rect, ar1, "dd_appear", appearance_label, ui_state.open_dropdown == Some(SettingsDropdown::Appearance), interactive, tokens);
             if app_btn.1 {
                 ui_state.open_dropdown = if popup_open_start == Some(SettingsDropdown::Appearance) { None } else { Some(SettingsDropdown::Appearance) };
             }
@@ -1392,9 +1398,13 @@ pub fn draw_settings_window(
 
             let ar4 = rect(content_x, y, content_w, a_rows[3]);
             let af4 = mark_anchor("glass_tint", y, ui_state);
-            let tint_sub = format!("{:.0}% frost density", settings.glass_tint * 100.0);
+            let tint_sub = if tokens.is_opaque() {
+                "Unused in Opaque theme".to_string()
+            } else {
+                format!("{:.0}% frost density", settings.glass_tint * 100.0)
+            };
             draw_row_title_sub(ctx, detail_layer, body_rect, ar4, "Glass Tint", Some(&tint_sub), af4, tokens);
-            {
+            if !tokens.is_opaque() {
                 let sl_box = rect(ar4.max.x - 204.0, ar4.center().y - 15.0, 190.0, 30.0);
                 let mut t = settings.glass_tint;
                 let mut ui = Ui::new(ctx, detail_layer, Id::new("set_tint_sl"), sl_box);
@@ -2809,8 +2819,10 @@ pub fn draw_settings_window(
                 ("Close and pop to root", settings.escape_closes_window),
             ],
             SettingsDropdown::Appearance => vec![
-                ("Dark Glass", settings.dark),
-                ("Light Glass", !settings.dark),
+                ("Dark Glass", settings.dark && settings.theme_style == ThemeStyle::Glass),
+                ("Light Glass", !settings.dark && settings.theme_style == ThemeStyle::Glass),
+                ("Dark Opaque", settings.dark && settings.theme_style == ThemeStyle::Opaque),
+                ("Light Opaque", !settings.dark && settings.theme_style == ThemeStyle::Opaque),
             ],
             SettingsDropdown::SearchSensitivity => SearchSensitivity::ALL
                 .iter()
@@ -2884,8 +2896,18 @@ pub fn draw_settings_window(
             }
             {
                 let mut p = ctx.painter(pop_layer, screen);
-                p.glass(&g);
-                p.fill(pop_r, Corner::Radius(10.0), if dark { Color::rgba(0.11, 0.12, 0.13, 0.96) } else { Color::white(0.97) });
+                tokens.draw_glass_surface(&mut p, &g, pop_r, Corner::Radius(10.0));
+                p.fill(
+                    pop_r,
+                    Corner::Radius(10.0),
+                    if tokens.is_opaque() {
+                        tokens.elevated_surface()
+                    } else if dark {
+                        Color::rgba(0.11, 0.12, 0.13, 0.96)
+                    } else {
+                        Color::white(0.97)
+                    },
+                );
                 p.stroke(pop_r, Corner::Radius(10.0), 1.0, tokens.border());
                 for (rr, tl, hov, act) in row_info {
                     if hov {
@@ -2912,7 +2934,24 @@ pub fn draw_settings_window(
                         action = SettingsAction::simple_changed();
                     }
                     SettingsDropdown::Appearance => {
-                        settings.dark = i == 0;
+                        match i {
+                            0 => {
+                                settings.dark = true;
+                                settings.theme_style = ThemeStyle::Glass;
+                            }
+                            1 => {
+                                settings.dark = false;
+                                settings.theme_style = ThemeStyle::Glass;
+                            }
+                            2 => {
+                                settings.dark = true;
+                                settings.theme_style = ThemeStyle::Opaque;
+                            }
+                            _ => {
+                                settings.dark = false;
+                                settings.theme_style = ThemeStyle::Opaque;
+                            }
+                        }
                         action = SettingsAction::Changed {
                             chrome_changed: true, hotkey_changed: false, launch_login_changed: false,
                             clipboard_changed: false, indexer_changed: false, apps_changed: false,
@@ -3089,7 +3128,7 @@ pub fn draw_settings_window(
             let show_enter = !matches!(rec.feedback, HotkeyFeedback::Conflict { .. });
 
             let mut p = ctx.painter(pop_layer, screen);
-            p.glass(&g);
+            tokens.draw_glass_surface(&mut p, &g, card_r, Corner::Radius(12.0));
             p.fill(card_r, Corner::Radius(12.0), base_bg);
             if top_grad.a > 0.001 {
                 p.gradient(body_r, Corner::Radius(12.0), top_grad, bot_grad, vec2(0.0, 1.0));

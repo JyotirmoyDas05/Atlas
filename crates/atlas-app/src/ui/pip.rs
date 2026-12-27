@@ -11,7 +11,7 @@ use rust_glass::widgets::popup::popup;
 use rust_glass::{Options, Waker, run};
 
 use crate::platform::media_player::{InlineMediaPlayer, format_duration};
-use crate::services::settings::CornerStyle;
+use crate::services::settings::{CornerStyle, ThemeStyle};
 use crate::theme::PaletteTokens;
 
 pub const PIP_WIDTH: f32 = 432.0;
@@ -22,7 +22,12 @@ const SF_PRO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-
 const SF_PRO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Medium.otf");
 const SF_PRO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SF-Pro-Display-Semibold.otf");
 
-pub fn run_pip_window(path: String, start_pos: f64, dark: bool) -> Result<(), String> {
+pub fn run_pip_window(
+    path: String,
+    start_pos: f64,
+    dark: bool,
+    theme_style: ThemeStyle,
+) -> Result<(), String> {
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
     let options = Options {
         title: "Atlas Picture-in-Picture".into(),
@@ -39,7 +44,7 @@ pub fn run_pip_window(path: String, start_pos: f64, dark: bool) -> Result<(), St
         title_bar_follows_theme: false,
         ..Options::default()
     };
-    let app = PipApp::new(path, start_pos, dark, waker_slot);
+    let app = PipApp::new(path, start_pos, dark, theme_style, waker_slot);
     run(options, app)
 }
 
@@ -47,6 +52,7 @@ struct PipApp {
     path: String,
     start_pos: f64,
     dark: bool,
+    theme_style: ThemeStyle,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     waker_registered: bool,
     player: Option<InlineMediaPlayer>,
@@ -61,12 +67,14 @@ impl PipApp {
         path: String,
         start_pos: f64,
         dark: bool,
+        theme_style: ThemeStyle,
         waker_slot: Arc<Mutex<Option<Waker>>>,
     ) -> Self {
         Self {
             path,
             start_pos,
             dark,
+            theme_style,
             waker_slot,
             waker_registered: false,
             player: None,
@@ -87,7 +95,8 @@ impl App for PipApp {
     }
 
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
-        crate::platform::os::apply_window_chrome(window, self.dark, false);
+        let opaque = self.theme_style == ThemeStyle::Opaque;
+        crate::platform::os::apply_window_chrome(window, self.dark, false, opaque);
         crate::platform::os::position_bottom_right(window);
         #[cfg(windows)]
         {
@@ -118,10 +127,15 @@ impl App for PipApp {
             self.player = Some(player);
         }
 
-        let tokens = PaletteTokens::new(self.dark, CornerStyle::Squircle);
+        let tokens = PaletteTokens::new(self.dark, CornerStyle::Squircle, self.theme_style);
         ctx.theme.dark = self.dark;
+        ctx.theme.reduce_transparency = tokens.is_opaque();
         ctx.theme.regular = tokens.floating_glass();
-        ctx.clear_color = Color::rgba(0.04, 0.04, 0.05, 0.94);
+        ctx.clear_color = if tokens.is_opaque() {
+            Color::hex(0x0A0A0C)
+        } else {
+            Color::rgba(0.04, 0.04, 0.05, 0.94)
+        };
 
         if ctx.input.take_key(Key::Escape) {
             if let Some(p) = self.player.take() {
@@ -190,7 +204,7 @@ impl App for PipApp {
             g.darkness = if self.dark { 1.0 } else { 0.0 };
             ctx.prepare_glass(Id::new("glass_pip_close"), &mut g, false);
             let mut p = ctx.painter(bar_layer, screen);
-            p.glass(&g);
+            tokens.draw_glass_surface(&mut p, &g, close_r, Corner::Capsule);
             p.icon(close_r.center(), 12.5, Icon::Close, tokens.text_primary());
         }
         if close_resp.clicked {
@@ -260,7 +274,7 @@ impl App for PipApp {
             g.darkness = if self.dark { 1.0 } else { 0.0 };
             ctx.prepare_glass(Id::new("glass_pip_bar"), &mut g, false);
             let mut p = ctx.painter(bar_layer, screen);
-            p.glass(&g);
+            tokens.draw_glass_surface(&mut p, &g, bar_r, Corner::Capsule);
             p.icon(
                 play_r.center(),
                 13.5,

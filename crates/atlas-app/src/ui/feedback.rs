@@ -1387,11 +1387,17 @@ pub fn draw_feedback_view(
 
         {
             let mut p = ctx.painter(pop_layer, screen);
-            p.glass(&g);
+            tokens.draw_glass_surface(&mut p, &g, pop_r, Corner::Radius(10.0));
             p.fill(
                 pop_r,
                 Corner::Radius(10.0),
-                if dark { Color::rgba(0.11, 0.12, 0.13, 0.94) } else { Color::white(0.95) },
+                if tokens.is_opaque() {
+                    tokens.elevated_surface()
+                } else if dark {
+                    Color::rgba(0.11, 0.12, 0.13, 0.94)
+                } else {
+                    Color::white(0.95)
+                },
             );
             p.stroke(pop_r, Corner::Radius(10.0), 1.0, tokens.border());
             let sx = pop_r.min.x + 14.0;

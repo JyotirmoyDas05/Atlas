@@ -1,13 +1,16 @@
-//! Tinycast-inspired design tokens: deep scrim over behind-window Acrylic blur + Liquid Glass controls.
+//! Tinycast-inspired design tokens: deep scrim over behind-window Acrylic/Wayland blur
+//! + Liquid Glass controls, with a crisp zero-blur Opaque matte theme variant.
 
-use rust_glass::{Color, Corner, Material};
+use rust_glass::{Color, Corner, Glass, Material, Painter, Rect};
 
-use crate::services::settings::CornerStyle;
+use crate::services::settings::{CornerStyle, ThemeStyle};
 
 pub const PANEL_WIDTH: f32 = 750.0;
 pub const PANEL_HEIGHT: f32 = 475.0;
 /// Squircle window corner radius (pt).
 pub const WINDOW_RADIUS: f32 = 24.0;
+/// Circular window corner radius (pt) used in `CornerStyle::Rounded` on Linux/Wayland.
+pub const LINUX_ROUNDED_RADIUS: f32 = 12.0;
 pub const COMPACT_HEIGHT: f32 = 60.0;
 
 pub const HEADER_HEIGHT: f32 = 52.0;
@@ -28,15 +31,24 @@ pub const CLIPBOARD_LIST_WIDTH: f32 = 290.0;
 pub struct PaletteTokens {
     pub dark: bool,
     pub corner_style: CornerStyle,
+    pub theme_style: ThemeStyle,
 }
 
 impl PaletteTokens {
-    pub const fn new(dark: bool, corner_style: CornerStyle) -> Self {
-        Self { dark, corner_style }
+    pub const fn new(dark: bool, corner_style: CornerStyle, theme_style: ThemeStyle) -> Self {
+        Self {
+            dark,
+            corner_style,
+            theme_style,
+        }
     }
 
     pub const fn is_rounded(self) -> bool {
         matches!(self.corner_style, CornerStyle::Rounded)
+    }
+
+    pub const fn is_opaque(self) -> bool {
+        matches!(self.theme_style, ThemeStyle::Opaque)
     }
 
     pub const fn row_corner(self) -> Corner {
@@ -87,8 +99,15 @@ impl PaletteTokens {
         }
     }
 
-    /// Deep Tinycast obsidian scrim over Windows 11 Acrylic blur (removes greyish cast while keeping live blur).
+    /// Window background fill (translucent scrim over OS blur in Glass mode; solid matte in Opaque mode).
     pub fn panel_scrim(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark {
+                Color::hex(0x141416)
+            } else {
+                Color::hex(0xF4F4F6)
+            };
+        }
         if self.dark {
             Color::rgba(0.0, 0.0, 0.0, 0.48)
         } else {
@@ -96,8 +115,11 @@ impl PaletteTokens {
         }
     }
 
-    /// Matching scrim for Squircle mode (matches Rounded mode's DWMSBT_TRANSIENTWINDOW + panel_scrim tone).
+    /// Matching scrim for Squircle mode (translucent over compositor blur in Glass mode; solid matte in Opaque mode).
     pub fn squircle_scrim(self) -> Color {
+        if self.is_opaque() {
+            return self.panel_scrim();
+        }
         if self.dark {
             Color::rgba(0.075, 0.075, 0.08, 0.68)
         } else {
@@ -105,12 +127,24 @@ impl PaletteTokens {
         }
     }
 
+    /// Solid elevated surface color for floating bars, modals, dropdowns, and toasts in Opaque mode.
+    pub fn elevated_surface(self) -> Color {
+        if self.dark {
+            Color::hex(0x202025)
+        } else {
+            Color::hex(0xFFFFFF)
+        }
+    }
+
     pub fn selection(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark { Color::white(0.115) } else { Color::black(0.085) };
+        }
         if self.dark { Color::white(0.105) } else { Color::black(0.085) }
     }
 
     pub fn row_hover(self) -> Color {
-        if self.dark { Color::white(0.05) } else { Color::black(0.04) }
+        if self.dark { Color::white(0.055) } else { Color::black(0.045) }
     }
 
     pub fn separator(self) -> Color {
@@ -118,10 +152,16 @@ impl PaletteTokens {
     }
 
     pub fn control_surface(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark { Color::hex(0x26262C) } else { Color::hex(0xE8E8ED) };
+        }
         if self.dark { Color::white(0.10) } else { Color::black(0.075) }
     }
 
     pub fn border(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark { Color::white(0.14) } else { Color::black(0.14) };
+        }
         if self.dark { Color::white(0.16) } else { Color::black(0.15) }
     }
 
@@ -138,15 +178,59 @@ impl PaletteTokens {
     }
 
     pub fn card_fill(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark { Color::hex(0x1B1B1F) } else { Color::hex(0xFFFFFF) };
+        }
         if self.dark { Color::white(0.055) } else { Color::black(0.04) }
     }
 
     pub fn card_stroke(self) -> Color {
+        if self.is_opaque() {
+            return if self.dark { Color::white(0.095) } else { Color::black(0.095) };
+        }
         if self.dark { Color::white(0.10) } else { Color::black(0.10) }
+    }
+
+    /// Draws a Liquid Glass element in Glass mode, or a crisp zero-blur solid matte surface
+    /// (with soft shadow + hairline border) in Opaque mode.
+    pub fn draw_glass_surface(self, p: &mut Painter, g: &Glass, rect: Rect, corner: Corner) {
+        if self.is_opaque() {
+            let alpha = g.presence.clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                return;
+            }
+            p.fill(rect, corner, self.elevated_surface().fade(alpha));
+            p.stroke(rect, corner, 1.0, self.border().fade(alpha));
+        } else {
+            p.glass(g);
+        }
     }
 
     /// Liquid Glass material for floating bottom-bar controls (strong specular rim + refraction).
     pub fn floating_glass(self) -> Material {
+        if self.is_opaque() {
+            return Material {
+                blur: 0.0,
+                refraction: 0.0,
+                depth: 0.0,
+                outer_refraction: 0.0,
+                outer_depth: 0.0,
+                dispersion: 0.0,
+                rim: 0.0,
+                rim_width: 0.0,
+                rim_base: 0.0,
+                dark_edge: 0.0,
+                light_spill: 0.0,
+                inner_glow: 0.0,
+                inner_shadow: 0.0,
+                shadow: 0.22,
+                shadow_radius: 14.0,
+                shadow_y: 4.0,
+                tint: Some(self.elevated_surface()),
+                glass_tint_response: 0.0,
+                ..Material::REGULAR
+            };
+        }
         Material {
             blur: 4.5,
             refraction: 20.0,
