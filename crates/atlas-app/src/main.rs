@@ -53,6 +53,16 @@ fn main() -> Result<(), String> {
         );
     }
 
+    // Standalone Settings taskbar window (`atlas --settings [--tab <tab>]`)
+    if args.iter().any(|a| a == "--settings") {
+        let initial_tab = args
+            .iter()
+            .position(|a| a == "--tab")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| ui::settings_window::parse_settings_tab_arg(s));
+        return ui::settings_window::run_settings_window(dir, initial_tab);
+    }
+
     // Unix IPC CLI flags (`--toggle`, `--cmd <id>`) and single-instance parity
     #[cfg(unix)]
     {
@@ -200,6 +210,7 @@ fn main() -> Result<(), String> {
         always_on_top: true,
         center_on_screen: false,
         title_bar_follows_theme: false,
+        icon: platform::build_app_window_icon(),
         ..Options::default()
     };
 

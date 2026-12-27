@@ -56,8 +56,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -83,14 +83,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, FindWindowW, GWL_EXSTYLE,
+    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, MSG, SW_MINIMIZE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_HOTKEY, WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    LLKHF_ALTDOWN, MSG, PostThreadMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_QUIT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result as WinResult, implement};
 
@@ -113,9 +115,139 @@ fn pending_hotkey_slot() -> &'static Mutex<Option<String>> {
     PENDING_HOTKEY_TARGET.get_or_init(|| Mutex::new(None))
 }
 
-/// Temporarily pauses global hotkey interception while the Settings Hotkey Recorder popover is open.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordedKeyEvent {
+    pub vk: u32,
+    pub down: bool,
+    pub is_extended: bool,
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+static RECORD_HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static RECORDED_KEYS: OnceLock<Mutex<Vec<RecordedKeyEvent>>> = OnceLock::new();
+static RECORD_WAKE: OnceLock<Mutex<Option<WakeCallback>>> = OnceLock::new();
+
+fn recorded_keys_slot() -> &'static Mutex<Vec<RecordedKeyEvent>> {
+    RECORDED_KEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_wake_slot() -> &'static Mutex<Option<WakeCallback>> {
+    RECORD_WAKE.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "system" fn record_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && HOTKEY_RECORDING.load(Ordering::Acquire) {
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let down = wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize;
+        let up = wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize;
+        if up {
+            // NEVER swallow WM_KEYUP / WM_SYSKEYUP — swallowing key-up leaves Windows'
+            // async modifier state stuck down (breaking Alt+Tab and normal typing!).
+            if let Ok(mut q) = recorded_keys_slot().try_lock() {
+                q.push(RecordedKeyEvent {
+                    vk: k.vkCode,
+                    down: false,
+                    is_extended: (k.flags.0 & 1) != 0,
+                });
+            }
+            if let Ok(g) = record_wake_slot().try_lock()
+                && let Some(wake) = g.as_ref()
+            {
+                wake();
+            }
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        if down {
+            // Let Escape / Enter (non-numpad) / Backspace flow normally to Settings UI
+            let is_extended = (k.flags.0 & 1) != 0;
+            if k.vkCode == 0x1B || k.vkCode == 0x08 || (k.vkCode == 0x0D && !is_extended) {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            // Never block Alt+Tab so window switching always works
+            let alt_down =
+                (k.flags.0 & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+            if k.vkCode == 0x09 && alt_down {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+
+            if let Ok(mut q) = recorded_keys_slot().try_lock() {
+                q.push(RecordedKeyEvent {
+                    vk: k.vkCode,
+                    down: true,
+                    is_extended,
+                });
+            }
+            if let Ok(g) = record_wake_slot().try_lock()
+                && let Some(wake) = g.as_ref()
+            {
+                wake();
+            }
+
+            // Let Ctrl/Alt/Shift key-down pass through so Windows' modifier state stays 100% in sync;
+            // only swallow LWin/RWin and non-modifier main keys so Start Menu, Copilot Settings,
+            // CapsLock LED, and other apps' global shortcuts never trigger while recording.
+            if matches!(k.vkCode, 0xA0..=0xA5) {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Registers an optional UI wake callback used by the low-level hotkey recording hook.
+pub fn set_hotkey_recording_wake(wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    if let Ok(mut g) = record_wake_slot().lock() {
+        *g = wake;
+    }
+}
+
+/// Drains raw low-level key events captured while the Hotkey Recorder popover is open.
+pub fn drain_recorded_keys() -> Vec<RecordedKeyEvent> {
+    recorded_keys_slot()
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+/// Temporarily pauses global hotkey execution and installs a dedicated low-level `WH_KEYBOARD_LL`
+/// recording hook while the Settings Hotkey Recorder popover is open so Copilot, LWin/RWin,
+/// CapsLock, F1-F24, and system shortcuts can be captured cleanly without OS interference.
 pub fn set_hotkey_recording(recording: bool) {
-    HOTKEY_RECORDING.store(recording, Ordering::Release);
+    let was = HOTKEY_RECORDING.swap(recording, Ordering::AcqRel);
+    if recording && !was {
+        if let Ok(mut q) = recorded_keys_slot().lock() {
+            q.clear();
+        }
+        std::thread::spawn(|| unsafe {
+            let tid = GetCurrentThreadId();
+            RECORD_HOOK_TID.store(tid, Ordering::Release);
+            let hinst: HINSTANCE = GetModuleHandleW(None)
+                .map(Into::into)
+                .unwrap_or_default();
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_hook_proc), hinst, 0).ok();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Some(h) = hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
+            let _ = RECORD_HOOK_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+        });
+    } else if !recording && was {
+        let tid = RECORD_HOOK_TID.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Ok(mut q) = recorded_keys_slot().lock() {
+            q.clear();
+        }
+    }
 }
 
 pub fn take_pending_hotkey_target() -> Option<String> {
@@ -383,10 +515,25 @@ pub fn hwnd_from_window(window: &Window) -> Option<HWND> {
 /// Configures live acrylic backdrop + window shape (native rounded or squircle region),
 /// dark/light immersive theme, and hides the palette from Taskbar & Alt+Tab.
 pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: bool) {
+    apply_window_chrome_impl(window, dark, squircle, opaque, false);
+}
+
+fn apply_window_chrome_impl(
+    window: &Window,
+    dark: bool,
+    squircle: bool,
+    opaque: bool,
+    taskbar_app: bool,
+) {
+    if window.is_minimized() == Some(true) || window.inner_size().width == 0 {
+        return;
+    }
     let Some(hwnd) = hwnd_from_window(window) else {
         return;
     };
-    ATLAS_MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if !taskbar_app {
+        ATLAS_MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+    }
     unsafe {
         // squircle: borderless WS_POPUP + MARGINS(0) so DWM doesn't fill outer corners black;
         // rounded: WS_THICKFRAME + MARGINS(-1) for native DWM Acrylic + round corners + shadow.
@@ -396,14 +543,26 @@ pub fn apply_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: 
         } else {
             style |= WS_THICKFRAME.0 as isize;
         }
-        style &= !(WS_SYSMENU.0 as isize);
+        if taskbar_app {
+            // Convert borderless WS_POPUP into a genuine overlapped taskbar window
+            // (WM_NCCALCSIZE=0 keeps it 100% frameless while preserving Taskbar minimize/restore!)
+            style &= !(WS_POPUP.0 as isize);
+            style |= (WS_CAPTION.0 | WS_MINIMIZEBOX.0 | WS_SYSMENU.0) as isize;
+        } else {
+            style &= !(WS_SYSMENU.0 as isize);
+        }
         SetWindowLongPtrW(hwnd, GWL_STYLE, style);
         let _ = SetWindowSubclass(hwnd, Some(chrome_subclass_proc), CHROME_SUBCLASS_ID, 0);
 
-        // Hide from Taskbar & Alt+Tab
+        // Taskbar app windows (Settings) stay in Taskbar & Alt+Tab; palette stays hidden.
         let mut ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        ex_style |= WS_EX_TOOLWINDOW.0 as isize;
-        ex_style &= !(WS_EX_APPWINDOW.0 as isize);
+        if taskbar_app {
+            ex_style &= !(WS_EX_TOOLWINDOW.0 as isize);
+            ex_style |= WS_EX_APPWINDOW.0 as isize;
+        } else {
+            ex_style |= WS_EX_TOOLWINDOW.0 as isize;
+            ex_style &= !(WS_EX_APPWINDOW.0 as isize);
+        }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
 
         let m = if squircle { 0 } else { -1 };
@@ -586,23 +745,145 @@ fn restore_main_window_after_dialog() {
     force_foreground_focus_hwnd(hwnd, false);
 }
 
-/// Parses a hotkey spec like `"Alt+Space"`, `"Ctrl+Shift+V"`, `"Alt+F2"` into `(vk, mods)`.
+const MOD_BIT_ALT: u32 = 1 << 0;
+const MOD_BIT_CTRL: u32 = 1 << 1;
+const MOD_BIT_SHIFT: u32 = 1 << 2;
+const MOD_BIT_WIN: u32 = 1 << 3;
+const MOD_BIT_LALT: u32 = 1 << 4;
+const MOD_BIT_RALT: u32 = 1 << 5;
+const MOD_BIT_LCTRL: u32 = 1 << 6;
+const MOD_BIT_RCTRL: u32 = 1 << 7;
+const MOD_BIT_LSHIFT: u32 = 1 << 8;
+const MOD_BIT_RSHIFT: u32 = 1 << 9;
+const MOD_BIT_LWIN: u32 = 1 << 10;
+const MOD_BIT_RWIN: u32 = 1 << 11;
+const MOD_BIT_DOUBLE_TAP: u32 = 1 << 16;
+
+fn is_single_key_allowed_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x13 | 0x14 | 0x2C | 0x2D | 0x60..=0x6F | 0x70..=0x87 | 0x91
+    )
+}
+
+/// Parses a hotkey spec like `"Alt+Space"`, `"Ctrl+Alt+Shift+F7"`, `"LWin+RWin"`,
+/// `"Ctrl+Ctrl"`, `"Copilot"`, `"CapsLock"`, or `"Num5"` into `(vk, mods)`.
 pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    let parts: Vec<String> = spec
+        .split('+')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+
+    // Special Copilot hardware key (LWin + LShift + F23)
+    if parts.len() == 1 && parts[0] == "copilot" {
+        return Some((0x86, MOD_BIT_WIN | MOD_BIT_SHIFT)); // VK_F23
+    }
+
+    // Double-tap modifier shortcuts (e.g. "Ctrl+Ctrl", "Alt+Alt", "Shift+Shift", "Win+Win")
+    if parts.len() == 2 && parts[0] == parts[1] {
+        let tap_vk = match parts[0].as_str() {
+            "ctrl" | "control" => Some(VK_CONTROL.0 as u32),
+            "lctrl" => Some(0xA2),
+            "rctrl" => Some(0xA3),
+            "alt" | "option" => Some(VK_MENU.0 as u32),
+            "lalt" => Some(0xA4),
+            "ralt" => Some(0xA5),
+            "shift" => Some(VK_SHIFT.0 as u32),
+            "lshift" => Some(0xA0),
+            "rshift" => Some(0xA1),
+            "win" | "super" | "meta" => Some(0x5B), // VK_LWIN (hook matches either L/R Win)
+            "lwin" => Some(0x5B),
+            "rwin" => Some(0x5C),
+            _ => None,
+        };
+        if let Some(vk) = tap_vk {
+            return Some((vk, MOD_BIT_DOUBLE_TAP));
+        }
+    }
+
+    // Dual-side modifier combos (e.g. "LWin+RWin", "LCtrl+RCtrl", "LAlt+RAlt", "LShift+RShift")
+    if parts.len() == 2 {
+        match (parts[0].as_str(), parts[1].as_str()) {
+            ("lwin", "rwin") | ("rwin", "lwin") => return Some((0x5C, MOD_BIT_LWIN)),
+            ("lctrl", "rctrl") | ("rctrl", "lctrl") => return Some((0xA3, MOD_BIT_LCTRL)),
+            ("lalt", "ralt") | ("ralt", "lalt") => return Some((0xA5, MOD_BIT_LALT)),
+            ("lshift", "rshift") | ("rshift", "lshift") => return Some((0xA1, MOD_BIT_LSHIFT)),
+            _ => {}
+        }
+    }
+
     let mut mods: u32 = 0;
     let mut vk: Option<u32> = None;
-    for part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "alt" | "option" => mods |= 1,
-            "ctrl" | "control" => mods |= 2,
-            "shift" => mods |= 4,
+    for part in &parts {
+        match part.as_str() {
+            "alt" | "option" => mods |= MOD_BIT_ALT,
+            "lalt" => mods |= MOD_BIT_LALT,
+            "ralt" => mods |= MOD_BIT_RALT,
+            "ctrl" | "control" => mods |= MOD_BIT_CTRL,
+            "lctrl" => mods |= MOD_BIT_LCTRL,
+            "rctrl" => mods |= MOD_BIT_RCTRL,
+            "shift" => mods |= MOD_BIT_SHIFT,
+            "lshift" => mods |= MOD_BIT_LSHIFT,
+            "rshift" => mods |= MOD_BIT_RSHIFT,
+            "win" | "super" | "meta" | "mod4" => mods |= MOD_BIT_WIN,
+            "lwin" => mods |= MOD_BIT_LWIN,
+            "rwin" => mods |= MOD_BIT_RWIN,
+            "copilot" => {
+                mods |= MOD_BIT_WIN | MOD_BIT_SHIFT;
+                vk = Some(0x86);
+            }
             "space" => vk = Some(VK_SPACE.0 as u32),
             "tab" => vk = Some(0x09),
-            "enter" | "return" => vk = Some(0x0D),
+            "enter" | "return" | "numenter" | "numpadenter" => vk = Some(0x0D),
+            "capslock" | "caps" => vk = Some(0x14),
+            "pause" => vk = Some(0x13),
+            "pageup" | "pgup" => vk = Some(0x21),
+            "pagedown" | "pgdn" => vk = Some(0x22),
+            "end" => vk = Some(0x23),
+            "home" => vk = Some(0x24),
+            "left" => vk = Some(0x25),
+            "up" => vk = Some(0x26),
+            "right" => vk = Some(0x27),
+            "down" => vk = Some(0x28),
+            "printscreen" | "prtsc" => vk = Some(0x2C),
+            "insert" | "ins" => vk = Some(0x2D),
+            "delete" | "del" => vk = Some(0x2E),
+            "scrolllock" => vk = Some(0x91),
+            "num0" | "numpad0" => vk = Some(0x60),
+            "num1" | "numpad1" => vk = Some(0x61),
+            "num2" | "numpad2" => vk = Some(0x62),
+            "num3" | "numpad3" => vk = Some(0x63),
+            "num4" | "numpad4" => vk = Some(0x64),
+            "num5" | "numpad5" => vk = Some(0x65),
+            "num6" | "numpad6" => vk = Some(0x66),
+            "num7" | "numpad7" => vk = Some(0x67),
+            "num8" | "numpad8" => vk = Some(0x68),
+            "num9" | "numpad9" => vk = Some(0x69),
+            "num*" | "numpad*" | "numpadmultiply" => vk = Some(0x6A),
+            "num+" | "numpad+" | "numpadadd" => vk = Some(0x6B),
+            "num-" | "numpad-" | "numpadsubtract" => vk = Some(0x6D),
+            "num." | "numpad." | "numpaddecimal" => vk = Some(0x6E),
+            "num/" | "numpad/" | "numpaddivide" => vk = Some(0x6F),
+            ";" => vk = Some(0xBA),
+            "=" => vk = Some(0xBB),
+            "," => vk = Some(0xBC),
+            "-" => vk = Some(0xBD),
+            "." => vk = Some(0xBE),
+            "/" => vk = Some(0xBF),
+            "`" => vk = Some(0xC0),
+            "[" => vk = Some(0xDB),
+            "\\" => vk = Some(0xDC),
+            "]" => vk = Some(0xDD),
+            "'" => vk = Some(0xDE),
             s if s.starts_with('f') && s.len() <= 3 => {
                 if let Ok(n) = s[1..].parse::<u32>()
-                    && (1..=12).contains(&n)
+                    && (1..=24).contains(&n)
                 {
-                    vk = Some(0x6F + n); // VK_F1 = 0x70
+                    vk = Some(0x6F + n); // VK_F1 = 0x70 .. VK_F24 = 0x87
                 }
             }
             s if s.len() == 1 => {
@@ -615,7 +896,7 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
         }
     }
     let key = vk?;
-    if mods == 0 {
+    if mods == 0 && !is_single_key_allowed_vk(key) {
         return None;
     }
     Some((key, mods))
@@ -693,41 +974,126 @@ pub fn set_launch_at_login(enabled: bool) {
     }
 }
 
+fn match_hotkey_mods(want_mods: u32, k: &KBDLLHOOKSTRUCT) -> bool {
+    let lalt = unsafe { GetAsyncKeyState(0xA4) } < 0;
+    let ralt = unsafe { GetAsyncKeyState(0xA5) } < 0;
+    let alt = lalt || ralt || (k.flags.0 & LLKHF_ALTDOWN.0) != 0;
+    let lctrl = unsafe { GetAsyncKeyState(0xA2) } < 0;
+    let rctrl = unsafe { GetAsyncKeyState(0xA3) } < 0;
+    let ctrl = lctrl || rctrl || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+    let lshift = unsafe { GetAsyncKeyState(0xA0) } < 0;
+    let rshift = unsafe { GetAsyncKeyState(0xA1) } < 0;
+    let shift = lshift || rshift || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+    let lwin = unsafe { GetAsyncKeyState(0x5B) } < 0;
+    let rwin = unsafe { GetAsyncKeyState(0x5C) } < 0;
+    let win = lwin || rwin;
+
+    let want_alt = (want_mods & (MOD_BIT_ALT | MOD_BIT_LALT | MOD_BIT_RALT)) != 0;
+    let want_ctrl = (want_mods & (MOD_BIT_CTRL | MOD_BIT_LCTRL | MOD_BIT_RCTRL)) != 0;
+    let want_shift = (want_mods & (MOD_BIT_SHIFT | MOD_BIT_LSHIFT | MOD_BIT_RSHIFT)) != 0;
+    let want_win = (want_mods & (MOD_BIT_WIN | MOD_BIT_LWIN | MOD_BIT_RWIN)) != 0;
+
+    if alt != want_alt || ctrl != want_ctrl || shift != want_shift || win != want_win {
+        return false;
+    }
+    if (want_mods & MOD_BIT_LALT) != 0 && !lalt {
+        return false;
+    }
+    if (want_mods & MOD_BIT_RALT) != 0 && !ralt {
+        return false;
+    }
+    if (want_mods & MOD_BIT_LCTRL) != 0 && !lctrl {
+        return false;
+    }
+    if (want_mods & MOD_BIT_RCTRL) != 0 && !rctrl {
+        return false;
+    }
+    if (want_mods & MOD_BIT_LSHIFT) != 0 && !lshift {
+        return false;
+    }
+    if (want_mods & MOD_BIT_RSHIFT) != 0 && !rshift {
+        return false;
+    }
+    if (want_mods & MOD_BIT_LWIN) != 0 && !lwin {
+        return false;
+    }
+    if (want_mods & MOD_BIT_RWIN) != 0 && !rwin {
+        return false;
+    }
+    true
+}
+
+fn canonical_tap_vk(vk: u32) -> Option<u32> {
+    match vk {
+        0xA2 | 0xA3 => Some(VK_CONTROL.0 as u32),
+        0xA4 | 0xA5 => Some(VK_MENU.0 as u32),
+        0xA0 | 0xA1 => Some(VK_SHIFT.0 as u32),
+        0x5B | 0x5C => Some(0x5B),
+        _ => None,
+    }
+}
+
+static LAST_TAP_VK: AtomicU32 = AtomicU32::new(0);
+static LAST_TAP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms_monotonic() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && !HOTKEY_RECORDING.load(Ordering::Acquire) {
-        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize;
+        // NEVER swallow key-up events — always let Windows reset key/modifier state cleanly!
+        if !down {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let want_vk = HOTKEY_VK.load(Ordering::Acquire);
         let want_mods = HOTKEY_MODS.load(Ordering::Acquire);
-        let alt_down =
-            (k.flags.0 & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
-        let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-        let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-        let cur_mods = (if alt_down { 1 } else { 0 })
-            | (if ctrl_down { 2 } else { 0 })
-            | (if shift_down { 4 } else { 0 });
 
-        if k.vkCode == want_vk && cur_mods == want_mods {
-            if down
-                && let Some(cb) = HOTKEY_CALLBACK.get()
-            {
+        // Check double-tap modifier match (e.g. Ctrl+Ctrl, Win+Win)
+        let mut double_tap_hit: Option<u32> = None;
+        if let Some(canon) = canonical_tap_vk(k.vkCode) {
+            let now = now_ms_monotonic();
+            let prev_vk = LAST_TAP_VK.swap(canon, Ordering::AcqRel);
+            let prev_ms = LAST_TAP_MS.swap(now, Ordering::AcqRel);
+            if prev_vk == canon && now.saturating_sub(prev_ms) <= 400 && now.saturating_sub(prev_ms) >= 35 {
+                double_tap_hit = Some(canon);
+                LAST_TAP_VK.store(0, Ordering::Release);
+            }
+        } else {
+            LAST_TAP_VK.store(0, Ordering::Release);
+        }
+
+        let launcher_matched = if (want_mods & MOD_BIT_DOUBLE_TAP) != 0 {
+            double_tap_hit.is_some_and(|c| c == want_vk || k.vkCode == want_vk)
+        } else {
+            k.vkCode == want_vk && match_hotkey_mods(want_mods, k)
+        };
+
+        if launcher_matched {
+            if let Some(cb) = HOTKEY_CALLBACK.get() {
                 log::info!("Global launcher hotkey fired (vk={want_vk:#X}, mods={want_mods})");
                 cb();
             }
             return LRESULT(1);
         }
 
-        if cur_mods != 0
-            && let Ok(list) = command_hotkeys_slot().try_lock()
-            && let Some((_, _, target)) = list.iter().find(|(vk, m, _)| *vk == k.vkCode && *m == cur_mods)
+        if let Ok(list) = command_hotkeys_slot().try_lock()
+            && let Some((_, _, target)) = list.iter().find(|(vk, m, _)| {
+                if (*m & MOD_BIT_DOUBLE_TAP) != 0 {
+                    double_tap_hit.is_some_and(|c| c == *vk || k.vkCode == *vk)
+                } else {
+                    *vk == k.vkCode && match_hotkey_mods(*m, k)
+                }
+            })
         {
-            if down {
-                if let Ok(mut slot) = pending_hotkey_slot().try_lock() {
-                    *slot = Some(target.clone());
-                }
-                if let Some(cb) = HOTKEY_CALLBACK.get() {
-                    cb();
-                }
+            if let Ok(mut slot) = pending_hotkey_slot().try_lock() {
+                *slot = Some(target.clone());
+            }
+            if let Some(cb) = HOTKEY_CALLBACK.get() {
+                cb();
             }
             return LRESULT(1);
         }
@@ -1396,3 +1762,25 @@ pub fn hide_window(_window: &Window) {}
 
 /// No-op on Windows (`winit::Window::set_visible(true)` shows the HWND directly).
 pub fn show_window(_window: &Window) {}
+
+/// Configures Liquid Glass / Acrylic / Opaque chrome for a standalone taskbar app window
+/// (like Atlas Settings) that stays visible in the Taskbar & Alt+Tab and can be minimized independently.
+pub fn apply_app_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: bool) {
+    apply_window_chrome_impl(window, dark, squircle, opaque, true);
+}
+
+/// Restores and focuses an already-open `"Atlas Settings"` window if present.
+pub fn focus_existing_settings_window() -> bool {
+    unsafe {
+        let title = to_wide("Atlas Settings");
+        let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}

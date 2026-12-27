@@ -14,7 +14,7 @@ A native **Windows 11** and **Linux (Wayland / Hyprland)** command palette and l
 ## Raycast Port Progress
 
 <!-- PROGRESS_SUMMARY:START -->
-> **Overall Parity:** **52.3%** (`127` complete · `0` in progress · `116` planned — `243` tracked non-AI Raycast features across `28` modules)*
+> **Overall Parity:** **52.7%** (`129` complete · `0` in progress · `116` planned — `245` tracked non-AI Raycast features across `28` modules)*
 >
 > Interactive map: [Live Progress Map](https://jyotirmoydas05.github.io/Atlas/progress.html) (source of truth: [`docs/progress.json`](docs/progress.json))
 
@@ -22,32 +22,32 @@ A native **Windows 11** and **Linux (Wayland / Hyprland)** command palette and l
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/progress-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/progress-light.svg" />
-  <img alt="Atlas Raycast Port Progress: 127/243 complete, 0 in progress (52.3% parity)" src="docs/progress-dark.svg" width="100%" />
+  <img alt="Atlas Raycast Port Progress: 129/245 complete, 0 in progress (52.7% parity)" src="docs/progress-dark.svg" width="100%" />
 </picture>
 </a>
 
 <sub>*Tracked denominator covers known non-AI Raycast sub-features declared in <code>docs/progress.json</code>; parity counts Complete as <code>1.0</code>, In Progress as <code>0.5</code>, and Planned as <code>0.0</code>. Regenerate with <code>python tools/progress.py</code>.</sub>
 
 <details>
-<summary><strong>Detailed Feature Breakdown (243 Tracked Features across 28 Modules)</strong></summary>
+<summary><strong>Detailed Feature Breakdown (245 Tracked Features across 28 Modules)</strong></summary>
 
-### Large subsystems (`67/109` done · `61.5%`)
+### Large subsystems (`68/110` done · `61.8%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
 | `FileSearch` | 100% | 27 | 0 | 0 | Full-drive NTFS indexing, split-pane search UI, rich media previews, inline playback, and file actions. |
-| `CoreLauncher` | 100% | 22 | 0 | 0 | Windowing, Liquid Glass compositing (Windows 11 & Linux/Hyprland), app discovery, frecency, and input ergonomics. |
+| `CoreLauncher` | 100% | 23 | 0 | 0 | Windowing, Liquid Glass compositing (Windows 11 & Linux/Hyprland), app discovery, frecency, and input ergonomics. |
 | `WindowMgmt` | 0% | 0 | 0 | 16 | Raycast-style keyboard window snapping, multi-display movement, and saved workspace layouts. |
 | `Extensions` | 0% | 0 | 0 | 16 | Sandboxed plugin runtime, declarative UI components, store browser, and developer tooling. |
 | `Actions` | 100% | 14 | 0 | 0 | Scrollable, searchable Ctrl+K context action menu with keycap chips and live chord dispatch. |
 | `SystemShell` | 28.6% | 4 | 0 | 10 | Windows power, audio, display, startup, and installed app lifecycle controls. |
 
-### Medium modules (`49/75` done · `65.3%`)
+### Medium modules (`50/76` done · `65.8%`)
 
 | Module | Progress | Done | In Progress | Planned | Summary |
 |---|---:|---:|---:|---:|---|
 | `Clipboard` | 100% | 17 | 0 | 0 | Bounded disk-persisted clipboard history (0700/0600, atomic debounced writes) with rich types, OpenGraph link previews, filters, and media playback. |
-| `Settings` | 100% | 13 | 0 | 0 | Tinycast-ratio multi-tab Liquid Glass Settings window with global search, aliases, hotkeys, appearance, and per-extension panes. |
+| `Settings` | 100% | 14 | 0 | 0 | Tinycast-ratio multi-tab Liquid Glass Settings window with global search, aliases, hotkeys, appearance, and per-extension panes. |
 | `Quicklinks` | 62.5% | 5 | 0 | 3 | Saved URL/file shortcuts with dynamic placeholders and management UI. |
 | `Calculator` | 100% | 11 | 0 | 0 | Natural-language math, typed units, live fiat/crypto currencies, timezones & date math, colors, weather, stocks, history, and Settings. |
 | `Snippets` | 37.5% | 3 | 0 | 5 | Reusable text snippets with keyword auto-expansion and dynamic placeholders. |

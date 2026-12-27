@@ -7,6 +7,20 @@ use crate::accessibility::Action;
 use crate::context::Id;
 use crate::geometry::{Vec2, vec2};
 
+/// Side-specific modifier key (left vs right Ctrl, Alt, Shift, Win/Super).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum ModifierKey {
+    LCtrl,
+    RCtrl,
+    LAlt,
+    RAlt,
+    LShift,
+    RShift,
+    LSuper,
+    RSuper,
+}
+
 /// A key that widgets react to. Letters arrive lowercase in [`Key::Char`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -17,6 +31,11 @@ pub enum Key {
     Space,
     Backspace,
     Delete,
+    Insert,
+    CapsLock,
+    PrintScreen,
+    Pause,
+    ScrollLock,
     Left,
     Right,
     Up,
@@ -25,6 +44,14 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    /// Function keys F1..=F24 (including F23 used by the Windows Copilot key).
+    Fn(u8),
+    /// Numpad keys (`'0'..='9'`, `'+'`, `'-'`, `'*'`, `'/'`, `'.'`).
+    Numpad(char),
+    /// Numpad Enter.
+    NumpadEnter,
+    /// Side-specific modifier key press (emitted on non-repeat keydown).
+    Modifier(ModifierKey),
     /// A character key, lowercase.
     Char(char),
 }
@@ -38,8 +65,26 @@ pub struct Modifiers {
     pub ctrl: bool,
     /// Alt, or Option on macOS.
     pub alt: bool,
+    /// Windows / Super / Meta key.
+    pub super_key: bool,
     /// The key for shortcuts: Command on macOS, Control elsewhere.
     pub command: bool,
+    /// Left Control held.
+    pub left_ctrl: bool,
+    /// Right Control held.
+    pub right_ctrl: bool,
+    /// Left Alt held.
+    pub left_alt: bool,
+    /// Right Alt held.
+    pub right_alt: bool,
+    /// Left Shift held.
+    pub left_shift: bool,
+    /// Right Shift held.
+    pub right_shift: bool,
+    /// Left Super / Windows held.
+    pub left_super: bool,
+    /// Right Super / Windows held.
+    pub right_super: bool,
 }
 
 /// Something that happened since the last frame. Positions are in points.

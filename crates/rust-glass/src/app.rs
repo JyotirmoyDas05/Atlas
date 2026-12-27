@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WKey, NamedKey};
+use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::Theme as WinitTheme;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -21,7 +21,7 @@ use crate::context::{Context, Cursor, HostCommand, Waker};
 use crate::geometry::{Rect, vec2};
 pub use crate::gpu::{FrameStats, Quality};
 use crate::gpu::{Gpu, Renderer};
-use crate::input::{Event, Key, Modifiers};
+use crate::input::{Event, Key, ModifierKey};
 
 /// Timings of recent frames, passed to [`App::update`].
 ///
@@ -926,11 +926,77 @@ impl<A: App> Host<A> {
                         let _ = l.window.drag_window();
                     }
                 }
+                HostCommand::Minimize => {
+                    if let Some(l) = &self.live {
+                        l.window.set_minimized(true);
+                    }
+                }
             }
         }
     }
 
-    fn key(&mut self, k: &WKey) -> Option<Key> {
+    fn key(&mut self, k: &WKey, phys: PhysicalKey, repeat: bool) -> Option<Key> {
+        if let PhysicalKey::Code(code) = phys {
+            let mapped = match code {
+                KeyCode::F1 => Some(Key::Fn(1)),
+                KeyCode::F2 => Some(Key::Fn(2)),
+                KeyCode::F3 => Some(Key::Fn(3)),
+                KeyCode::F4 => Some(Key::Fn(4)),
+                KeyCode::F5 => Some(Key::Fn(5)),
+                KeyCode::F6 => Some(Key::Fn(6)),
+                KeyCode::F7 => Some(Key::Fn(7)),
+                KeyCode::F8 => Some(Key::Fn(8)),
+                KeyCode::F9 => Some(Key::Fn(9)),
+                KeyCode::F10 => Some(Key::Fn(10)),
+                KeyCode::F11 => Some(Key::Fn(11)),
+                KeyCode::F12 => Some(Key::Fn(12)),
+                KeyCode::F13 => Some(Key::Fn(13)),
+                KeyCode::F14 => Some(Key::Fn(14)),
+                KeyCode::F15 => Some(Key::Fn(15)),
+                KeyCode::F16 => Some(Key::Fn(16)),
+                KeyCode::F17 => Some(Key::Fn(17)),
+                KeyCode::F18 => Some(Key::Fn(18)),
+                KeyCode::F19 => Some(Key::Fn(19)),
+                KeyCode::F20 => Some(Key::Fn(20)),
+                KeyCode::F21 => Some(Key::Fn(21)),
+                KeyCode::F22 => Some(Key::Fn(22)),
+                KeyCode::F23 => Some(Key::Fn(23)),
+                KeyCode::F24 => Some(Key::Fn(24)),
+                KeyCode::CapsLock => Some(Key::CapsLock),
+                KeyCode::Insert => Some(Key::Insert),
+                KeyCode::PrintScreen => Some(Key::PrintScreen),
+                KeyCode::Pause => Some(Key::Pause),
+                KeyCode::ScrollLock => Some(Key::ScrollLock),
+                KeyCode::Numpad0 => Some(Key::Numpad('0')),
+                KeyCode::Numpad1 => Some(Key::Numpad('1')),
+                KeyCode::Numpad2 => Some(Key::Numpad('2')),
+                KeyCode::Numpad3 => Some(Key::Numpad('3')),
+                KeyCode::Numpad4 => Some(Key::Numpad('4')),
+                KeyCode::Numpad5 => Some(Key::Numpad('5')),
+                KeyCode::Numpad6 => Some(Key::Numpad('6')),
+                KeyCode::Numpad7 => Some(Key::Numpad('7')),
+                KeyCode::Numpad8 => Some(Key::Numpad('8')),
+                KeyCode::Numpad9 => Some(Key::Numpad('9')),
+                KeyCode::NumpadAdd => Some(Key::Numpad('+')),
+                KeyCode::NumpadSubtract => Some(Key::Numpad('-')),
+                KeyCode::NumpadMultiply => Some(Key::Numpad('*')),
+                KeyCode::NumpadDivide => Some(Key::Numpad('/')),
+                KeyCode::NumpadDecimal => Some(Key::Numpad('.')),
+                KeyCode::NumpadEnter => Some(Key::NumpadEnter),
+                KeyCode::ControlLeft if !repeat => Some(Key::Modifier(ModifierKey::LCtrl)),
+                KeyCode::ControlRight if !repeat => Some(Key::Modifier(ModifierKey::RCtrl)),
+                KeyCode::AltLeft if !repeat => Some(Key::Modifier(ModifierKey::LAlt)),
+                KeyCode::AltRight if !repeat => Some(Key::Modifier(ModifierKey::RAlt)),
+                KeyCode::ShiftLeft if !repeat => Some(Key::Modifier(ModifierKey::LShift)),
+                KeyCode::ShiftRight if !repeat => Some(Key::Modifier(ModifierKey::RShift)),
+                KeyCode::SuperLeft if !repeat => Some(Key::Modifier(ModifierKey::LSuper)),
+                KeyCode::SuperRight if !repeat => Some(Key::Modifier(ModifierKey::RSuper)),
+                _ => None,
+            };
+            if mapped.is_some() {
+                return mapped;
+            }
+        }
         Some(match k {
             WKey::Named(n) => match n {
                 NamedKey::Enter => Key::Enter,
@@ -939,6 +1005,11 @@ impl<A: App> Host<A> {
                 NamedKey::Space => Key::Space,
                 NamedKey::Backspace => Key::Backspace,
                 NamedKey::Delete => Key::Delete,
+                NamedKey::Insert => Key::Insert,
+                NamedKey::CapsLock => Key::CapsLock,
+                NamedKey::PrintScreen => Key::PrintScreen,
+                NamedKey::Pause => Key::Pause,
+                NamedKey::ScrollLock => Key::ScrollLock,
                 NamedKey::ArrowLeft => Key::Left,
                 NamedKey::ArrowRight => Key::Right,
                 NamedKey::ArrowUp => Key::Up,
@@ -947,6 +1018,30 @@ impl<A: App> Host<A> {
                 NamedKey::End => Key::End,
                 NamedKey::PageUp => Key::PageUp,
                 NamedKey::PageDown => Key::PageDown,
+                NamedKey::F1 => Key::Fn(1),
+                NamedKey::F2 => Key::Fn(2),
+                NamedKey::F3 => Key::Fn(3),
+                NamedKey::F4 => Key::Fn(4),
+                NamedKey::F5 => Key::Fn(5),
+                NamedKey::F6 => Key::Fn(6),
+                NamedKey::F7 => Key::Fn(7),
+                NamedKey::F8 => Key::Fn(8),
+                NamedKey::F9 => Key::Fn(9),
+                NamedKey::F10 => Key::Fn(10),
+                NamedKey::F11 => Key::Fn(11),
+                NamedKey::F12 => Key::Fn(12),
+                NamedKey::F13 => Key::Fn(13),
+                NamedKey::F14 => Key::Fn(14),
+                NamedKey::F15 => Key::Fn(15),
+                NamedKey::F16 => Key::Fn(16),
+                NamedKey::F17 => Key::Fn(17),
+                NamedKey::F18 => Key::Fn(18),
+                NamedKey::F19 => Key::Fn(19),
+                NamedKey::F20 => Key::Fn(20),
+                NamedKey::F21 => Key::Fn(21),
+                NamedKey::F22 => Key::Fn(22),
+                NamedKey::F23 => Key::Fn(23),
+                NamedKey::F24 => Key::Fn(24),
                 _ => return None,
             },
             WKey::Character(s) => Key::Char(s.chars().next()?.to_ascii_lowercase()),
@@ -1114,39 +1209,90 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
-                self.events.push(Event::Modifiers(Modifiers {
-                    shift: s.shift_key(),
-                    ctrl: s.control_key(),
-                    alt: s.alt_key(),
-                    command: if cfg!(target_os = "macos") { s.super_key() } else { s.control_key() },
-                }));
+                let mut mods = self.ctx.input.modifiers;
+                mods.shift = s.shift_key();
+                mods.ctrl = s.control_key();
+                mods.alt = s.alt_key();
+                mods.super_key = s.super_key();
+                mods.command = if cfg!(target_os = "macos") { s.super_key() } else { s.control_key() };
+                if !mods.shift {
+                    mods.left_shift = false;
+                    mods.right_shift = false;
+                }
+                if !mods.ctrl {
+                    mods.left_ctrl = false;
+                    mods.right_ctrl = false;
+                }
+                if !mods.alt {
+                    mods.left_alt = false;
+                    mods.right_alt = false;
+                }
+                if !mods.super_key {
+                    mods.left_super = false;
+                    mods.right_super = false;
+                }
+                self.events.push(Event::Modifiers(mods));
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let m = self.ctx.input.modifiers;
-                if let Some(k) = self.key(&event.logical_key) {
-                    if k == Key::Char('v') && m.command {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            if self.clipboard.is_none() {
-                                self.clipboard = arboard::Clipboard::new().ok();
-                            }
-                            if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                                self.events.push(Event::Paste(t));
-                            }
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        if !self.web_clipboard.is_empty() {
-                            self.events.push(Event::Paste(self.web_clipboard.clone()));
-                        }
-                    } else {
-                        self.events.push(Event::Key(k));
+            WindowEvent::KeyboardInput { event, .. } => {
+                // Keep side-specific left/right modifier flags accurate on both press and release
+                let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let mut mods = self.ctx.input.modifiers;
+                    let mut mod_changed = true;
+                    match code {
+                        KeyCode::ControlLeft => mods.left_ctrl = pressed,
+                        KeyCode::ControlRight => mods.right_ctrl = pressed,
+                        KeyCode::AltLeft => mods.left_alt = pressed,
+                        KeyCode::AltRight => mods.right_alt = pressed,
+                        KeyCode::ShiftLeft => mods.left_shift = pressed,
+                        KeyCode::ShiftRight => mods.right_shift = pressed,
+                        KeyCode::SuperLeft => mods.left_super = pressed,
+                        KeyCode::SuperRight => mods.right_super = pressed,
+                        _ => mod_changed = false,
+                    }
+                    if mod_changed {
+                        mods.ctrl = mods.left_ctrl || mods.right_ctrl;
+                        mods.alt = mods.left_alt || mods.right_alt;
+                        mods.shift = mods.left_shift || mods.right_shift;
+                        mods.super_key = mods.left_super || mods.right_super;
+                        mods.command = if cfg!(target_os = "macos") {
+                            mods.super_key
+                        } else {
+                            mods.ctrl
+                        };
+                        self.ctx.input.modifiers = mods;
+                        self.events.push(Event::Modifiers(mods));
                     }
                 }
-                if !m.command
-                    && let Some(t) = &event.text
-                    && !t.chars().all(char::is_control)
-                {
-                    self.events.push(Event::Text(t.to_string()));
+                if pressed {
+                    let m = self.ctx.input.modifiers;
+                    if let Some(k) = self.key(&event.logical_key, event.physical_key, event.repeat) {
+                        if k == Key::Char('v') && m.command {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                if self.clipboard.is_none() {
+                                    self.clipboard = arboard::Clipboard::new().ok();
+                                }
+                                if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                                    self.events.push(Event::Paste(t));
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            if !self.web_clipboard.is_empty() {
+                                self.events.push(Event::Paste(self.web_clipboard.clone()));
+                            }
+                        } else {
+                            self.events.push(Event::Key(k));
+                        }
+                    }
+                    if !m.command
+                        && let Some(t) = &event.text
+                        && !t.chars().all(char::is_control)
+                    {
+                        self.events.push(Event::Text(t.to_string()));
+                    }
+                } else {
+                    dirty = false;
                 }
             }
             WindowEvent::Ime(Ime::Commit(t)) => {

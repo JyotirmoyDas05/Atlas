@@ -28,6 +28,16 @@ pub fn fetch_http_json_text(url: &str, max_bytes: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Lightweight binary image GET helper reusing Atlas's native HTTP client.
+pub fn fetch_http_image_bytes(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let (bytes, _) = fetch_http_bytes(
+        url,
+        "image/png,image/webp,image/jpeg,image/*,*/*;q=0.8",
+        max_bytes,
+    )?;
+    Some(bytes)
+}
+
 /// Fetches OpenGraph metadata, OG preview image, and favicon for `url`, caching PNGs under `cache_dir`.
 pub fn fetch_link_metadata(url: &str, cache_dir: &Path) -> OpenGraphResult {
     let _ = fs::create_dir_all(cache_dir);

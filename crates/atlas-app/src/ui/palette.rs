@@ -26,7 +26,7 @@ use crate::platform::icons::ShellIconCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
 use crate::services::calculator::{
     self, CalcConfig, CalcHistoryEntry, CalcKind, CalcLiveTag, CalcPayload, CalcResult,
-    CalcTokenKind, CalculatorHistoryStore, CurrencyRateCache, LiveDataCache,
+    CalcTokenKind, CalculatorHistoryStore, CurrencyRateCache, LiveDataCache, StockRange,
 };
 use crate::services::clipboard::{
     ClipboardEntry, ClipboardFilter, ClipboardKind, ClipboardStore, copy_entry_to_clipboard,
@@ -211,6 +211,7 @@ const CLIP_FILTER_POPUP_KEY: &str = "atlas_clip_filter_popup";
 const EMOJI_FILTER_POPUP_KEY: &str = "atlas_emoji_filter_popup";
 const MEDIA_OVERFLOW_POPUP_KEY: &str = "atlas_media_overflow_popup";
 const CALC_CARD_HEIGHT: f32 = 108.0;
+const STOCK_CARD_HEIGHT: f32 = 132.0;
 
 pub struct AtlasApp {
     data_dir: PathBuf,
@@ -296,7 +297,10 @@ pub struct AtlasApp {
 
     toast: Option<ToastHud>,
     modal: Option<ClipboardModal>,
+    query_cursor: usize,
     caret_blink_anchor: f64,
+    last_settings_mtime: Option<std::time::SystemTime>,
+    last_settings_poll: f64,
     waker_registered: bool,
     waker_slot: Arc<Mutex<Option<Waker>>>,
 }
@@ -319,7 +323,11 @@ impl AtlasApp {
         let feedback_state = FeedbackState::load_draft(&data_dir);
         let emoji_store = EmojiStore::load(&data_dir);
         let calc_history = CalculatorHistoryStore::load(&data_dir);
+        let initial_settings_mtime = std::fs::metadata(data_dir.join("settings.json"))
+            .and_then(|m| m.modified())
+            .ok();
         let calc_rates = CurrencyRateCache::load(&data_dir);
+        calc_rates.ensure_fresh_async(true, true);
         let calc_live = LiveDataCache::new();
         let emoji_raster = {
             let slot = waker_slot.clone();
@@ -402,10 +410,78 @@ impl AtlasApp {
             rows: Vec::new(),
             toast: None,
             modal: None,
+            query_cursor: 0,
             caret_blink_anchor: 0.0,
+            last_settings_mtime: initial_settings_mtime,
+            last_settings_poll: 0.0,
             waker_registered: false,
             waker_slot,
         }
+    }
+
+    fn clamp_query_cursor(&mut self) {
+        let mut c = self.query_cursor.min(self.query.len());
+        while c > 0 && !self.query.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.query_cursor = c;
+    }
+
+    fn insert_query_str(&mut self, s: &str) {
+        self.clamp_query_cursor();
+        self.query.insert_str(self.query_cursor, s);
+        self.query_cursor += s.len();
+    }
+
+    fn move_query_cursor_left(&mut self, word: bool) {
+        self.clamp_query_cursor();
+        if self.query_cursor == 0 {
+            return;
+        }
+        self.query_cursor = if word {
+            prev_word_boundary(&self.query, self.query_cursor)
+        } else {
+            prev_char_boundary(&self.query, self.query_cursor)
+        };
+    }
+
+    fn move_query_cursor_right(&mut self, word: bool) {
+        self.clamp_query_cursor();
+        if self.query_cursor >= self.query.len() {
+            return;
+        }
+        self.query_cursor = if word {
+            next_word_boundary(&self.query, self.query_cursor)
+        } else {
+            next_char_boundary(&self.query, self.query_cursor)
+        };
+    }
+
+    fn backspace_query(&mut self, word: bool) {
+        self.clamp_query_cursor();
+        if self.query_cursor == 0 {
+            return;
+        }
+        let start = if word {
+            prev_word_boundary(&self.query, self.query_cursor)
+        } else {
+            prev_char_boundary(&self.query, self.query_cursor)
+        };
+        self.query.drain(start..self.query_cursor);
+        self.query_cursor = start;
+    }
+
+    fn delete_query(&mut self, word: bool) {
+        self.clamp_query_cursor();
+        if self.query_cursor >= self.query.len() {
+            return;
+        }
+        let end = if word {
+            next_word_boundary(&self.query, self.query_cursor)
+        } else {
+            next_char_boundary(&self.query, self.query_cursor)
+        };
+        self.query.drain(self.query_cursor..end);
     }
 
     fn is_compact_active(&self) -> bool {
@@ -432,9 +508,71 @@ impl AtlasApp {
         }
     }
 
+    fn open_settings_window(&mut self, tab: Option<SettingsTab>, ctx: &mut Context) {
+        if let Some(t) = tab {
+            let _ = std::fs::write(
+                self.data_dir.join("settings_tab.txt"),
+                crate::ui::settings_window::settings_tab_slug(t),
+            );
+        }
+        if !crate::platform::os::focus_existing_settings_window()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--settings");
+            if let Some(t) = tab {
+                cmd.arg("--tab")
+                    .arg(crate::ui::settings_window::settings_tab_slug(t));
+            }
+            let _ = cmd.spawn();
+        }
+        self.hide(ctx);
+    }
+
     fn open_settings_tab(&mut self, tab: SettingsTab, ctx: &mut Context) {
-        self.settings_ui.select_tab(tab, None);
-        self.switch_mode(PaletteMode::Settings, ctx);
+        self.open_settings_window(Some(tab), ctx);
+    }
+
+    fn sync_settings_from_disk_if_changed(&mut self, now: f64) {
+        if now - self.last_settings_poll < 0.45 {
+            return;
+        }
+        self.last_settings_poll = now;
+        let mtime = std::fs::metadata(self.data_dir.join("settings.json"))
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime.is_some() && mtime != self.last_settings_mtime {
+            self.last_settings_mtime = mtime;
+            let loaded = AtlasSettings::load(&self.data_dir);
+            let chrome_changed = loaded.dark != self.settings.dark
+                || loaded.theme_style != self.settings.theme_style
+                || loaded.corner_style != self.settings.corner_style;
+            let hotkey_changed =
+                loaded.hotkey != self.settings.hotkey || loaded.hotkeys != self.settings.hotkeys;
+            self.settings = loaded;
+            self.clipboard.set_enabled(self.settings.enabled_clipboard);
+            self.clipboard
+                .set_retention_days(self.settings.clipboard_retention_days);
+            self.clipboard
+                .set_ocr_enabled(self.settings.clipboard_ocr_enabled);
+            self.clipboard
+                .set_show_link_previews(self.settings.clipboard_show_link_previews);
+            self.clipboard
+                .set_sequence_timeout_secs(self.settings.clipboard_seq_timeout_secs);
+            self.clipboard
+                .set_excluded_apps(self.settings.clipboard_excluded_apps.clone());
+            self.emoji_state.cols = self.settings.emoji_columns.clamp(6, 10) as usize;
+            self.emoji_state.smart_enabled = self.settings.emoji_smart_search;
+            self.emoji_state.dirty = true;
+            if hotkey_changed {
+                crate::platform::os::update_global_hotkey(&self.settings.hotkey);
+                crate::platform::os::update_command_hotkeys(&self.settings.hotkeys);
+            }
+            if chrome_changed {
+                self.pending_chrome_sync = true;
+            }
+            self.last_query_key.push('!');
+        }
     }
 
     fn expand_from_compact(&mut self, ctx: &mut Context) {
@@ -499,10 +637,12 @@ impl AtlasApp {
     }
 
     fn switch_mode(&mut self, mode: PaletteMode, ctx: &mut Context) {
-        self.stop_media(ctx);
-        if mode != PaletteMode::Settings {
-            self.settings_ui.close_hotkey_recorder();
+        if mode == PaletteMode::Settings {
+            self.open_settings_window(None, ctx);
+            return;
         }
+        self.stop_media(ctx);
+        self.settings_ui.close_hotkey_recorder();
         self.mode = mode;
         if mode == PaletteMode::EmojiPicker {
             self.emoji_state.reset_view();
@@ -511,6 +651,7 @@ impl AtlasApp {
             self.compact_collapsed = false;
         }
         self.query.clear();
+        self.query_cursor = 0;
         self.action_search.clear();
         self.action_scroll = 0.0;
         self.filter_search.clear();
@@ -701,6 +842,7 @@ impl AtlasApp {
                     && let Some(calc) =
                         calculator::evaluate(q, &self.calc_config(), &self.calc_rates, &self.calc_live)
                 {
+                    let is_stock = matches!(calc.kind, CalcKind::Stock { .. });
                     let idx = self.items.len();
                     self.items.push(PaletteItem {
                         id: "calc".into(),
@@ -714,7 +856,11 @@ impl AtlasApp {
                         native_icon_key: Some("nucleo:CalculatorHistory".into()),
                         kind: PaletteItemKind::Calculator(calc),
                     });
-                    self.rows.push(RowEntry::Section("Calculator".into()));
+                    self.rows.push(RowEntry::Section(if is_stock {
+                        "Stock Price".into()
+                    } else {
+                        "Calculator".into()
+                    }));
                     self.rows.push(RowEntry::Item(idx));
                 }
 
@@ -754,6 +900,12 @@ impl AtlasApp {
                     matched_apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
                 }
 
+                let has_native_settings_app = self
+                    .apps
+                    .lock_ok()
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case("Settings") && self.settings.is_item_enabled(&a.icon_key));
+
                 let mut matched_cmds: Vec<(i32, BuiltinCommand)> = Vec::new();
                 if self.settings.enabled_commands && (!q.is_empty() || self.settings.show_suggestions) {
                     matched_cmds = self
@@ -766,6 +918,7 @@ impl AtlasApp {
                             BuiltinCommandId::CalculatorHistory => self.settings.enabled_calculator,
                             BuiltinCommandId::SearchFiles => self.settings.enabled_file_search,
                             BuiltinCommandId::SearchEmoji => self.settings.enabled_emoji,
+                            BuiltinCommandId::WindowsSettings => !has_native_settings_app,
                             _ => true,
                         })
                         .filter(|c| {
@@ -794,7 +947,16 @@ impl AtlasApp {
                                 .filter(|&s| q.is_empty() || s >= min_score);
                             let base = alias_score.max(s1.max(s2))?;
                             let frec = self.frecency.bonus(&key);
-                            Some((base + frec / 2, c.clone()))
+                            // Keep Atlas's own Settings right at the top for "sett..." queries (Raycast parity)
+                            let settings_boost = if !q.is_empty()
+                                && c.id == BuiltinCommandId::AtlasSettings
+                                && s1.is_some_and(|s| s >= 600)
+                            {
+                                60
+                            } else {
+                                0
+                            };
+                            Some((base + frec / 2 + settings_boost, c.clone()))
                         })
                         .collect();
                     if !q.is_empty() {
@@ -802,80 +964,84 @@ impl AtlasApp {
                     }
                 }
 
-                let app_top = matched_apps.first().map(|(s, _)| *s).unwrap_or(0);
-                let cmd_top = matched_cmds.first().map(|(s, _)| *s).unwrap_or(0);
-                let cmds_first = !q.is_empty() && cmd_top >= 2400 && app_top < 2400;
-
-                let push_apps = |items: &mut Vec<PaletteItem>,
-                                 rows: &mut Vec<RowEntry>,
-                                 settings: &AtlasSettings,
-                                 apps: Vec<(i32, AppEntry)>| {
-                    let app_limit = if q.is_empty() { 7 } else { 14 };
-                    if !apps.is_empty() {
-                        rows.push(RowEntry::Section(if q.is_empty() {
-                            "Favorites".into()
-                        } else {
-                            "Applications".into()
-                        }));
-                        for (_, app) in apps.into_iter().take(app_limit) {
-                            let idx = items.len();
-                            let icon_key = app.icon_key.clone();
-                            let al = settings.alias_for(&icon_key);
-                            let hk = settings.hotkey_for(&icon_key);
-                            items.push(PaletteItem {
-                                id: format!("app:{}", app.launch_target),
-                                title: app.name.clone(),
-                                subtitle: String::new(),
-                                alias: (!al.is_empty()).then(|| al.to_string()),
-                                hotkey: (!hk.is_empty()).then(|| hk.to_string()),
-                                kind_label: app.category.clone(),
-                                fallback_icon: Icon::Window,
-                                tint_index: 0,
-                                native_icon_key: Some(icon_key),
-                                kind: PaletteItemKind::App(app),
-                            });
-                            rows.push(RowEntry::Item(idx));
-                        }
+                let make_app_item = |settings: &AtlasSettings, app: AppEntry| -> PaletteItem {
+                    let icon_key = app.icon_key.clone();
+                    let al = settings.alias_for(&icon_key);
+                    let hk = settings.hotkey_for(&icon_key);
+                    PaletteItem {
+                        id: format!("app:{}", app.launch_target),
+                        title: app.name.clone(),
+                        subtitle: String::new(),
+                        alias: (!al.is_empty()).then(|| al.to_string()),
+                        hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                        kind_label: app.category.clone(),
+                        fallback_icon: Icon::Window,
+                        tint_index: 0,
+                        native_icon_key: Some(icon_key),
+                        kind: PaletteItemKind::App(app),
                     }
                 };
-                let push_cmds = |items: &mut Vec<PaletteItem>,
-                                 rows: &mut Vec<RowEntry>,
-                                 settings: &AtlasSettings,
-                                 cmds: Vec<(i32, BuiltinCommand)>| {
-                    if !cmds.is_empty() {
-                        rows.push(RowEntry::Section(if q.is_empty() {
-                            "Suggestions".into()
-                        } else {
-                            "Commands".into()
-                        }));
-                        for (_, cmd) in cmds {
-                            let idx = items.len();
-                            let key = format!("cmd:{:?}", cmd.id);
-                            let al = settings.alias_for(&key);
-                            let hk = settings.hotkey_for(&key);
-                            items.push(PaletteItem {
-                                id: key,
-                                title: cmd.title.into(),
-                                subtitle: "Atlas".into(),
-                                alias: (!al.is_empty()).then(|| al.to_string()),
-                                hotkey: (!hk.is_empty()).then(|| hk.to_string()),
-                                kind_label: cmd.kind_label.into(),
-                                fallback_icon: cmd.icon,
-                                tint_index: cmd.tint_index,
-                                native_icon_key: Some(format!("nucleo:{:?}", cmd.id)),
-                                kind: PaletteItemKind::Command(cmd),
-                            });
-                            rows.push(RowEntry::Item(idx));
-                        }
+                let make_cmd_item = |settings: &AtlasSettings, cmd: BuiltinCommand| -> PaletteItem {
+                    let key = format!("cmd:{:?}", cmd.id);
+                    let al = settings.alias_for(&key);
+                    let hk = settings.hotkey_for(&key);
+                    let subtitle = if cmd.id == BuiltinCommandId::WindowsSettings {
+                        "System".into()
+                    } else {
+                        "Atlas".into()
+                    };
+                    PaletteItem {
+                        id: key,
+                        title: cmd.title.into(),
+                        subtitle,
+                        alias: (!al.is_empty()).then(|| al.to_string()),
+                        hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                        kind_label: cmd.kind_label.into(),
+                        fallback_icon: cmd.icon,
+                        tint_index: cmd.tint_index,
+                        native_icon_key: Some(format!("nucleo:{:?}", cmd.id)),
+                        kind: PaletteItemKind::Command(cmd),
                     }
                 };
 
-                if cmds_first {
-                    push_cmds(&mut self.items, &mut self.rows, &self.settings, matched_cmds);
-                    push_apps(&mut self.items, &mut self.rows, &self.settings, matched_apps);
+                if !q.is_empty() {
+                    // Unified Raycast-style "Results" ranking across Apps & Commands
+                    let mut combined: Vec<(i32, PaletteItem)> = Vec::new();
+                    for (score, app) in matched_apps.into_iter().take(14) {
+                        combined.push((score, make_app_item(&self.settings, app)));
+                    }
+                    for (score, cmd) in matched_cmds {
+                        combined.push((score, make_cmd_item(&self.settings, cmd)));
+                    }
+                    combined.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| a.1.title.to_ascii_lowercase().cmp(&b.1.title.to_ascii_lowercase()))
+                    });
+                    if !combined.is_empty() {
+                        self.rows.push(RowEntry::Section("Results".into()));
+                        for (_, item) in combined {
+                            let idx = self.items.len();
+                            self.items.push(item);
+                            self.rows.push(RowEntry::Item(idx));
+                        }
+                    }
                 } else {
-                    push_apps(&mut self.items, &mut self.rows, &self.settings, matched_apps);
-                    push_cmds(&mut self.items, &mut self.rows, &self.settings, matched_cmds);
+                    if !matched_apps.is_empty() {
+                        self.rows.push(RowEntry::Section("Favorites".into()));
+                        for (_, app) in matched_apps.into_iter().take(7) {
+                            let idx = self.items.len();
+                            self.items.push(make_app_item(&self.settings, app));
+                            self.rows.push(RowEntry::Item(idx));
+                        }
+                    }
+                    if !matched_cmds.is_empty() {
+                        self.rows.push(RowEntry::Section("Suggestions".into()));
+                        for (_, cmd) in matched_cmds {
+                            let idx = self.items.len();
+                            self.items.push(make_cmd_item(&self.settings, cmd));
+                            self.rows.push(RowEntry::Item(idx));
+                        }
+                    }
                 }
 
                 // Saved Quicklinks (matching query or alias)
@@ -1117,6 +1283,7 @@ impl AtlasApp {
                 if let Some(calc) =
                     calculator::evaluate(q, &self.calc_config(), &self.calc_rates, &self.calc_live)
                 {
+                    let is_stock = matches!(calc.kind, CalcKind::Stock { .. });
                     let idx = self.items.len();
                     self.items.push(PaletteItem {
                         id: "calc".into(),
@@ -1130,7 +1297,11 @@ impl AtlasApp {
                         native_icon_key: Some("nucleo:CalculatorHistory".into()),
                         kind: PaletteItemKind::Calculator(calc),
                     });
-                    self.rows.push(RowEntry::Section("Calculator".into()));
+                    self.rows.push(RowEntry::Section(if is_stock {
+                        "Stock Price".into()
+                    } else {
+                        "Calculator".into()
+                    }));
                     self.rows.push(RowEntry::Item(idx));
                 }
                 let entries = self.calc_history.search(q);
@@ -3256,10 +3427,13 @@ impl AtlasApp {
 
         // Settings view handles its own keyboard navigation, Ctrl+F search, ShortcutRecorder, and inline inputs
         if self.mode == PaletteMode::Settings {
+            let apps_snap = Arc::clone(&self.apps.lock_ok());
             let act = handle_settings_keyboard(
                 ctx,
                 &mut self.settings_ui,
                 &mut self.settings,
+                &apps_snap,
+                &self.commands,
                 &mut self.caret_blink_anchor,
             );
             self.apply_settings_action(act, ctx);
@@ -3857,6 +4031,7 @@ impl AtlasApp {
                     next_path.push('\\');
                 }
                 self.query = next_path;
+                self.query_cursor = self.query.len();
                 self.selected = 0;
                 self.scroll_target = 0.0;
                 self.caret_blink_anchor = ctx.time;
@@ -3874,7 +4049,35 @@ impl AtlasApp {
             };
             self.switch_mode(next, ctx);
             self.query = carried;
+            self.query_cursor = self.query.len();
             return;
+        }
+
+        if ctx.input.take_key(Key::Left) {
+            self.move_query_cursor_left(mods.command);
+            self.caret_blink_anchor = ctx.time;
+        }
+        if ctx.input.take_key(Key::Right) {
+            self.move_query_cursor_right(mods.command);
+            self.caret_blink_anchor = ctx.time;
+        }
+        if ctx.input.take_key(Key::Home) {
+            self.query_cursor = 0;
+            self.caret_blink_anchor = ctx.time;
+        }
+        if ctx.input.take_key(Key::End) {
+            self.query_cursor = self.query.len();
+            self.caret_blink_anchor = ctx.time;
+        }
+        if ctx.input.take_key(Key::Delete) {
+            self.delete_query(mods.command);
+            self.selected = 0;
+            self.scroll_target = 0.0;
+            if self.query.is_empty() && self.settings.compact_mode && self.mode == PaletteMode::Root {
+                self.compact_collapsed = true;
+                self.sync_window_height(ctx);
+            }
+            self.caret_blink_anchor = ctx.time;
         }
 
         if ctx.input.take_key(Key::Down) {
@@ -3905,14 +4108,15 @@ impl AtlasApp {
         }
 
         if ctx.input.take_key(Key::Backspace) {
-            if mods.command {
+            if mods.command && mods.shift {
                 self.query.clear();
+                self.query_cursor = 0;
                 self.selected = 0;
                 self.scroll_target = 0.0;
             } else if self.query.is_empty() && self.mode != PaletteMode::Root {
                 self.switch_mode(PaletteMode::Root, ctx);
             } else {
-                self.query.pop();
+                self.backspace_query(mods.command);
                 self.selected = 0;
                 self.scroll_target = 0.0;
             }
@@ -3926,7 +4130,7 @@ impl AtlasApp {
             let typed = std::mem::take(&mut ctx.input.text);
             let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
-                self.query.push_str(&clean);
+                self.insert_query_str(&clean);
                 self.selected = 0;
                 self.scroll_target = 0.0;
                 self.caret_blink_anchor = ctx.time;
@@ -3948,14 +4152,7 @@ impl AtlasApp {
                     y += SECTION_HEADER_HEIGHT;
                 }
                 RowEntry::Item(idx) => {
-                    let h = if matches!(
-                        self.items.get(*idx).map(|i| &i.kind),
-                        Some(PaletteItemKind::Calculator(_))
-                    ) {
-                        CALC_CARD_HEIGHT
-                    } else {
-                        ROW_HEIGHT
-                    };
+                    let h = self.items.get(*idx).map(item_row_height).unwrap_or(ROW_HEIGHT);
                     if *idx == item_idx {
                         return Some((y, y + h));
                     }
@@ -4952,6 +5149,8 @@ impl App for AtlasApp {
             return;
         }
 
+        self.sync_settings_from_disk_if_changed(ctx.time);
+
         let file_dialog_open = self.feedback_state.is_file_dialog_open();
         if self.was_file_dialog_open && !file_dialog_open {
             // Brief grace window while Windows restores foreground focus after the native file dialog closes
@@ -4987,7 +5186,8 @@ impl App for AtlasApp {
             self.settings.dark,
             self.settings.corner_style,
             self.settings.theme_style,
-        );
+        )
+        .with_glass_tint(self.settings.glass_tint);
         ctx.theme.dark = self.settings.dark;
         ctx.theme.windows_rounded = tokens.is_rounded();
         ctx.theme.reduce_motion = !self.settings.animations_enabled;
@@ -5190,14 +5390,7 @@ impl App for AtlasApp {
                     total_h += SECTION_HEADER_HEIGHT;
                 }
                 RowEntry::Item(idx) => {
-                    let h = if matches!(
-                        self.items.get(*idx).map(|i| &i.kind),
-                        Some(PaletteItemKind::Calculator(_))
-                    ) {
-                        CALC_CARD_HEIGHT
-                    } else {
-                        ROW_HEIGHT
-                    };
+                    let h = self.items.get(*idx).map(item_row_height).unwrap_or(ROW_HEIGHT);
                     total_h += h + 2.0;
                 }
             }
@@ -5238,6 +5431,8 @@ impl App for AtlasApp {
         // --- 1. CONTENT LAYER: Full-panel scrolling list with EXACT Tinycast EdgeDissolve ---
         let mut clicked_item: Option<usize> = None;
         let mut double_clicked_item: Option<usize> = None;
+        let mut stock_tooltip: Option<(Rect, String)> = None;
+        let mut next_stock_range: Option<StockRange> = None;
         {
             // Strong top EdgeDissolve so scrolled rows vanish cleanly before the search bar,
             // and a slightly gentler (yet crisp) bottom dissolve behind the Liquid Glass footer.
@@ -5369,21 +5564,79 @@ impl App for AtlasApp {
                         if y + SECTION_HEADER_HEIGHT > 0.0 && y < screen.height() {
                             let style = TextStyle::new(12.0).weight(Weight::Semibold);
                             let layout = ctx.text.layout(&title, &style);
-                            let mut p = ctx.painter(content_layer, list_area);
-                            p.with_mask(list_mask, |p| {
-                                p.text(
-                                    vec2(LIST_INSET_X + 10.0, y + 3.0),
-                                    &layout,
-                                    tokens.text_tertiary(),
+                            {
+                                let mut p = ctx.painter(content_layer, list_area);
+                                p.with_mask(list_mask, |p| {
+                                    p.text(
+                                        vec2(LIST_INSET_X + 10.0, y + 3.0),
+                                        &layout,
+                                        tokens.text_tertiary(),
+                                    );
+                                });
+                            }
+                            if title == "Stock Price" {
+                                let active_range = self.calc_live.stock_range();
+                                let mut fx = LIST_INSET_X + 10.0 + layout.size.x + 12.0;
+                                let filter_style = TextStyle::new(11.5).weight(Weight::Semibold);
+                                let hit_clip = rect(
+                                    list_area.min.x,
+                                    HEADER_HEIGHT,
+                                    list_area.width(),
+                                    screen.height() - HEADER_HEIGHT - BOTTOM_BAR_HEIGHT,
                                 );
-                            });
+                                for rng in StockRange::ALL {
+                                    let fl = ctx.text.layout(rng.short_label(), &filter_style);
+                                    let btn_w = fl.size.x + 10.0;
+                                    let btn_r = rect(fx, y + 1.0, btn_w, 19.0);
+                                    let resp = ctx.interact(
+                                        Id::new(("stock_rng", rng.short_label())),
+                                        btn_r,
+                                        hit_clip,
+                                        content_layer,
+                                        Sense::Click,
+                                    );
+                                    if resp.hovered {
+                                        ctx.cursor = Cursor::Pointer;
+                                        stock_tooltip =
+                                            Some((btn_r, rng.tooltip_label().to_string()));
+                                    }
+                                    if resp.clicked {
+                                        next_stock_range = Some(rng);
+                                    }
+                                    let is_active = rng == active_range;
+                                    let col = if is_active {
+                                        tokens.text_primary()
+                                    } else if resp.hovered {
+                                        tokens.text_secondary()
+                                    } else {
+                                        tokens.text_tertiary()
+                                    };
+                                    let mut p = ctx.painter(content_layer, list_area);
+                                    p.with_mask(list_mask, |p| {
+                                        if is_active {
+                                            p.fill(
+                                                btn_r,
+                                                Corner::Radius(4.5),
+                                                tokens.control_surface(),
+                                            );
+                                        } else if resp.hovered {
+                                            p.fill(
+                                                btn_r,
+                                                Corner::Radius(4.5),
+                                                tokens.row_hover(),
+                                            );
+                                        }
+                                        p.text_centered(btn_r, &fl, col, 1.0);
+                                    });
+                                    fx += btn_w + 3.0;
+                                }
+                            }
                         }
                         y += SECTION_HEADER_HEIGHT;
                     }
                     RowEntry::Item(idx) => {
                         let item = self.items[idx].clone();
-                        let is_calc = matches!(item.kind, PaletteItemKind::Calculator(_));
-                        let h = if is_calc { CALC_CARD_HEIGHT } else { ROW_HEIGHT };
+                        let h = item_row_height(&item);
                         let r = rect(LIST_INSET_X, y, row_w, h);
 
                         if r.max.y > 0.0 && r.min.y < screen.height() {
@@ -5413,7 +5666,7 @@ impl App for AtlasApp {
                             let is_sel = idx == self.selected;
 
                             if let PaletteItemKind::Calculator(ref calc) = item.kind {
-                                draw_calculator_card(
+                                if let Some(tip) = draw_calculator_card(
                                     ctx,
                                     content_layer,
                                     list_area,
@@ -5423,7 +5676,9 @@ impl App for AtlasApp {
                                     is_sel,
                                     self.settings.calc_syntax_highlighting,
                                     tokens,
-                                );
+                                ) {
+                                    stock_tooltip = Some(tip);
+                                }
                             } else if let PaletteItemKind::CalcHistory(ref entry) = item.kind {
                                 let native_icon = self.resolve_native_icon(ctx, &item);
                                 let ans_style = TextStyle::new(13.5).weight(Weight::Semibold);
@@ -6215,6 +6470,13 @@ impl App for AtlasApp {
             }
         }
 
+        if let Some(rng) = next_stock_range {
+            self.calc_live.set_stock_range(rng);
+            self.last_query_key.push('!');
+        }
+        if let Some((anchor, tip_text)) = stock_tooltip {
+            draw_floating_tooltip(ctx, anchor, &tip_text, tokens, self.settings.dark);
+        }
         if let Some(idx) = double_clicked_item {
             self.selected = idx;
             self.execute_primary(ctx);
@@ -6254,7 +6516,10 @@ impl App for AtlasApp {
                 p.icon(icon_center, 21.5, Icon::Search, tokens.text_tertiary());
             }
 
+            self.clamp_query_cursor();
             let field_x = LIST_INSET_X + 45.0;
+            let field_max_x = screen.width() - 160.0;
+            let field_rect = rect(field_x, 8.0, (field_max_x - field_x).max(80.0), HEADER_HEIGHT - 16.0);
             let search_style = TextStyle::new(18.5).weight(Weight::Medium);
             let placeholder = match self.mode {
                 PaletteMode::Root => "Search for apps and commands...",
@@ -6267,6 +6532,47 @@ impl App for AtlasApp {
             let display_text = if self.query.is_empty() { placeholder } else { &self.query };
             let text_layout = ctx.text.layout(display_text, &search_style);
             let text_y = HEADER_HEIGHT * 0.5 + 2.0 - text_layout.size.y * 0.5;
+
+            // Click-to-position cursor in the search bar
+            let field_resp = ctx.interact(
+                Id::new("header_query_field"),
+                field_rect,
+                header_rect,
+                bar_layer,
+                Sense::Click,
+            );
+            if field_resp.hovered {
+                ctx.cursor = Cursor::Text;
+            }
+            if field_resp.clicked
+                && let Some(pt) = ctx.input.pointer
+            {
+                let rel_x = (pt.x - field_x).max(0.0);
+                let mut best_idx = 0usize;
+                let mut best_dist = rel_x;
+                for (bidx, ch) in self.query.char_indices() {
+                    let end = bidx + ch.len_utf8();
+                    let w = ctx.text.layout(&self.query[..end], &search_style).size.x;
+                    let d = (w - rel_x).abs();
+                    if d < best_dist {
+                        best_dist = d;
+                        best_idx = end;
+                    }
+                }
+                self.query_cursor = best_idx;
+                self.caret_blink_anchor = ctx.time;
+            }
+
+            let prefix_w = if self.query.is_empty() || self.query_cursor == 0 {
+                0.0
+            } else if self.query_cursor >= self.query.len() {
+                text_layout.size.x + 1.0
+            } else {
+                ctx.text
+                    .layout(&self.query[..self.query_cursor], &search_style)
+                    .size
+                    .x
+            };
             let focused = ctx.input.focused;
             let popup_open = Self::any_popup_open(ctx) || self.modal.is_some();
             let blink_phase = ((ctx.time - self.caret_blink_anchor) % 1.06) < 0.56;
@@ -6283,11 +6589,7 @@ impl App for AtlasApp {
                     },
                 );
                 if focused && !popup_open && blink_phase {
-                    let caret_x = if self.query.is_empty() {
-                        field_x
-                    } else {
-                        field_x + text_layout.size.x + 1.5
-                    };
+                    let caret_x = field_x + prefix_w;
                     p.fill(
                         rect(caret_x, text_y + 2.0, 1.8, text_layout.size.y - 4.0),
                         Corner::Radius(1.0),
@@ -7509,8 +7811,27 @@ impl AtlasApp {
             } else {
                 let toast_layer = ctx.layer(Id::new("palette_toast"), Order::Toast);
                 let style = TextStyle::new(13.0).weight(Weight::Medium);
-                let lbl = ctx.text.layout(&hud.message, &style);
-                let pill_w = lbl.size.x + 42.0;
+                let max_text_w = (screen.width() - 68.0).max(80.0);
+                let mut lbl = ctx.text.layout(&hud.message, &style);
+                if lbl.size.x > max_text_w {
+                    let chars: Vec<char> = hud.message.chars().collect();
+                    let mut lo = 1usize;
+                    let mut hi = chars.len();
+                    while lo <= hi {
+                        let mid = (lo + hi) / 2;
+                        let cand = format!("{}…", chars[..mid].iter().collect::<String>().trim_end());
+                        let laid = ctx.text.layout(&cand, &style);
+                        if laid.size.x <= max_text_w {
+                            lbl = laid;
+                            lo = mid + 1;
+                        } else if mid == 0 {
+                            break;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                }
+                let pill_w = (lbl.size.x + 42.0).min(screen.width() - 24.0);
                 let pill_h = 34.0;
                 let pill_r =
                     Rect::from_center_size(vec2(screen.center().x, center_y), vec2(pill_w, pill_h));
@@ -7651,6 +7972,449 @@ fn layout_calc_expr_spans(
     (out, total_w)
 }
 
+fn item_row_height(item: &PaletteItem) -> f32 {
+    match &item.kind {
+        PaletteItemKind::Calculator(calc) if matches!(calc.kind, CalcKind::Stock { .. }) => {
+            STOCK_CARD_HEIGHT
+        }
+        PaletteItemKind::Calculator(_) => CALC_CARD_HEIGHT,
+        _ => ROW_HEIGHT,
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    if i >= s.len() {
+        return s.len();
+    }
+    i += 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 {
+        let p = prev_char_boundary(s, i);
+        let ch = s[p..i].chars().next().unwrap_or(' ');
+        if !ch.is_whitespace() {
+            break;
+        }
+        i = p;
+    }
+    while i > 0 {
+        let p = prev_char_boundary(s, i);
+        let ch = s[p..i].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        i = p;
+    }
+    i
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() {
+        let n = next_char_boundary(s, i);
+        let ch = s[i..n].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        i = n;
+    }
+    while i < s.len() {
+        let n = next_char_boundary(s, i);
+        let ch = s[i..n].chars().next().unwrap_or(' ');
+        if !ch.is_whitespace() {
+            break;
+        }
+        i = n;
+    }
+    i
+}
+
+fn draw_floating_tooltip(
+    ctx: &mut Context,
+    anchor: Rect,
+    text: &str,
+    tokens: PaletteTokens,
+    dark: bool,
+) {
+    let screen = ctx.screen;
+    let tip_layer = ctx.layer(Id::new("palette_tooltip"), Order::Popup);
+    let style = TextStyle::new(11.0).weight(Weight::Medium);
+    let max_w = (screen.width() - 36.0).max(80.0);
+    let fitted = truncate_to_width(ctx, text, &style, max_w);
+    let lbl = ctx.text.layout(&fitted, &style);
+    let tip_w = lbl.size.x + 16.0;
+    let tip_h = 24.0;
+    let tx = (anchor.center().x - tip_w * 0.5).clamp(10.0, (screen.width() - tip_w - 10.0).max(10.0));
+    let mut ty = anchor.min.y - tip_h - 6.0;
+    if ty < 8.0 {
+        ty = (anchor.max.y + 6.0).min(screen.height() - tip_h - 8.0);
+    }
+    let tr = rect(tx, ty, tip_w, tip_h);
+    let bg = if dark {
+        Color::rgba(0.14, 0.15, 0.17, 0.96)
+    } else {
+        Color::rgba(0.98, 0.98, 0.99, 0.97)
+    };
+    let mut p = ctx.painter(tip_layer, screen);
+    p.fill(tr, Corner::Radius(6.5), bg);
+    p.stroke(tr, Corner::Radius(6.5), 1.0, tokens.border());
+    p.text_centered(tr, &lbl, tokens.text_primary(), 1.0);
+}
+
+fn format_stock_currency(amount: f64, currency: &str) -> String {
+    let formatted = calculator::format_number(amount, 2);
+    match currency {
+        "USD" => format!("${formatted}"),
+        "EUR" => format!("€{formatted}"),
+        "GBP" => format!("£{formatted}"),
+        "INR" => format!("₹{formatted}"),
+        "JPY" => format!("¥{}", calculator::format_number(amount, 0)),
+        other => format!("{formatted} {other}"),
+    }
+}
+
+fn unix_to_ymd_hms(ts: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400) as u32;
+    let hour = secs / 3600;
+    let min = (secs % 3600) / 60;
+    let weekday = ((days + 4).rem_euclid(7)) as u32; // 0 = Sun .. 6 = Sat
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32, hour, min, weekday)
+}
+
+fn format_stock_axis_ts(ts: i64, range: StockRange) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let (_, m, d, h, min, wd) = unix_to_ymd_hms(ts);
+    match range {
+        StockRange::Day1 => format!("{h:02}:{min:02}"),
+        StockRange::Week1 => DAYS[(wd as usize) % 7].to_string(),
+        StockRange::Month1 => format!("{} {d}", MONTHS[((m.saturating_sub(1)) as usize) % 12]),
+        StockRange::Year1 => MONTHS[((m.saturating_sub(1)) as usize) % 12].to_string(),
+    }
+}
+
+fn format_stock_tooltip_ts(ts: i64, range: StockRange) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (y, m, d, h, min, _) = unix_to_ymd_hms(ts);
+    let mon = MONTHS[((m.saturating_sub(1)) as usize) % 12];
+    match range {
+        StockRange::Day1 | StockRange::Week1 => format!("{mon} {d}, {h:02}:{min:02} UTC"),
+        StockRange::Month1 | StockRange::Year1 => format!("{mon} {d}, {y}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stock_card(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    mask: u32,
+    r: Rect,
+    bg: Color,
+    border: Color,
+    symbol: &str,
+    company: &str,
+    exchange: &str,
+    price: f64,
+    prev_close: f64,
+    change_pct: f64,
+    currency: &str,
+    range: StockRange,
+    points: &[(i64, f64)],
+    freshness: Option<&str>,
+    tokens: PaletteTokens,
+) -> Option<(Rect, String)> {
+    let mut tooltip: Option<(Rect, String)> = None;
+    let accent = if change_pct >= 0.0 {
+        Color::hex(0x34D399)
+    } else {
+        Color::hex(0xF87171)
+    };
+
+    let left_w = (r.width() * 0.36).clamp(200.0, 265.0);
+    let left_r = rect(r.min.x + 14.0, r.min.y + 10.0, left_w - 14.0, r.height() - 20.0);
+    let chart_outer = rect(
+        r.min.x + left_w + 8.0,
+        r.min.y + 12.0,
+        (r.width() - left_w - 22.0).max(120.0),
+        r.height() - 24.0,
+    );
+
+    let sym_l = ctx.text.layout(symbol, &TextStyle::new(13.5).weight(Weight::Semibold));
+    let info_r = Rect::from_center_size(
+        vec2(left_r.min.x + sym_l.size.x + 12.0, left_r.min.y + sym_l.size.y * 0.5 + 1.0),
+        vec2(14.0, 14.0),
+    );
+    if !company.is_empty()
+        && ctx.input.pointer.is_some_and(|pt| info_r.expand(4.0).contains(pt))
+    {
+        tooltip = Some((info_r, company.to_string()));
+    }
+
+    let price_str = format_stock_currency(price, currency);
+    let delta_str = format!("{change_pct:+.2}%");
+    let delta_l = ctx
+        .text
+        .layout(&delta_str, &TextStyle::new(11.0).weight(Weight::Semibold));
+    let delta_w = delta_l.size.x + 12.0;
+    let max_price_w = (left_r.width() - delta_w - 10.0).max(80.0);
+    let mut price_fs = 24.0;
+    let mut price_l = ctx
+        .text
+        .layout(&price_str, &TextStyle::new(price_fs).weight(Weight::Semibold));
+    if price_l.size.x > max_price_w {
+        price_fs = (price_fs * (max_price_w / price_l.size.x)).max(15.0);
+        price_l = ctx
+            .text
+            .layout(&price_str, &TextStyle::new(price_fs).weight(Weight::Semibold));
+    }
+
+    let meta_str = match (exchange.is_empty(), freshness) {
+        (false, Some(f)) => format!("{exchange} · {f}"),
+        (false, None) => exchange.to_string(),
+        (true, Some(f)) => f.to_string(),
+        (true, None) => company.to_string(),
+    };
+    let meta_style = TextStyle::new(11.0).weight(Weight::Regular);
+    let meta_trunc = truncate_to_width(ctx, &meta_str, &meta_style, left_r.width());
+    let meta_l = ctx.text.layout(&meta_trunc, &meta_style);
+
+    let prev_str = if prev_close > 0.0 {
+        format!("Prev close {}", format_stock_currency(prev_close, currency))
+    } else {
+        String::new()
+    };
+    let prev_l = if !prev_str.is_empty() {
+        let t = truncate_to_width(ctx, &prev_str, &meta_style, left_r.width());
+        Some(ctx.text.layout(&t, &meta_style))
+    } else {
+        None
+    };
+
+    // Plot area inside chart_outer (room for Y-axis labels on left & X-axis labels on bottom)
+    let y_axis_w = 38.0;
+    let x_axis_h = 18.0;
+    let plot_r = rect(
+        chart_outer.min.x + y_axis_w,
+        chart_outer.min.y + 4.0,
+        (chart_outer.width() - y_axis_w - 4.0).max(60.0),
+        (chart_outer.height() - x_axis_h - 6.0).max(40.0),
+    );
+
+    let (min_v, max_v) = if points.len() >= 2 {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &(_, v) in points {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if (hi - lo).abs() < 1e-6 {
+            (lo - 1.0, hi + 1.0)
+        } else {
+            let pad = (hi - lo) * 0.08;
+            (lo - pad, hi + pad)
+        }
+    } else {
+        (price * 0.98, price * 1.02)
+    };
+
+    let axis_style = TextStyle::new(10.0).weight(Weight::Regular);
+    let y_max_l = ctx
+        .text
+        .layout(&calculator::format_number(max_v, if max_v >= 100.0 { 0 } else { 2 }), &axis_style);
+    let y_min_l = ctx
+        .text
+        .layout(&calculator::format_number(min_v, if min_v >= 100.0 { 0 } else { 2 }), &axis_style);
+
+    let mut x_labels = Vec::new();
+    if points.len() >= 2 {
+        let ticks = 4usize;
+        let last = points.len() - 1;
+        for t in 0..ticks {
+            let idx = (t * last) / (ticks - 1);
+            let frac = t as f32 / (ticks - 1) as f32;
+            let lbl = format_stock_axis_ts(points[idx].0, range);
+            let laid = ctx.text.layout(&lbl, &axis_style);
+            let cx = plot_r.min.x + frac * plot_r.width();
+            x_labels.push((cx, laid));
+        }
+    }
+
+    // Hover scrubbing on the chart
+    let mut hovered_pt: Option<(Vec2, i64, f64)> = None;
+    if points.len() >= 2
+        && let Some(pt) = ctx.input.pointer
+        && plot_r.expand(4.0).contains(pt)
+    {
+        let frac = ((pt.x - plot_r.min.x) / plot_r.width()).clamp(0.0, 1.0);
+        let idx = ((frac * (points.len() - 1) as f32).round() as usize).min(points.len() - 1);
+        let (ts, val) = points[idx];
+        let px = plot_r.min.x + (idx as f32 / (points.len() - 1) as f32) * plot_r.width();
+        let py = plot_r.max.y - (((val - min_v) / (max_v - min_v)) as f32).clamp(0.0, 1.0) * plot_r.height();
+        hovered_pt = Some((vec2(px, py), ts, val));
+        let tip_txt = format!(
+            "{} · {}",
+            format_stock_currency(val, currency),
+            format_stock_tooltip_ts(ts, range)
+        );
+        tooltip = Some((Rect::from_center_size(vec2(px, py), vec2(8.0, 8.0)), tip_txt));
+    }
+
+    let mut p = ctx.painter(layer, clip);
+    p.with_mask(mask, |p| {
+        p.fill(r, tokens.card_corner(), bg);
+        p.stroke(r, tokens.card_corner(), 1.0, border);
+
+        // Left info column
+        p.text(vec2(left_r.min.x, left_r.min.y), &sym_l, tokens.text_primary());
+        if !company.is_empty() {
+            p.icon(info_r.center(), 12.0, Icon::Info, tokens.text_tertiary());
+        }
+
+        let price_y = left_r.min.y + sym_l.size.y + 6.0;
+        p.text(vec2(left_r.min.x, price_y), &price_l, tokens.text_primary());
+
+        let badge_r = rect(
+            left_r.min.x + price_l.size.x + 8.0,
+            price_y + (price_l.size.y - 20.0) * 0.5,
+            delta_w,
+            20.0,
+        );
+        p.fill(badge_r, Corner::Radius(5.5), accent.fade(0.20));
+        p.text_centered(badge_r, &delta_l, accent, 1.0);
+
+        let meta_y = price_y + price_l.size.y + 8.0;
+        p.text(vec2(left_r.min.x, meta_y), &meta_l, tokens.text_tertiary());
+        if let Some(pl) = &prev_l {
+            p.text(
+                vec2(left_r.min.x, meta_y + meta_l.size.y + 3.0),
+                pl,
+                tokens.text_tertiary(),
+            );
+        }
+
+        // Y-axis labels + subtle horizontal guides
+        p.text(
+            vec2(plot_r.min.x - y_max_l.size.x - 6.0, plot_r.min.y - 2.0),
+            &y_max_l,
+            tokens.text_tertiary(),
+        );
+        p.text(
+            vec2(plot_r.min.x - y_min_l.size.x - 6.0, plot_r.max.y - y_min_l.size.y + 2.0),
+            &y_min_l,
+            tokens.text_tertiary(),
+        );
+        p.line(
+            vec2(plot_r.min.x, plot_r.max.y),
+            vec2(plot_r.max.x, plot_r.max.y),
+            0.8,
+            tokens.separator().fade(0.6),
+        );
+
+        // Smooth area fill + line curve
+        if points.len() >= 2 {
+            let n = points.len();
+            let coords: Vec<Vec2> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, val))| {
+                    let x = plot_r.min.x + (i as f32 / (n - 1) as f32) * plot_r.width();
+                    let norm = (((val - min_v) / (max_v - min_v)) as f32).clamp(0.0, 1.0);
+                    let y = plot_r.max.y - norm * plot_r.height();
+                    vec2(x, y)
+                })
+                .collect();
+
+            // Vertical gradient area strips under the curve
+            for seg in coords.windows(2) {
+                let x0 = seg[0].x;
+                let x1 = seg[1].x;
+                let top_y = (seg[0].y + seg[1].y) * 0.5;
+                let strip_h = (plot_r.max.y - top_y).max(1.0);
+                let strip_r = rect(x0, top_y, (x1 - x0).max(1.0) + 0.6, strip_h);
+                p.gradient(
+                    strip_r,
+                    Corner::Radius(0.0),
+                    accent.fade(0.24),
+                    accent.fade(0.0),
+                    vec2(0.0, 1.0),
+                );
+            }
+            for seg in coords.windows(2) {
+                p.line(seg[0], seg[1], 1.75, accent);
+            }
+        }
+
+        // X-axis tick labels
+        for (i, (cx, laid)) in x_labels.iter().enumerate() {
+            let lx = if i == 0 {
+                plot_r.min.x
+            } else if i + 1 == x_labels.len() {
+                (plot_r.max.x - laid.size.x).max(plot_r.min.x)
+            } else {
+                (cx - laid.size.x * 0.5).clamp(plot_r.min.x, (plot_r.max.x - laid.size.x).max(plot_r.min.x))
+            };
+            p.text(vec2(lx, plot_r.max.y + 4.0), laid, tokens.text_tertiary());
+        }
+
+        // Hover crosshair + glowing point marker
+        if let Some((pos, _, _)) = hovered_pt {
+            p.line(
+                vec2(pos.x, plot_r.min.y),
+                vec2(pos.x, plot_r.max.y),
+                1.0,
+                tokens.text_tertiary().fade(0.65),
+            );
+            p.fill(
+                Rect::from_center_size(pos, vec2(11.0, 11.0)),
+                Corner::Capsule,
+                accent.fade(0.28),
+            );
+            p.fill(
+                Rect::from_center_size(pos, vec2(5.5, 5.5)),
+                Corner::Capsule,
+                accent,
+            );
+        }
+    });
+
+    tooltip
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_calculator_card(
     ctx: &mut Context,
@@ -7662,7 +8426,7 @@ fn draw_calculator_card(
     is_sel: bool,
     syntax_highlight: bool,
     tokens: PaletteTokens,
-) {
+) -> Option<(Rect, String)> {
     let bg = if is_sel { tokens.selection() } else { tokens.card_fill() };
     let border = if is_sel { tokens.border() } else { tokens.card_stroke() };
 
@@ -7693,6 +8457,7 @@ fn draw_calculator_card(
                     tokens.text_secondary(),
                 );
             });
+            None
         }
         CalcPayload::Loading(msg) => {
             let msg_l = ctx.text.layout(msg, &TextStyle::new(13.5).weight(Weight::Medium));
@@ -7722,8 +8487,43 @@ fn draw_calculator_card(
                 );
             });
             ctx.request_repaint_after(Duration::from_millis(60));
+            None
         }
         CalcPayload::Value { display, .. } => {
+            if let CalcKind::Stock {
+                symbol,
+                company,
+                exchange,
+                price,
+                prev_close,
+                change_pct,
+                currency,
+                range,
+                points,
+            } = &calc.kind
+            {
+                return draw_stock_card(
+                    ctx,
+                    layer,
+                    clip,
+                    mask,
+                    r,
+                    bg,
+                    border,
+                    symbol,
+                    company,
+                    exchange,
+                    *price,
+                    *prev_close,
+                    *change_pct,
+                    currency,
+                    *range,
+                    points,
+                    calc.freshness.as_deref(),
+                    tokens,
+                );
+            }
+
             let left_rect = rect(r.min.x + 12.0, r.min.y, r.width() * 0.44 - 12.0, r.height());
             let center_x = r.min.x + r.width() * 0.50;
             let right_rect = rect(
@@ -7733,9 +8533,8 @@ fn draw_calculator_card(
                 r.height(),
             );
             let badge_style = TextStyle::new(11.5).weight(Weight::Medium);
-            let has_fresh = calc.freshness.is_some();
-            let main_cy = r.min.y + if has_fresh { 39.0 } else { 42.0 };
-            let pill_cy = r.min.y + if has_fresh { 71.0 } else { 75.0 };
+            let main_cy = r.min.y + 40.0;
+            let pill_cy = r.min.y + 76.0;
 
             if let CalcKind::Color {
                 rgba,
@@ -7776,6 +8575,19 @@ fn draw_calculator_card(
                 p.with_mask(mask, |p| {
                     p.fill(r, tokens.card_corner(), bg);
                     p.stroke(r, tokens.card_corner(), 1.0, border);
+                    // Vertical center divider gapped cleanly around the arrow
+                    p.line(
+                        vec2(center_x, r.min.y + 10.0),
+                        vec2(center_x, r.center().y - 16.0),
+                        1.0,
+                        tokens.separator(),
+                    );
+                    p.line(
+                        vec2(center_x, r.center().y + 16.0),
+                        vec2(center_x, r.max.y - 10.0),
+                        1.0,
+                        tokens.separator(),
+                    );
                     p.text(
                         vec2(left_rect.center().x - val_l.size.x * 0.5, main_cy - val_l.size.y * 0.5),
                         &val_l,
@@ -7798,7 +8610,7 @@ fn draw_calculator_card(
                         );
                     }
                 });
-                return;
+                return None;
             }
 
             let left_dot_rgba = match &calc.kind {
@@ -7853,22 +8665,6 @@ fn draw_calculator_card(
                 .as_deref()
                 .map(|b| ctx.text.layout(b, &badge_style));
 
-            let stock_delta = match &calc.kind {
-                CalcKind::Stock { change_pct, .. } => {
-                    let s = format!("{:+.2}%", change_pct);
-                    let col = if *change_pct >= 0.0 {
-                        Color::hex(0x34D399)
-                    } else {
-                        Color::hex(0xF87171)
-                    };
-                    Some((
-                        ctx.text.layout(&s, &TextStyle::new(11.0).weight(Weight::Semibold)),
-                        col,
-                    ))
-                }
-                _ => None,
-            };
-
             let fresh_l = calc
                 .freshness
                 .as_deref()
@@ -7878,6 +8674,32 @@ fn draw_calculator_card(
             p.with_mask(mask, |p| {
                 p.fill(r, tokens.card_corner(), bg);
                 p.stroke(r, tokens.card_corner(), 1.0, border);
+
+                // Raycast-style subtle vertical divider gapped cleanly around center arrow + subtext
+                let (arrow_y, gap_top, gap_bot) = if let Some(fl) = &fresh_l {
+                    let ay = r.center().y - 10.0;
+                    let fy = ay + 12.0;
+                    (ay, ay - 14.0, fy + fl.size.y + 8.0)
+                } else {
+                    let ay = r.center().y;
+                    (ay, ay - 16.0, ay + 16.0)
+                };
+                if gap_top > r.min.y + 8.0 {
+                    p.line(
+                        vec2(center_x, r.min.y + 6.0),
+                        vec2(center_x, gap_top),
+                        1.0,
+                        tokens.separator(),
+                    );
+                }
+                if gap_bot < r.max.y - 8.0 {
+                    p.line(
+                        vec2(center_x, gap_bot),
+                        vec2(center_x, r.max.y - 6.0),
+                        1.0,
+                        tokens.separator(),
+                    );
+                }
 
                 // Left expression (+ optional color dot)
                 let left_group_w = expr_w + dot_reserve;
@@ -7902,45 +8724,27 @@ fn draw_calculator_card(
                     draw_calc_badge(p, vec2(left_rect.center().x, pill_cy), bl, tokens);
                 }
 
-                // Center arrow + freshness caption
-                let arrow_y = if fresh_l.is_some() {
-                    r.center().y - 10.0
-                } else {
-                    r.center().y
-                };
+                // Center arrow + freshness caption (grouped cleanly in the divider gap)
                 draw_calc_arrow(p, vec2(center_x, arrow_y), tokens.text_tertiary());
                 if let Some(fl) = &fresh_l {
                     p.text(
-                        vec2(center_x - fl.size.x * 0.5, r.max.y - 18.0),
+                        vec2(center_x - fl.size.x * 0.5, arrow_y + 12.0),
                         fl,
                         tokens.text_tertiary(),
                     );
                 }
 
-                // Right answer + badge (+ optional stock delta pill)
+                // Right answer + badge
                 p.text(
                     vec2(right_rect.center().x - ans_l.size.x * 0.5, main_cy - ans_l.size.y * 0.5),
                     &ans_l,
                     tokens.text_primary(),
                 );
-                if let Some((dl, dcol)) = &stock_delta {
-                    let bw = tgt_badge_l
-                        .as_ref()
-                        .map(|l| (l.size.x + 16.0).max(32.0))
-                        .unwrap_or(0.0);
-                    let dw = dl.size.x + 12.0;
-                    let gap = if bw > 0.0 { 6.0 } else { 0.0 };
-                    let start_x = right_rect.center().x - (bw + gap + dw) * 0.5;
-                    if let Some(bl) = &tgt_badge_l {
-                        draw_calc_badge(p, vec2(start_x + bw * 0.5, pill_cy), bl, tokens);
-                    }
-                    let dr = rect(start_x + bw + gap, pill_cy - 10.0, dw, 20.0);
-                    p.fill(dr, Corner::Radius(5.5), dcol.fade(0.16));
-                    p.text_centered(dr, dl, *dcol, 1.0);
-                } else if let Some(bl) = &tgt_badge_l {
+                if let Some(bl) = &tgt_badge_l {
                     draw_calc_badge(p, vec2(right_rect.center().x, pill_cy), bl, tokens);
                 }
             });
+            None
         }
     }
 }

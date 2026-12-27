@@ -13,9 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{CalcKind, CalcLiveTag, CalcPayload, CalcResult, format_number, strip_commas, units};
 
-const RATES_TTL_SECS: u64 = 6 * 3600;
-const FIAT_URL: &str = "https://open.er-api.com/v6/latest/USD";
-const CRYPTO_URL: &str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin,ripple,cardano,dogecoin,polkadot,avalanche-2,polygon-ecosystem-token,chainlink,litecoin,uniswap,the-open-network,tron,tether,usd-coin,monero,stellar,cosmos,near,aptos,sui,shiba-inu&vs_currencies=usd";
+const RATES_TTL_SECS: u64 = 30 * 60;
+const RETRY_COOLDOWN_SECS: u64 = 10;
+const FIAT_URL_PRIMARY: &str = "https://open.er-api.com/v6/latest/USD";
+const FIAT_URL_FALLBACK_1: &str = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json";
+const FIAT_URL_FALLBACK_2: &str = "https://api.frankfurter.app/latest?from=USD";
+const CRYPTO_URL_PRIMARY: &str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin,ripple,cardano,dogecoin,polkadot,avalanche-2,polygon-ecosystem-token,chainlink,litecoin,uniswap,the-open-network,tron,tether,usd-coin,monero,stellar,cosmos,near,aptos,sui,shiba-inu&vs_currencies=usd";
+const CRYPTO_URL_FALLBACK: &str = "https://api.coinbase.com/v2/exchange-rates?currency=USD";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedRates {
@@ -100,10 +104,10 @@ impl CurrencyRateCache {
         let (do_fiat, do_crypto) = if let Ok(mut st) = self.state.lock() {
             let f = need_fiat
                 && now.saturating_sub(st.data.fiat_updated_at) >= RATES_TTL_SECS
-                && now.saturating_sub(st.last_fiat_attempt) >= 60;
+                && now.saturating_sub(st.last_fiat_attempt) >= RETRY_COOLDOWN_SECS;
             let c = need_crypto
                 && now.saturating_sub(st.data.crypto_updated_at) >= RATES_TTL_SECS
-                && now.saturating_sub(st.last_crypto_attempt) >= 60;
+                && now.saturating_sub(st.last_crypto_attempt) >= RETRY_COOLDOWN_SECS;
             if f {
                 st.last_fiat_attempt = now;
             }
@@ -150,7 +154,13 @@ impl CurrencyRateCache {
             0
         };
         if ts == 0 {
-            return "Offline rates".to_string();
+            let refreshing = (need_fiat && self.refreshing_fiat.load(Ordering::Acquire))
+                || (need_crypto && self.refreshing_crypto.load(Ordering::Acquire));
+            return if refreshing {
+                "Updating live rates…".to_string()
+            } else {
+                "Offline rates".to_string()
+            };
         }
         let age = now.saturating_sub(ts);
         if age < 60 {
@@ -217,19 +227,13 @@ impl CurrencyRateCache {
         let flag = Arc::clone(&self.refreshing_fiat);
         let path = self.path.clone();
         thread::spawn(move || {
-            let body = crate::services::opengraph::fetch_http_json_text(FIAT_URL, 256 * 1024);
-            let waker = if let Some(text) = body
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(rates) = val.get("rates").and_then(|r| r.as_object())
-            {
+            let parsed = fetch_fiat_rates_blocking();
+            let waker = if let Some(rates) = parsed {
                 let mut updated = 0usize;
                 let w = if let Ok(mut st) = state.lock() {
-                    for (k, v) in rates {
-                        if let Some(rate) = v.as_f64()
-                            && rate.is_finite()
-                            && rate > 0.0
-                        {
-                            st.data.fiat_usd_to.insert(k.to_ascii_uppercase(), rate);
+                    for (k, rate) in rates {
+                        if rate.is_finite() && rate > 0.0 {
+                            st.data.fiat_usd_to.insert(k, rate);
                             updated += 1;
                         }
                     }
@@ -262,22 +266,13 @@ impl CurrencyRateCache {
         let flag = Arc::clone(&self.refreshing_crypto);
         let path = self.path.clone();
         thread::spawn(move || {
-            let body = crate::services::opengraph::fetch_http_json_text(CRYPTO_URL, 128 * 1024);
-            let waker = if let Some(text) = body
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(obj) = val.as_object()
-            {
+            let parsed = fetch_crypto_rates_blocking();
+            let waker = if let Some(prices) = parsed {
                 let mut updated = 0usize;
                 let w = if let Ok(mut st) = state.lock() {
-                    for &(code, _, gecko_id, _) in CRYPTO_TABLE {
-                        if let Some(price) = obj
-                            .get(gecko_id)
-                            .and_then(|e| e.get("usd"))
-                            .and_then(|u| u.as_f64())
-                            && price.is_finite()
-                            && price > 0.0
-                        {
-                            st.data.crypto_usd_price.insert(code.to_string(), price);
+                    for (code, price) in prices {
+                        if price.is_finite() && price > 0.0 {
+                            st.data.crypto_usd_price.insert(code, price);
                             updated += 1;
                         }
                     }
@@ -300,6 +295,104 @@ impl CurrencyRateCache {
             }
         });
     }
+}
+
+fn fetch_fiat_rates_blocking() -> Option<Vec<(String, f64)>> {
+    // 1. Primary: open.er-api.com (160+ currencies, no key)
+    if let Some(text) =
+        crate::services::opengraph::fetch_http_json_text(FIAT_URL_PRIMARY, 256 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(rates) = val.get("rates").and_then(|r| r.as_object())
+    {
+        let out: Vec<(String, f64)> = rates
+            .iter()
+            .filter_map(|(k, v)| v.as_f64().map(|r| (k.to_ascii_uppercase(), r)))
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 2. Fallback 1: jsDelivr fawazahmed0 currency-api (CDN-backed, 200+ currencies)
+    if let Some(text) =
+        crate::services::opengraph::fetch_http_json_text(FIAT_URL_FALLBACK_1, 256 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(rates) = val.get("usd").and_then(|r| r.as_object())
+    {
+        let out: Vec<(String, f64)> = rates
+            .iter()
+            .filter_map(|(k, v)| v.as_f64().map(|r| (k.to_ascii_uppercase(), r)))
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 3. Fallback 2: Frankfurter (ECB rates)
+    if let Some(text) =
+        crate::services::opengraph::fetch_http_json_text(FIAT_URL_FALLBACK_2, 128 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(rates) = val.get("rates").and_then(|r| r.as_object())
+    {
+        let mut out: Vec<(String, f64)> = rates
+            .iter()
+            .filter_map(|(k, v)| v.as_f64().map(|r| (k.to_ascii_uppercase(), r)))
+            .collect();
+        out.push(("USD".to_string(), 1.0));
+        if out.len() > 1 {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn fetch_crypto_rates_blocking() -> Option<Vec<(String, f64)>> {
+    // 1. Primary: CoinGecko simple/price
+    if let Some(text) =
+        crate::services::opengraph::fetch_http_json_text(CRYPTO_URL_PRIMARY, 128 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(obj) = val.as_object()
+    {
+        let mut out = Vec::new();
+        for &(code, _, gecko_id, _) in CRYPTO_TABLE {
+            if let Some(price) = obj
+                .get(gecko_id)
+                .and_then(|e| e.get("usd"))
+                .and_then(|u| u.as_f64())
+                && price.is_finite()
+                && price > 0.0
+            {
+                out.push((code.to_string(), price));
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 2. Fallback: Coinbase exchange-rates (no key, very high uptime)
+    if let Some(text) =
+        crate::services::opengraph::fetch_http_json_text(CRYPTO_URL_FALLBACK, 256 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(rates) = val
+            .get("data")
+            .and_then(|d| d.get("rates"))
+            .and_then(|r| r.as_object())
+    {
+        let mut out = Vec::new();
+        for &(code, _, _, _) in CRYPTO_TABLE {
+            if let Some(per_usd) = rates
+                .get(code)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                && per_usd.is_finite()
+                && per_usd > 0.0
+            {
+                out.push((code.to_string(), 1.0 / per_usd));
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
 }
 
 fn persist_rates(path: &Path, data: &PersistedRates) {

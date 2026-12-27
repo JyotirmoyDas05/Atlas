@@ -55,6 +55,7 @@ impl SkipRules {
     fn new(skip_dirs: &[String]) -> Self {
         let mut names = HashSet::new();
         let mut suffixes = Vec::new();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut prefixes = Vec::new();
         for entry in skip_dirs {
             let trimmed = entry.trim();

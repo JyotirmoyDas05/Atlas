@@ -40,6 +40,7 @@ pub fn run_pip_window(
         always_on_top: true,
         center_on_screen: false,
         title_bar_follows_theme: false,
+        icon: crate::platform::build_app_window_icon(),
         ..Options::default()
     };
     let app = PipApp::new(path, start_pos, dark, theme_style, waker_slot);

@@ -944,23 +944,51 @@ fn restore_main_window_after_dialog() {
     }
 }
 
-/// Parses a hotkey spec like `"Alt+Space"`, `"Ctrl+Shift+V"`, `"Super+Space"`, `"Alt+F2"` into `(key, mods)`.
-/// Modifier bits match `win32.rs`: bit 0=Alt, bit 1=Ctrl, bit 2=Shift (plus bit 3=Super/Meta on Linux).
+/// Parses a hotkey spec like `"Alt+Space"`, `"Ctrl+Alt+Shift+F7"`, `"Super+Space"`, `"Copilot"`, `"CapsLock"` into `(key, mods)`.
+/// Modifier bits match `win32.rs`: bit 0=Alt, bit 1=Ctrl, bit 2=Shift, bit 3=Super/Win.
 pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
     let mut mods: u32 = 0;
     let mut key: Option<u32> = None;
     for part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
         match part.to_ascii_lowercase().as_str() {
-            "alt" | "option" => mods |= 1,
-            "ctrl" | "control" => mods |= 2,
-            "shift" => mods |= 4,
-            "super" | "meta" | "win" | "mod4" => mods |= 8,
+            "alt" | "option" | "lalt" | "ralt" => mods |= 1,
+            "ctrl" | "control" | "lctrl" | "rctrl" => mods |= 2,
+            "shift" | "lshift" | "rshift" => mods |= 4,
+            "super" | "meta" | "win" | "lwin" | "rwin" | "mod4" => mods |= 8,
+            "copilot" => {
+                mods |= 8 | 4;
+                key = Some(0x86); // F23
+            }
             "space" => key = Some(0x20),
             "tab" => key = Some(0x09),
-            "enter" | "return" => key = Some(0x0D),
+            "enter" | "return" | "numenter" | "numpadenter" => key = Some(0x0D),
+            "capslock" | "caps" => key = Some(0x14),
+            "pause" => key = Some(0x13),
+            "pageup" | "pgup" => key = Some(0x21),
+            "pagedown" | "pgdn" => key = Some(0x22),
+            "end" => key = Some(0x23),
+            "home" => key = Some(0x24),
+            "left" => key = Some(0x25),
+            "up" => key = Some(0x26),
+            "right" => key = Some(0x27),
+            "down" => key = Some(0x28),
+            "printscreen" | "prtsc" => key = Some(0x2C),
+            "insert" | "ins" => key = Some(0x2D),
+            "delete" | "del" => key = Some(0x2E),
+            "scrolllock" => key = Some(0x91),
+            "num0" | "numpad0" => key = Some(0x60),
+            "num1" | "numpad1" => key = Some(0x61),
+            "num2" | "numpad2" => key = Some(0x62),
+            "num3" | "numpad3" => key = Some(0x63),
+            "num4" | "numpad4" => key = Some(0x64),
+            "num5" | "numpad5" => key = Some(0x65),
+            "num6" | "numpad6" => key = Some(0x66),
+            "num7" | "numpad7" => key = Some(0x67),
+            "num8" | "numpad8" => key = Some(0x68),
+            "num9" | "numpad9" => key = Some(0x69),
             s if s.starts_with('f') && s.len() <= 3 => {
                 if let Ok(n) = s[1..].parse::<u32>()
-                    && (1..=12).contains(&n)
+                    && (1..=24).contains(&n)
                 {
                     key = Some(0x6F + n);
                 }
@@ -975,7 +1003,8 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
         }
     }
     let key = key?;
-    if mods == 0 {
+    let single_ok = matches!(key, 0x13 | 0x14 | 0x2C | 0x2D | 0x60..=0x69 | 0x70..=0x87 | 0x91);
+    if mods == 0 && !single_ok {
         return None;
     }
     Some((key, mods))
@@ -1004,7 +1033,20 @@ fn format_hypr_bind(spec: &str) -> Option<(String, String)> {
         0x20 => "space".to_string(),
         0x09 => "Tab".to_string(),
         0x0D => "Return".to_string(),
-        0x70..=0x7B => format!("F{}", key_code - 0x6F),
+        0x14 => "Caps_Lock".to_string(),
+        0x21 => "Prior".to_string(),
+        0x22 => "Next".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0x2C => "Print".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x60..=0x69 => format!("KP_{}", key_code - 0x60),
+        0x70..=0x87 => format!("F{}", key_code - 0x6F),
         c if (0x30..=0x39).contains(&c) || (0x41..=0x5A).contains(&c) => {
             char::from_u32(c)?.to_string()
         }
@@ -2691,6 +2733,80 @@ pub fn duplicate_file(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordedKeyEvent {
+    pub vk: u32,
+    pub down: bool,
+    pub is_extended: bool,
+}
+
+pub fn set_hotkey_recording_wake(_wake: Option<Arc<dyn Fn() + Send + Sync>>) {}
+
+pub fn drain_recorded_keys() -> Vec<RecordedKeyEvent> {
+    Vec::new()
+}
+
+/// Configures chrome for a standalone taskbar/dock app window (like Atlas Settings).
+pub fn apply_app_window_chrome(window: &Window, dark: bool, squircle: bool, opaque: bool) {
+    apply_window_chrome(window, dark, squircle, opaque);
+}
+
+/// Focuses an already-open `atlas-settings` window on Hyprland if present.
+pub fn focus_existing_settings_window() -> bool {
+    let Some(clients) = hypr_clients() else {
+        return false;
+    };
+    for c in clients {
+        if c.class.eq_ignore_ascii_case("atlas-settings")
+            || c.title.eq_ignore_ascii_case("Atlas Settings")
+        {
+            let _ = Command::new("hyprctl")
+                .args(["dispatch", "focuswindow", &format!("address:{}", c.address)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            return true;
+        }
+    }
+    false
+}
+
+/// Writes high-DPI 256×256 PNG icons into `~/.local/share/icons/hicolor/256x256/apps/`
+/// and a hidden `.desktop` entry for `atlas-settings` so Wayland docks/taskbars show the crisp Atlas icon.
+pub fn ensure_linux_desktop_icon(rgba: &[u8], w: u32, h: u32) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    let icon_dir = home.join(".local/share/icons/hicolor/256x256/apps");
+    let _ = fs::create_dir_all(&icon_dir);
+    let atlas_png = icon_dir.join("atlas.png");
+    let settings_png = icon_dir.join("atlas-settings.png");
+    if (!atlas_png.exists() || !settings_png.exists())
+        && let Some(img) = image::RgbaImage::from_raw(w, h, rgba.to_vec())
+    {
+        if !atlas_png.exists() {
+            let _ = img.save(&atlas_png);
+        }
+        if !settings_png.exists() {
+            let _ = img.save(&settings_png);
+        }
+    }
+    let apps_dir = home.join(".local/share/applications");
+    let _ = fs::create_dir_all(&apps_dir);
+    let settings_desktop = apps_dir.join("atlas-settings.desktop");
+    if !settings_desktop.exists()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=Atlas Settings\nExec={} --settings\nIcon=atlas-settings\nStartupWMClass=atlas-settings\nNoDisplay=true\n",
+            exe.display()
+        );
+        let _ = fs::write(&settings_desktop, content);
+    }
 }
 
 #[cfg(test)]

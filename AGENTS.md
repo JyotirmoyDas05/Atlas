@@ -2,6 +2,14 @@
 
 These rules apply to **every AI assistant, model, chat session, and human contributor** working in the Atlas repository.
 
+## Primary Mandatory Rule: Engineering Bug Journal (`JOURNAL.md`)
+
+`JOURNAL.md` is the shared cross-platform engineering memory for Atlas (Windows & Linux). **Every AI agent and contributor MUST follow this rule:**
+
+1. **Read `JOURNAL.md` before debugging or porting:** Before investigating a bug, porting a feature between Windows and Linux, or modifying sensitive subsystems (`rust-glass`, DirectComposition / Wayland blur, `WH_KEYBOARD_LL` / WM hotkeys, clipboard, file indexer, native dialogs), check `JOURNAL.md` first so you reuse proven fixes and avoid repeating documented dead ends.
+2. **Cross-mark platform parity when fixing an existing bug:** If you hit and fix an already-journaled bug on another OS (e.g., Linux or Windows), update that `BUG-NNN` entry's `Platform Status` (`[x] Windows` / `[x] Linux`) with the date (`YYYY-MM-DD`) and a concise platform-specific fix note + file paths.
+3. **Log every newly discovered & verified bug sequentially:** Whenever a new bug is found and verified fixed, append a new sequential `BUG-NNN` entry at the bottom of `JOURNAL.md` (with date, area, platform status, symptom, root cause, pitfalls to avoid, verified fix, and key files) before committing.
+
 ## Mandatory Habit: Update Progress Map & Docs on Every Commit / PR
 
 Before creating any commit or opening/updating any Pull Request:

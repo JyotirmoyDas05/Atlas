@@ -10,7 +10,7 @@ pub mod units;
 
 pub use currency::CurrencyRateCache;
 pub use history::{CalcHistoryEntry, CalculatorHistoryStore};
-pub use live_data::LiveDataCache;
+pub use live_data::{LiveDataCache, StockRange};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalcConfig {
@@ -59,8 +59,13 @@ pub enum CalcKind {
     Stock {
         symbol: String,
         company: String,
+        exchange: String,
+        price: f64,
+        prev_close: f64,
         change_pct: f64,
         currency: String,
+        range: StockRange,
+        points: Vec<(i64, f64)>,
     },
 }
 

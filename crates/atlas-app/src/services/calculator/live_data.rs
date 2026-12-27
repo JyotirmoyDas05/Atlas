@@ -24,22 +24,66 @@ struct WeatherEntry {
     fetched_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StockRange {
+    #[default]
+    Day1,
+    Week1,
+    Month1,
+    Year1,
+}
+
+impl StockRange {
+    pub const ALL: [Self; 4] = [Self::Day1, Self::Week1, Self::Month1, Self::Year1];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Day1 => "1D",
+            Self::Week1 => "1W",
+            Self::Month1 => "1M",
+            Self::Year1 => "1Y",
+        }
+    }
+
+    pub fn tooltip_label(self) -> &'static str {
+        match self {
+            Self::Day1 => "1 Day",
+            Self::Week1 => "1 Week",
+            Self::Month1 => "1 Month",
+            Self::Year1 => "1 Year",
+        }
+    }
+
+    fn yahoo_params(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Day1 => ("5m", "1d"),
+            Self::Week1 => ("30m", "5d"),
+            Self::Month1 => ("1d", "1mo"),
+            Self::Year1 => ("1wk", "1y"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StockEntry {
     symbol: String,
     company: String,
+    exchange: String,
     price: f64,
+    prev_close: f64,
     change_pct: f64,
     currency: String,
+    points: Vec<(i64, f64)>,
     fetched_at: u64,
 }
 
 #[derive(Default)]
 struct LiveState {
     weather: HashMap<String, Result<WeatherEntry, String>>,
-    stocks: HashMap<String, Result<StockEntry, String>>,
+    stocks: HashMap<(String, StockRange), Result<StockEntry, String>>,
     in_flight_weather: HashSet<String>,
-    in_flight_stocks: HashSet<String>,
+    in_flight_stocks: HashSet<(String, StockRange)>,
+    stock_range: StockRange,
     waker: Option<Waker>,
 }
 
@@ -114,12 +158,36 @@ impl LiveDataCache {
         });
     }
 
-    fn fetch_stock(&self, symbol: &str) {
+    pub fn stock_range(&self) -> StockRange {
+        self.state
+            .lock()
+            .map(|st| st.stock_range)
+            .unwrap_or(StockRange::Day1)
+    }
+
+    pub fn set_stock_range(&self, range: StockRange) {
+        let waker = if let Ok(mut st) = self.state.lock() {
+            if st.stock_range == range {
+                return;
+            }
+            st.stock_range = range;
+            self.generation.fetch_add(1, Ordering::Release);
+            st.waker.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn fetch_stock(&self, symbol: &str, range: StockRange) {
+        let key = (symbol.to_string(), range);
         let should_spawn = if let Ok(mut st) = self.state.lock() {
-            if st.in_flight_stocks.contains(symbol) {
+            if st.in_flight_stocks.contains(&key) {
                 false
             } else {
-                st.in_flight_stocks.insert(symbol.to_string());
+                st.in_flight_stocks.insert(key.clone());
                 true
             }
         } else {
@@ -132,10 +200,10 @@ impl LiveDataCache {
         let gen_counter = Arc::clone(&self.generation);
         let sym_owned = symbol.to_string();
         thread::spawn(move || {
-            let result = fetch_stock_blocking(&sym_owned);
+            let result = fetch_stock_blocking(&sym_owned, range);
             let waker = if let Ok(mut st) = state.lock() {
-                st.in_flight_stocks.remove(&sym_owned);
-                st.stocks.insert(sym_owned, result);
+                st.in_flight_stocks.remove(&key);
+                st.stocks.insert(key, result);
                 gen_counter.fetch_add(1, Ordering::Release);
                 st.waker.clone()
             } else {
@@ -256,32 +324,41 @@ pub fn evaluate_stock(
 ) -> Option<CalcResult> {
     let (qty, symbol, target_cur) = parse_stock_query(raw)?;
     let now = now_unix();
+    let range = live.stock_range();
+    let key = (symbol.clone(), range);
     let cached = live
         .state
         .lock()
         .ok()
-        .and_then(|st| st.stocks.get(&symbol).cloned());
+        .and_then(|st| st.stocks.get(&key).cloned());
 
     match cached {
         Some(Ok(entry)) => {
             if now.saturating_sub(entry.fetched_at) >= STOCK_TTL_SECS {
-                live.fetch_stock(&symbol);
+                live.fetch_stock(&symbol, range);
             }
             let base_total = qty * entry.price;
-            let (total, display_cur, used_cur) = if let Some(dst) = target_cur {
+            let (total, scale, display_cur, used_cur) = if let Some(dst) = target_cur {
                 if dst.eq_ignore_ascii_case(&entry.currency) {
-                    (base_total, entry.currency.clone(), false)
+                    (base_total, qty, entry.currency.clone(), false)
                 } else if let Some((conv, used_f, used_c)) =
                     rates.convert(base_total, &entry.currency, dst)
                 {
                     rates.ensure_fresh_async(used_f, used_c);
-                    (conv, dst.to_string(), true)
+                    let factor = if base_total > 0.0 { conv / entry.price } else { qty };
+                    (conv, factor, dst.to_string(), true)
                 } else {
-                    (base_total, entry.currency.clone(), false)
+                    (base_total, qty, entry.currency.clone(), false)
                 }
             } else {
-                (base_total, entry.currency.clone(), false)
+                (base_total, qty, entry.currency.clone(), false)
             };
+            let scaled_points: Vec<(i64, f64)> = entry
+                .points
+                .iter()
+                .map(|&(ts, p)| (ts, p * scale))
+                .collect();
+            let scaled_prev = entry.prev_close * scale;
             let arrow = if entry.change_pct >= 0.0 { "+" } else { "" };
             let display = format!(
                 "{} {display_cur} ({arrow}{:.2}%)",
@@ -314,8 +391,13 @@ pub fn evaluate_stock(
                 kind: CalcKind::Stock {
                     symbol: entry.symbol,
                     company: entry.company,
+                    exchange: entry.exchange,
+                    price: total,
+                    prev_close: scaled_prev,
                     change_pct: entry.change_pct,
                     currency: display_cur,
+                    range,
+                    points: scaled_points,
                 },
                 can_chain: true,
                 freshness: Some(freshness),
@@ -330,15 +412,20 @@ pub fn evaluate_stock(
             kind: CalcKind::Stock {
                 symbol,
                 company: String::new(),
+                exchange: String::new(),
+                price: 0.0,
+                prev_close: 0.0,
                 change_pct: 0.0,
                 currency: "USD".to_string(),
+                range,
+                points: Vec::new(),
             },
             can_chain: false,
             freshness: None,
             live_tag: Some(CalcLiveTag::Stock),
         }),
         None => {
-            live.fetch_stock(&symbol);
+            live.fetch_stock(&symbol, range);
             Some(CalcResult {
                 expression: format!("${symbol}"),
                 source_badge: Some("Stock".to_string()),
@@ -347,8 +434,13 @@ pub fn evaluate_stock(
                 kind: CalcKind::Stock {
                     symbol,
                     company: String::new(),
+                    exchange: String::new(),
+                    price: 0.0,
+                    prev_close: 0.0,
                     change_pct: 0.0,
                     currency: "USD".to_string(),
+                    range,
+                    points: Vec::new(),
                 },
                 can_chain: false,
                 freshness: None,
@@ -488,19 +580,24 @@ fn fetch_weather_blocking(city: &str) -> Result<WeatherEntry, String> {
     })
 }
 
-fn fetch_stock_blocking(symbol: &str) -> Result<StockEntry, String> {
+fn fetch_stock_blocking(symbol: &str, range: StockRange) -> Result<StockEntry, String> {
     let enc = url_encode(symbol);
-    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{enc}?interval=1d&range=1d");
-    let text = crate::services::opengraph::fetch_http_json_text(&url, 128 * 1024)
+    let (interval, rng) = range.yahoo_params();
+    let url = format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{enc}?interval={interval}&range={rng}"
+    );
+    let text = crate::services::opengraph::fetch_http_json_text(&url, 256 * 1024)
         .ok_or_else(|| format!("Quote unavailable for {symbol}."))?;
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "Invalid quote response.".to_string())?;
-    let meta = json
+    let result0 = json
         .get("chart")
         .and_then(|c| c.get("result"))
         .and_then(|r| r.as_array())
         .and_then(|a| a.first())
-        .and_then(|f| f.get("meta"))
+        .ok_or_else(|| format!("Ticker not found: {symbol}."))?;
+    let meta = result0
+        .get("meta")
         .ok_or_else(|| format!("Ticker not found: {symbol}."))?;
     let price = meta
         .get("regularMarketPrice")
@@ -511,8 +608,46 @@ fn fetch_stock_blocking(symbol: &str) -> Result<StockEntry, String> {
         .or_else(|| meta.get("previousClose"))
         .and_then(|v| v.as_f64())
         .unwrap_or(price);
-    let change_pct = if prev > 0.0 {
-        ((price - prev) / prev) * 100.0
+
+    let mut raw_points: Vec<(i64, f64)> = Vec::new();
+    if let (Some(timestamps), Some(closes)) = (
+        result0.get("timestamp").and_then(|t| t.as_array()),
+        result0
+            .get("indicators")
+            .and_then(|i| i.get("quote"))
+            .and_then(|q| q.as_array())
+            .and_then(|a| a.first())
+            .and_then(|q0| q0.get("close"))
+            .and_then(|c| c.as_array()),
+    ) {
+        for (ts_v, cl_v) in timestamps.iter().zip(closes.iter()) {
+            if let (Some(ts), Some(cl)) = (ts_v.as_i64(), cl_v.as_f64())
+                && cl.is_finite()
+                && cl > 0.0
+            {
+                raw_points.push((ts, cl));
+            }
+        }
+    }
+    // Downsample to <= 96 points for crisp, fast GPU line/area rendering
+    let points = if raw_points.len() > 96 {
+        let mut out = Vec::with_capacity(96);
+        let last_idx = raw_points.len() - 1;
+        for i in 0..96 {
+            let idx = (i * last_idx) / 95;
+            out.push(raw_points[idx]);
+        }
+        out
+    } else {
+        raw_points
+    };
+
+    let baseline = match range {
+        StockRange::Day1 => prev,
+        _ => points.first().map(|&(_, p)| p).unwrap_or(prev),
+    };
+    let change_pct = if baseline > 0.0 {
+        ((price - baseline) / baseline) * 100.0
     } else {
         0.0
     };
@@ -527,12 +662,21 @@ fn fetch_stock_blocking(symbol: &str) -> Result<StockEntry, String> {
         .and_then(|v| v.as_str())
         .unwrap_or(symbol)
         .to_string();
+    let exchange = meta
+        .get("exchangeName")
+        .or_else(|| meta.get("fullExchangeName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok(StockEntry {
         symbol: symbol.to_string(),
         company,
+        exchange,
         price,
+        prev_close: prev,
         change_pct,
         currency,
+        points,
         fetched_at: now_unix(),
     })
 }

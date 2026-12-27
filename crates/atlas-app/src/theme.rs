@@ -37,6 +37,7 @@ pub struct PaletteTokens {
     pub dark: bool,
     pub corner_style: CornerStyle,
     pub theme_style: ThemeStyle,
+    pub glass_tint: f32,
 }
 
 impl PaletteTokens {
@@ -45,7 +46,13 @@ impl PaletteTokens {
             dark,
             corner_style,
             theme_style,
+            glass_tint: 0.35,
         }
+    }
+
+    pub const fn with_glass_tint(mut self, glass_tint: f32) -> Self {
+        self.glass_tint = glass_tint;
+        self
     }
 
     pub const fn is_rounded(self) -> bool {
@@ -113,10 +120,11 @@ impl PaletteTokens {
                 Color::hex(0xF4F4F6)
             };
         }
+        let t = self.glass_tint.clamp(0.0, 1.0);
         if self.dark {
-            Color::rgba(0.0, 0.0, 0.0, 0.48)
+            Color::rgba(0.0, 0.0, 0.0, 0.24 + t * 0.68)
         } else {
-            Color::rgba(1.0, 1.0, 1.0, 0.50)
+            Color::rgba(1.0, 1.0, 1.0, 0.26 + t * 0.68)
         }
     }
 
@@ -125,10 +133,11 @@ impl PaletteTokens {
         if self.is_opaque() {
             return self.panel_scrim();
         }
+        let t = self.glass_tint.clamp(0.0, 1.0);
         if self.dark {
-            Color::rgba(0.075, 0.075, 0.08, 0.68)
+            Color::rgba(0.075, 0.075, 0.08, 0.44 + t * 0.52)
         } else {
-            Color::rgba(0.95, 0.95, 0.96, 0.72)
+            Color::rgba(0.95, 0.95, 0.96, 0.48 + t * 0.48)
         }
     }
 

@@ -371,29 +371,40 @@ impl AtlasSettings {
         }
     }
 
-    /// Returns a human-readable conflict owner if `spec` is reserved by Windows or already bound.
-    pub fn find_hotkey_conflict(
+    /// Returns a human-readable conflict owner if `spec` is reserved by the OS or already bound,
+    /// resolving internal `app:` / `cmd:` keys into friendly names.
+    pub fn find_hotkey_conflict_resolved(
         &self,
         spec: &str,
         ignore_key: Option<&str>,
+        resolve_label: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let norm = spec.trim().to_ascii_lowercase();
         if matches!(
             norm.as_str(),
             "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z" | "ctrl+a" | "alt+f4" | "alt+tab" | "ctrl+alt+delete"
         ) {
-            return Some("Windows".into());
+            return Some("System".into());
         }
         if ignore_key != Some("__launcher__") && self.hotkey.eq_ignore_ascii_case(spec.trim()) {
-            return Some("Atlas (Show Launcher)".into());
+            return Some("Show Atlas".into());
         }
         for (k, v) in &self.hotkeys {
             if Some(k.as_str()) != ignore_key && v.eq_ignore_ascii_case(spec.trim()) {
-                let owner = k
+                if let Some(label) = resolve_label(k) {
+                    return Some(label);
+                }
+                let raw = k
                     .strip_prefix("cmd:")
                     .or_else(|| k.strip_prefix("app:"))
                     .unwrap_or(k);
-                return Some(format!("Atlas ({owner})"));
+                let short = raw
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(raw)
+                    .trim_end_matches(".desktop")
+                    .trim_end_matches(".exe");
+                return Some(short.to_string());
             }
         }
         None

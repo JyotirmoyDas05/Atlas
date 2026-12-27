@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rust_glass::context::Cursor;
-use rust_glass::input::Key;
+use rust_glass::input::{Key, ModifierKey};
 use rust_glass::prelude::*;
 use rust_glass::Waker;
 
 use crate::platform::emoji::EmojiRasterCache;
 use crate::services::apps::{AppEntry, fuzzy_score};
-use crate::services::commands::BuiltinCommand;
+use crate::services::commands::{BuiltinCommand, BuiltinCommandId};
 use crate::services::emoji::SkinTone;
 use crate::services::file_search::format_byte_count;
 use crate::services::settings::{
@@ -127,7 +127,7 @@ impl SettingsTab {
 pub enum HotkeyFeedback {
     Idle,
     Success(String),
-    Conflict { attempted: String, owner: String },
+    Conflict { attempted: String, message: String },
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +138,8 @@ pub struct HotkeyRecorderState {
     pub anchor: Rect,
     pub feedback: HotkeyFeedback,
     pub opened_at: Instant,
+    pub last_mod_tap: Option<(ModifierKey, Instant)>,
+    pub held_vks: HashSet<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,7 +192,7 @@ const SEARCH_CATALOG: &[SearchCatalogEntry] = &[
     SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Emoji & Symbols", section: "Emoji & Symbols", anchor: "", keywords: "emoji symbols skin tone columns grid smart search primary action", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::Snippets, title: "Snippets", section: "Snippets", anchor: "", keywords: "snippets templates text expansion keywords", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::Backup, title: "Backup", section: "Backup", anchor: "", keywords: "backup export import settings json file reset", is_pane: true },
-    SearchCatalogEntry { tab: SettingsTab::About, title: "About", section: "About", anchor: "", keywords: "about version github feedback license", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::About, title: "About", section: "About", anchor: "", keywords: "about version github feedback license contributors credits", is_pane: true },
     // Individual rows
     SearchCatalogEntry { tab: SettingsTab::General, title: "Show Launcher", section: "Global Shortcuts", anchor: "hotkey", keywords: "hotkey shortcut alt space toggle open", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::General, title: "Launch at login", section: "General", anchor: "launch_login", keywords: "startup boot autostart login windows", is_pane: false },
@@ -280,6 +282,22 @@ pub enum PendingDialogResult {
     ImportBackup(PathBuf),
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ContributorInfo {
+    pub login: String,
+    pub contributions: u32,
+    pub avatar_url: String,
+    pub html_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContributorsState {
+    pub entries: Vec<ContributorInfo>,
+    pub avatar_pixels: HashMap<String, (u32, u32, Vec<u8>)>,
+    pub fetched: bool,
+    pub loading: bool,
+}
+
 pub struct SettingsUiState {
     pub tab: SettingsTab,
     pub back_stack: Vec<SettingsTab>,
@@ -313,6 +331,8 @@ pub struct SettingsUiState {
     pub flash_anchor: Option<(&'static str, Instant)>,
     pub dialog_open: Arc<AtomicBool>,
     pub pending_dialog_results: Arc<Mutex<Vec<PendingDialogResult>>>,
+    pub contributors: Arc<Mutex<ContributorsState>>,
+    pub gpu_contrib_avatars: HashMap<String, ImageId>,
 }
 
 impl Default for SettingsUiState {
@@ -352,6 +372,8 @@ impl Default for SettingsUiState {
             flash_anchor: None,
             dialog_open: Arc::new(AtomicBool::new(false)),
             pending_dialog_results: Arc::new(Mutex::new(Vec::new())),
+            contributors: Arc::new(Mutex::new(ContributorsState::default())),
+            gpu_contrib_avatars: HashMap::new(),
         }
     }
 }
@@ -381,6 +403,8 @@ impl SettingsUiState {
             anchor,
             feedback: HotkeyFeedback::Idle,
             opened_at: Instant::now(),
+            last_mod_tap: None,
+            held_vks: HashSet::new(),
         });
         crate::platform::os::set_hotkey_recording(true);
     }
@@ -465,6 +489,8 @@ pub fn handle_settings_keyboard(
     ctx: &mut Context,
     ui_state: &mut SettingsUiState,
     settings: &mut AtlasSettings,
+    apps: &[AppEntry],
+    commands: &[BuiltinCommand],
     caret_anchor: &mut f64,
 ) -> SettingsAction {
     let mods = ctx.input.modifiers;
@@ -503,46 +529,311 @@ pub fn handle_settings_keyboard(
             };
         }
 
+        // 0. Drain raw low-level Win32 WH_KEYBOARD_LL events (captures Copilot, LWin/RWin, CapsLock,
+        //    F1-F24, Numpad, and system shortcuts cleanly before Windows/other apps intercept them!)
+        let raw_events = crate::platform::os::drain_recorded_keys();
+        if !raw_events.is_empty() {
+            for ev in raw_events {
+                if !ev.down {
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.held_vks.remove(&ev.vk);
+                    }
+                    continue;
+                }
+                let already_held = ui_state
+                    .hotkey_recorder
+                    .as_ref()
+                    .is_some_and(|r| r.held_vks.contains(&ev.vk));
+                if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.held_vks.insert(ev.vk);
+                }
+                if already_held {
+                    continue;
+                }
+                let held = ui_state
+                    .hotkey_recorder
+                    .as_ref()
+                    .map(|r| r.held_vks.clone())
+                    .unwrap_or_default();
+                let lctrl = held.contains(&0xA2);
+                let rctrl = held.contains(&0xA3);
+                let lalt = held.contains(&0xA4);
+                let ralt = held.contains(&0xA5);
+                let lshift = held.contains(&0xA0);
+                let rshift = held.contains(&0xA1);
+                let lwin = held.contains(&0x5B);
+                let rwin = held.contains(&0x5C);
+
+                // Side-specific modifier press (dual-side combos or double-tap)
+                if let Some(mk) = vk_to_modifier_key(ev.vk) {
+                    let dual_spec: Option<&'static str> = match mk {
+                        ModifierKey::LSuper if rwin => Some("LWin+RWin"),
+                        ModifierKey::RSuper if lwin => Some("LWin+RWin"),
+                        ModifierKey::LCtrl if rctrl => Some("LCtrl+RCtrl"),
+                        ModifierKey::RCtrl if lctrl => Some("LCtrl+RCtrl"),
+                        ModifierKey::LAlt if ralt => Some("LAlt+RAlt"),
+                        ModifierKey::RAlt if lalt => Some("LAlt+RAlt"),
+                        ModifierKey::LShift if rshift => Some("LShift+RShift"),
+                        ModifierKey::RShift if lshift => Some("LShift+RShift"),
+                        _ => None,
+                    };
+                    let prev_tap = ui_state
+                        .hotkey_recorder
+                        .as_ref()
+                        .and_then(|r| r.last_mod_tap);
+                    let double_tap_spec: Option<&'static str> = if dual_spec.is_none()
+                        && let Some((prev_mk, prev_t)) = prev_tap
+                        && prev_mk == mk
+                        && prev_t.elapsed().as_millis() <= 400
+                    {
+                        match mk {
+                            ModifierKey::LCtrl | ModifierKey::RCtrl => Some("Ctrl+Ctrl"),
+                            ModifierKey::LAlt | ModifierKey::RAlt => Some("Alt+Alt"),
+                            ModifierKey::LShift | ModifierKey::RShift => Some("Shift+Shift"),
+                            ModifierKey::LSuper | ModifierKey::RSuper => Some("Win+Win"),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(spec) = dual_spec.or(double_tap_spec) {
+                        if let Some(r) = &mut ui_state.hotkey_recorder {
+                            r.last_mod_tap = None;
+                        }
+                        return commit_recorded_hotkey(
+                            ui_state,
+                            settings,
+                            apps,
+                            commands,
+                            &rec.target_key,
+                            spec.to_string(),
+                        );
+                    } else if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.last_mod_tap = Some((mk, Instant::now()));
+                    }
+                    continue;
+                }
+
+                // Main key via raw VK
+                if let Some((kl, single_ok)) = vk_to_key_label(ev.vk, ev.is_extended) {
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.last_mod_tap = None;
+                    }
+                    let has_ctrl = lctrl || rctrl;
+                    let has_alt = lalt || ralt;
+                    let has_shift = lshift || rshift;
+                    let has_win = lwin || rwin;
+                    let has_non_shift_mod = has_ctrl || has_alt || has_win;
+                    if !single_ok && !has_non_shift_mod {
+                        if let Some(r) = &mut ui_state.hotkey_recorder {
+                            r.feedback = HotkeyFeedback::Conflict {
+                                attempted: kl,
+                                message: "Modifier key required (Ctrl / Alt / Win)".into(),
+                            };
+                        }
+                        return SettingsAction::None;
+                    }
+                    // Copilot hardware key sends LWin + LShift + F23 (0x86)
+                    let spec = if ev.vk == 0x86 && has_win && has_shift && !has_ctrl && !has_alt {
+                        "Copilot".to_string()
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        if has_ctrl {
+                            parts.push("Ctrl".into());
+                        }
+                        if has_alt {
+                            parts.push("Alt".into());
+                        }
+                        if has_shift {
+                            parts.push("Shift".into());
+                        }
+                        if has_win {
+                            if lwin && !rwin {
+                                parts.push("LWin".into());
+                            } else if rwin && !lwin {
+                                parts.push("RWin".into());
+                            } else {
+                                parts.push("Win".into());
+                            }
+                        }
+                        parts.push(kl);
+                        parts.join("+")
+                    };
+                    return commit_recorded_hotkey(
+                        ui_state,
+                        settings,
+                        apps,
+                        commands,
+                        &rec.target_key,
+                        spec,
+                    );
+                }
+            }
+            ctx.input.keys.clear();
+            ctx.input.text.clear();
+            return SettingsAction::None;
+        }
+
         let keys_copy = ctx.input.keys.clone();
         for (k, km) in keys_copy {
-            let key_label = match k {
-                Key::Space => Some("Space".to_string()),
-                Key::Tab => Some("Tab".to_string()),
-                Key::Char(c) if c.is_ascii_alphanumeric() => {
-                    Some(c.to_ascii_uppercase().to_string())
+            // 1. Side-specific modifier press: detect dual-side combos (e.g. LWin+RWin, LCtrl+RCtrl)
+            //    or double-tap modifiers (e.g. Ctrl+Ctrl, Alt+Alt, Shift+Shift, Win+Win)
+            if let Key::Modifier(mk) = k {
+                let _ = ctx.input.take_key(k);
+                ctx.input.text.clear();
+                let dual_spec: Option<&'static str> = match mk {
+                    ModifierKey::LSuper if km.right_super => Some("LWin+RWin"),
+                    ModifierKey::RSuper if km.left_super => Some("LWin+RWin"),
+                    ModifierKey::LCtrl if km.right_ctrl => Some("LCtrl+RCtrl"),
+                    ModifierKey::RCtrl if km.left_ctrl => Some("LCtrl+RCtrl"),
+                    ModifierKey::LAlt if km.right_alt => Some("LAlt+RAlt"),
+                    ModifierKey::RAlt if km.left_alt => Some("LAlt+RAlt"),
+                    ModifierKey::LShift if km.right_shift => Some("LShift+RShift"),
+                    ModifierKey::RShift if km.left_shift => Some("LShift+RShift"),
+                    _ => None,
+                };
+                let double_tap_spec: Option<&'static str> = if dual_spec.is_none()
+                    && let Some((prev_mk, prev_t)) = rec.last_mod_tap
+                    && prev_mk == mk
+                    && prev_t.elapsed().as_millis() <= 400
+                {
+                    match mk {
+                        ModifierKey::LCtrl | ModifierKey::RCtrl => Some("Ctrl+Ctrl"),
+                        ModifierKey::LAlt | ModifierKey::RAlt => Some("Alt+Alt"),
+                        ModifierKey::LShift | ModifierKey::RShift => Some("Shift+Shift"),
+                        ModifierKey::LSuper | ModifierKey::RSuper => Some("Win+Win"),
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(spec) = dual_spec.or(double_tap_spec) {
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.last_mod_tap = None;
+                    }
+                    let spec = spec.to_string();
+                    if let Some(owner) =
+                        settings.find_hotkey_conflict_resolved(&spec, Some(&rec.target_key), |key| {
+                            resolve_hotkey_owner_label(key, apps, commands)
+                        })
+                    {
+                        if let Some(r) = &mut ui_state.hotkey_recorder {
+                            r.feedback = HotkeyFeedback::Conflict {
+                                attempted: spec,
+                                message: format!("Already used by {owner}"),
+                            };
+                        }
+                        return SettingsAction::None;
+                    }
+                    if rec.target_key == "__launcher__" {
+                        settings.hotkey = spec.clone();
+                    } else {
+                        settings.set_hotkey(&rec.target_key, &spec);
+                    }
+                    if let Some(r) = &mut ui_state.hotkey_recorder {
+                        r.feedback = HotkeyFeedback::Success(spec);
+                    }
+                    return SettingsAction::Changed {
+                        chrome_changed: false,
+                        hotkey_changed: true,
+                        launch_login_changed: false,
+                        clipboard_changed: false,
+                        indexer_changed: false,
+                        apps_changed: false,
+                    };
+                } else if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.last_mod_tap = Some((mk, Instant::now()));
                 }
-                _ => None,
+                continue;
+            }
+
+            // 2. Main keys: letters, digits, punctuation, F1-F24, Copilot, CapsLock, Numpad, Navigation
+            let (key_label, single_key_ok) = match k {
+                Key::Space => (Some("Space".to_string()), false),
+                Key::Tab => (Some("Tab".to_string()), false),
+                Key::Delete => (Some("Delete".to_string()), false),
+                Key::Home => (Some("Home".to_string()), false),
+                Key::End => (Some("End".to_string()), false),
+                Key::PageUp => (Some("PageUp".to_string()), false),
+                Key::PageDown => (Some("PageDown".to_string()), false),
+                Key::Left => (Some("Left".to_string()), false),
+                Key::Right => (Some("Right".to_string()), false),
+                Key::Up => (Some("Up".to_string()), false),
+                Key::Down => (Some("Down".to_string()), false),
+                Key::CapsLock => (Some("CapsLock".to_string()), true),
+                Key::Insert => (Some("Insert".to_string()), true),
+                Key::PrintScreen => (Some("PrintScreen".to_string()), true),
+                Key::Pause => (Some("Pause".to_string()), true),
+                Key::ScrollLock => (Some("ScrollLock".to_string()), true),
+                Key::Fn(n) if (1..=24).contains(&n) => (Some(format!("F{n}")), true),
+                Key::Numpad(c) => (Some(format!("Num{c}")), true),
+                Key::NumpadEnter => (Some("NumEnter".to_string()), true),
+                Key::Char(c)
+                    if c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/' | '`'
+                        ) =>
+                {
+                    (Some(c.to_ascii_uppercase().to_string()), false)
+                }
+                _ => (None, false),
             };
             if let Some(kl) = key_label {
                 let _ = ctx.input.take_key(k);
                 ctx.input.text.clear();
-                if !(km.alt || km.ctrl || km.command) {
+                if let Some(r) = &mut ui_state.hotkey_recorder {
+                    r.last_mod_tap = None;
+                }
+                let has_mod = km.alt || km.ctrl || km.command || km.super_key || km.shift;
+                let has_non_shift_mod = km.alt || km.ctrl || km.command || km.super_key;
+                if !single_key_ok && !has_non_shift_mod {
                     if let Some(r) = &mut ui_state.hotkey_recorder {
                         r.feedback = HotkeyFeedback::Conflict {
                             attempted: kl,
-                            owner: "Modifier key required (Ctrl / Alt)".into(),
+                            message: "Modifier key required (Ctrl / Alt / Win)".into(),
                         };
                     }
                     return SettingsAction::None;
                 }
-                let mut parts = Vec::new();
-                if km.ctrl || km.command {
-                    parts.push("Ctrl");
-                }
-                if km.alt {
-                    parts.push("Alt");
-                }
-                if km.shift {
-                    parts.push("Shift");
-                }
-                parts.push(&kl);
-                let spec = parts.join("+");
 
-                if let Some(owner) = settings.find_hotkey_conflict(&spec, Some(&rec.target_key)) {
+                // Windows 11 Copilot hardware key emits LWin + Shift + F23
+                let spec = if k == Key::Fn(23) && km.super_key && km.shift && !km.ctrl && !km.alt {
+                    "Copilot".to_string()
+                } else {
+                    let mut parts: Vec<String> = Vec::new();
+                    if km.ctrl || km.command {
+                        parts.push("Ctrl".into());
+                    }
+                    if km.alt {
+                        parts.push("Alt".into());
+                    }
+                    if km.shift {
+                        parts.push("Shift".into());
+                    }
+                    if km.super_key {
+                        if km.left_super && !km.right_super {
+                            parts.push("LWin".into());
+                        } else if km.right_super && !km.left_super {
+                            parts.push("RWin".into());
+                        } else {
+                            parts.push("Win".into());
+                        }
+                    }
+                    if has_mod || single_key_ok {
+                        parts.push(kl);
+                    }
+                    parts.join("+")
+                };
+
+                if let Some(owner) =
+                    settings.find_hotkey_conflict_resolved(&spec, Some(&rec.target_key), |key| {
+                        resolve_hotkey_owner_label(key, apps, commands)
+                    })
+                {
                     if let Some(r) = &mut ui_state.hotkey_recorder {
                         r.feedback = HotkeyFeedback::Conflict {
                             attempted: spec,
-                            owner,
+                            message: format!("Already used by {owner}"),
                         };
                     }
                     return SettingsAction::None;
@@ -1134,12 +1425,13 @@ pub fn draw_settings_window(
         }
     }
 
-    // ==================== 2. RIGHT UNIFIED TOOLBAR (52 pt + Extension Master Toggle!) ====================
+    // ==================== 2. RIGHT UNIFIED TOOLBAR (52 pt + Minimize/Close + Extension Master Toggle!) ====================
     let mut action = SettingsAction::None;
     let nav_pill_r = rect(SIDEBAR_WIDTH + 18.0, 12.0, 62.0, 28.0);
     let back_r = rect(nav_pill_r.min.x, nav_pill_r.min.y, 31.0, 28.0);
     let fwd_r = rect(nav_pill_r.min.x + 31.0, nav_pill_r.min.y, 31.0, 28.0);
     let close_r = rect(screen.max.x - 42.0, 12.0, 28.0, 28.0);
+    let min_r = rect(close_r.min.x - 34.0, 12.0, 28.0, 28.0);
 
     let can_back = !ui_state.back_stack.is_empty();
     let can_fwd = !ui_state.forward_stack.is_empty();
@@ -1147,9 +1439,20 @@ pub fn draw_settings_window(
         ctx.interact(Id::new("set_nav_back"), back_r, toolbar_rect, bar_layer, Sense::Click);
     let fwd_resp =
         ctx.interact(Id::new("set_nav_fwd"), fwd_r, toolbar_rect, bar_layer, Sense::Click);
+    let min_resp =
+        ctx.interact(Id::new("set_min_btn"), min_r, toolbar_rect, bar_layer, Sense::Click);
     let close_resp =
         ctx.interact(Id::new("set_close_btn"), close_r, toolbar_rect, bar_layer, Sense::Click);
-    if ((back_resp.hovered && can_back) || (fwd_resp.hovered && can_fwd) || close_resp.hovered)
+    let drag_r = rect(nav_pill_r.max.x + 8.0, 0.0, (min_r.min.x - nav_pill_r.max.x - 104.0).max(40.0), TOOLBAR_HEIGHT);
+    let drag_resp =
+        ctx.interact(Id::new("set_tb_drag"), drag_r, toolbar_rect, bar_layer, Sense::Click);
+    if drag_resp.pressed && interactive {
+        ctx.drag_window();
+    }
+    if ((back_resp.hovered && can_back)
+        || (fwd_resp.hovered && can_fwd)
+        || min_resp.hovered
+        || close_resp.hovered)
         && interactive
     {
         ctx.cursor = Cursor::Pointer;
@@ -1159,6 +1462,9 @@ pub fn draw_settings_window(
     }
     if fwd_resp.clicked && can_fwd && interactive {
         ui_state.go_forward();
+    }
+    if min_resp.clicked && interactive {
+        ctx.minimize_window();
     }
     if close_resp.clicked && interactive {
         ui_state.close_hotkey_recorder();
@@ -1201,6 +1507,15 @@ pub fn draw_settings_window(
             &title_l,
             tokens.text_primary(),
         );
+        if min_resp.hovered && interactive {
+            p.fill(min_r, Corner::Radius(7.0), tokens.row_hover());
+        }
+        p.line(
+            vec2(min_r.center().x - 5.5, min_r.center().y + 1.0),
+            vec2(min_r.center().x + 5.5, min_r.center().y + 1.0),
+            1.6,
+            tokens.text_secondary(),
+        );
         if close_resp.hovered && interactive {
             p.fill(close_r, Corner::Radius(7.0), tokens.row_hover());
         }
@@ -1226,7 +1541,7 @@ pub fn draw_settings_window(
         _ => None,
     };
     if let Some((tid, flag, is_clip)) = master_toggle_target {
-        let tb_row = rect(close_r.min.x - 86.0, 0.0, 74.0, TOOLBAR_HEIGHT);
+        let tb_row = rect(min_r.min.x - 84.0, 0.0, 74.0, TOOLBAR_HEIGHT);
         if draw_glass_toggle(ctx, bar_layer, toolbar_rect, tb_row, tid, flag, interactive) {
             action = SettingsAction::Changed {
                 chrome_changed: false,
@@ -2680,11 +2995,11 @@ pub fn draw_settings_window(
                 "Map Everything Find Anything",
                 &TextStyle::new(13.0).weight(Weight::Medium),
             );
-            let ver_s = format!("Version {} (Windows 11)", env!("CARGO_PKG_VERSION"));
+            let ver_s = format!("Version {} (Windows & Linux)", env!("CARGO_PKG_VERSION"));
             let ver_l = ctx.text.layout(&ver_s, &TextStyle::new(12.0).weight(Weight::Medium));
             let ver_r = Rect::from_center_size(vec2(cx, hero_card.min.y + 162.0), vec2(ver_l.size.x + 22.0, 24.0));
             let tag_l = ctx.text.layout(
-                "Native Windows 11 command palette built in 100% Rust with Liquid Glass.",
+                "Native Windows & Linux command palette built in 100% Rust with Liquid Glass.",
                 &TextStyle::new(12.5).weight(Weight::Medium),
             );
             let brand_icon_key = if tokens.dark { "brand:icon_dark" } else { "brand:icon_light" };
@@ -2714,6 +3029,122 @@ pub fn draw_settings_window(
                 p.text(vec2(cx - tag_l.size.x * 0.5, hero_card.min.y + 186.0), &tag_l, tokens.text_tertiary());
             }
             y = hero_card.max.y + 18.0;
+
+            // Trigger live GitHub contributors & latest profile avatar fetch once per session
+            ensure_contributors_loaded(&ui_state.contributors, data_dir, waker_slot);
+
+            // Upload newly fetched circular avatar bitmaps to GPU
+            let (contrib_list, contrib_loading) = {
+                let st = ui_state.contributors.lock().unwrap_or_else(|e| e.into_inner());
+                for (login, (w, h, rgba)) in &st.avatar_pixels {
+                    if !ui_state.gpu_contrib_avatars.contains_key(login) {
+                        let id = ctx.add_image(*w, *h, rgba.clone());
+                        ui_state.gpu_contrib_avatars.insert(login.clone(), id);
+                    }
+                }
+                (st.entries.clone(), st.loading)
+            };
+
+            let contrib_header = if contrib_list.is_empty() && contrib_loading {
+                "Contributors (Loading…)"
+            } else {
+                "Contributors"
+            };
+            y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, contrib_header, tokens);
+            if contrib_list.is_empty() {
+                let empty_card = rect(content_x, y, content_w, ROW_H);
+                draw_card_bg(ctx, detail_layer, body_rect, empty_card, tokens);
+                let msg = if contrib_loading {
+                    "Fetching live contributors from GitHub…"
+                } else {
+                    "Unable to load contributors right now"
+                };
+                let ml = ctx.text.layout(msg, &TextStyle::new(12.5).weight(Weight::Medium));
+                ctx.painter(detail_layer, body_rect).text(
+                    vec2(empty_card.min.x + 16.0, empty_card.center().y - ml.size.y * 0.5),
+                    &ml,
+                    tokens.text_tertiary(),
+                );
+                y = empty_card.max.y + 18.0;
+            } else {
+                let c_card = rect(content_x, y, content_w, contrib_list.len() as f32 * ROW_H);
+                draw_card_bg(ctx, detail_layer, body_rect, c_card, tokens);
+                for (i, contrib) in contrib_list.iter().enumerate() {
+                    let rr = rect(content_x, y, content_w, ROW_H);
+                    if i > 0 {
+                        draw_card_sep(ctx, detail_layer, body_rect, content_x, y, content_w, tokens);
+                    }
+                    let resp = ctx.interact(
+                        Id::new(("about_contrib", i)),
+                        rr,
+                        body_rect,
+                        detail_layer,
+                        Sense::Click,
+                    );
+                    if resp.hovered && interactive {
+                        ctx.cursor = Cursor::Pointer;
+                    }
+                    if resp.clicked && interactive {
+                        crate::platform::os::open_path_or_app(&contrib.html_url);
+                    }
+                    let rank_s = format!("#{}", i + 1);
+                    let rank_l = ctx.text.layout(&rank_s, &TextStyle::new(11.0).weight(Weight::Semibold));
+                    let handle_s = format!("@{}", contrib.login);
+                    let nl = ctx.text.layout(&handle_s, &TextStyle::new(13.0).weight(Weight::Semibold));
+                    let commits_s = if contrib.contributions == 1 {
+                        "1 commit".to_string()
+                    } else {
+                        format!("{} commits", format_num(contrib.contributions as usize))
+                    };
+                    let cl = ctx.text.layout(&commits_s, &TextStyle::new(12.0).weight(Weight::Medium));
+                    let init = contrib.login.chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
+                    let il = ctx.text.layout(&init, &TextStyle::new(11.0).weight(Weight::Semibold));
+                    let avatar_id = ui_state.gpu_contrib_avatars.get(&contrib.login).copied();
+
+                    let mut p = ctx.painter(detail_layer, body_rect);
+                    if resp.hovered && interactive {
+                        p.fill(rr, Corner::Radius(8.0), tokens.row_hover());
+                    }
+                    p.text(
+                        vec2(rr.min.x + 14.0, rr.center().y - rank_l.size.y * 0.5),
+                        &rank_l,
+                        tokens.text_tertiary(),
+                    );
+                    let av_r = Rect::from_center_size(vec2(rr.min.x + 48.0, rr.center().y), vec2(24.0, 24.0));
+                    if let Some(img_id) = avatar_id {
+                        p.image(
+                            av_r,
+                            Corner::Capsule,
+                            img_id,
+                            Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                            Color::WHITE,
+                        );
+                        p.stroke(av_r, Corner::Capsule, 0.8, tokens.border());
+                    } else {
+                        p.fill(av_r, Corner::Capsule, tokens.control_surface());
+                        p.stroke(av_r, Corner::Capsule, 0.8, tokens.border());
+                        p.text_centered(av_r, &il, tokens.text_primary(), 1.0);
+                    }
+                    p.text(
+                        vec2(av_r.max.x + 10.0, rr.center().y - nl.size.y * 0.5),
+                        &nl,
+                        tokens.text_primary(),
+                    );
+                    p.text(
+                        vec2(rr.max.x - 32.0 - cl.size.x, rr.center().y - cl.size.y * 0.5),
+                        &cl,
+                        tokens.text_secondary(),
+                    );
+                    p.icon(
+                        vec2(rr.max.x - 18.0, rr.center().y),
+                        12.0,
+                        Icon::ChevronRight,
+                        if resp.hovered { tokens.text_secondary() } else { tokens.text_tertiary() },
+                    );
+                    y += ROW_H;
+                }
+                y = c_card.max.y + 18.0;
+            }
 
             y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Links", tokens);
             let links = [
@@ -2788,9 +3219,9 @@ pub fn draw_settings_window(
     } else {
         ui_state.detail_scroll = ui_state.detail_scroll_target;
     }
-    if max_scroll > 1.0 {
+    if max_scroll > 1.0 && body_rect.height() > 40.0 {
         let track_top = body_rect.min.y + 8.0;
-        let track_h = (body_rect.height() - 16.0).max(24.0);
+        let track_h = (body_rect.height() - 16.0).max(28.0);
         let thumb_h = (track_h * (body_rect.height() / total_content_h)).clamp(28.0, track_h);
         let frac = (ui_state.detail_scroll / max_scroll).clamp(0.0, 1.0);
         let thumb_y = track_top + (track_h - thumb_h) * frac;
@@ -3000,7 +3431,7 @@ pub fn draw_settings_window(
     // Uses Raycast's top-down emerald green gradient on success & crimson red gradient on conflict.
     if let Some(rec) = ui_state.hotkey_recorder.clone() {
         let pop_layer = ctx.layer(Id::new("settings_hk_pop"), Order::Popup);
-        let pop_w = 292.0;
+        let pop_w = (304.0_f32).min((screen.width() - SIDEBAR_WIDTH - 24.0).max(240.0));
         let pop_h = 136.0;
         let gap = 8.0;
         let mut pop_x = rec.anchor.center().x - pop_w * 0.5;
@@ -3024,14 +3455,45 @@ pub fn draw_settings_window(
             };
             let mods = ctx.input.modifiers;
             let mut held_parts: Vec<&'static str> = Vec::new();
-            if mods.ctrl || mods.command {
+            let hl_ctrl = mods.left_ctrl || rec.held_vks.contains(&0xA2);
+            let hr_ctrl = mods.right_ctrl || rec.held_vks.contains(&0xA3);
+            let hl_alt = mods.left_alt || rec.held_vks.contains(&0xA4);
+            let hr_alt = mods.right_alt || rec.held_vks.contains(&0xA5);
+            let hl_shift = mods.left_shift || rec.held_vks.contains(&0xA0);
+            let hr_shift = mods.right_shift || rec.held_vks.contains(&0xA1);
+            let hl_win = mods.left_super || rec.held_vks.contains(&0x5B);
+            let hr_win = mods.right_super || rec.held_vks.contains(&0x5C);
+            if hl_ctrl {
+                held_parts.push(if hr_ctrl { "LCtrl" } else { "Ctrl" });
+            }
+            if hr_ctrl {
+                held_parts.push(if hl_ctrl { "RCtrl" } else { "Ctrl" });
+            } else if !hl_ctrl && (mods.ctrl || mods.command) {
                 held_parts.push("Ctrl");
             }
-            if mods.alt {
+            if hl_alt {
+                held_parts.push(if hr_alt { "LAlt" } else { "Alt" });
+            }
+            if hr_alt {
+                held_parts.push(if hl_alt { "RAlt" } else { "Alt" });
+            } else if !hl_alt && mods.alt {
                 held_parts.push("Alt");
             }
-            if mods.shift {
+            if hl_shift {
+                held_parts.push(if hr_shift { "LShift" } else { "Shift" });
+            }
+            if hr_shift {
+                held_parts.push(if hl_shift { "RShift" } else { "Shift" });
+            } else if !hl_shift && mods.shift {
                 held_parts.push("Shift");
+            }
+            if hl_win {
+                held_parts.push("LWin");
+            }
+            if hr_win {
+                held_parts.push("RWin");
+            } else if !hl_win && mods.super_key {
+                held_parts.push("Win");
             }
 
             let footer_h = 32.0;
@@ -3076,8 +3538,8 @@ pub fn draw_settings_window(
                         caps = split_hotkey_parts(spec);
                         sub_text = Some("or press keys to edit further".into());
                     }
-                    HotkeyFeedback::Conflict { attempted, owner } => {
-                        top_text = Some((format!("Already used by {owner}"), Color::hex(0xF87171)));
+                    HotkeyFeedback::Conflict { attempted, message } => {
+                        top_text = Some((message.clone(), Color::hex(0xF87171)));
                         caps = split_hotkey_parts(attempted);
                         sub_text = Some("Discard or record a new hotkey".into());
                     }
@@ -3102,23 +3564,48 @@ pub fn draw_settings_window(
                 }
             }
 
+            let max_pop_text_w = (pop_w - 24.0).max(120.0);
+            let top_style = TextStyle::new(11.5).weight(Weight::Medium);
+            let sub_style = TextStyle::new(11.0).weight(Weight::Medium);
             let top_l = top_text
                 .as_ref()
-                .map(|(t, col)| (ctx.text.layout(t, &TextStyle::new(11.5).weight(Weight::Medium)), *col));
+                .map(|(t, col)| (layout_fitted_text(ctx, t, &top_style, max_pop_text_w), *col));
             let sub_l = sub_text
                 .as_ref()
-                .map(|s| ctx.text.layout(s, &TextStyle::new(11.0).weight(Weight::Medium)));
+                .map(|s| layout_fitted_text(ctx, s, &sub_style, max_pop_text_w));
             let cap_style = TextStyle::new(12.0).weight(Weight::Semibold);
-            let cap_layouts: Vec<_> = caps.iter().map(|c| ctx.text.layout(c, &cap_style)).collect();
-            let tgt_l = ctx.text.layout(
-                &truncate_str(&rec.target_label, 18),
-                &TextStyle::new(11.0).weight(Weight::Medium),
-            );
+            let sub_cap_style = TextStyle::new(8.5).weight(Weight::Bold);
+            let cap_items: Vec<_> = caps
+                .iter()
+                .map(|c| {
+                    let (side, label, is_win) = parse_keycap_visual(c);
+                    let side_l = side.map(|s| ctx.text.layout(s, &sub_cap_style));
+                    let main_l = if is_win {
+                        None
+                    } else {
+                        Some(ctx.text.layout(label, &cap_style))
+                    };
+                    (side_l, main_l, is_win)
+                })
+                .collect();
             let close_l = ctx.text.layout("Close", &TextStyle::new(10.5).weight(Weight::Medium));
             let esc_l = ctx.text.layout("Esc", &TextStyle::new(10.0).weight(Weight::Medium));
             let or_l = ctx.text.layout("or", &TextStyle::new(10.0).weight(Weight::Regular));
             let ent_l = ctx.text.layout("↵", &TextStyle::new(10.5).weight(Weight::Medium));
             let show_enter = !matches!(rec.feedback, HotkeyFeedback::Conflict { .. });
+            let right_hints_w = 10.0
+                + if show_enter { 18.0 + 4.0 + or_l.size.x + 4.0 } else { 0.0 }
+                + (esc_l.size.x + 8.0).max(24.0)
+                + 5.0
+                + close_l.size.x
+                + 10.0;
+            let max_tgt_w = (pop_w - 32.0 - right_hints_w).max(40.0);
+            let tgt_l = layout_fitted_text(
+                ctx,
+                &rec.target_label,
+                &TextStyle::new(11.0).weight(Weight::Medium),
+                max_tgt_w,
+            );
 
             let mut p = ctx.painter(pop_layer, screen);
             p.shadow(card_r.translate(vec2(0.0, 5.0)), Corner::Radius(12.0), 18.0, Color::black(0.36));
@@ -3133,21 +3620,61 @@ pub fn draw_settings_window(
             if let Some((tl, col)) = &top_l {
                 p.text(vec2(body_r.center().x - tl.size.x * 0.5, body_r.min.y + 16.0), tl, *col);
             }
-            if !cap_layouts.is_empty() {
-                let total_w: f32 = cap_layouts
+            if !cap_items.is_empty() {
+                let cap_widths: Vec<f32> = cap_items
                     .iter()
-                    .map(|l| (l.size.x + 14.0).max(26.0))
-                    .sum::<f32>()
-                    + (cap_layouts.len().saturating_sub(1)) as f32 * 6.0;
+                    .map(|(side_l, main_l, is_win)| {
+                        let sw = side_l.as_ref().map(|l| l.size.x + 3.0).unwrap_or(0.0);
+                        let mw = if *is_win {
+                            11.0
+                        } else {
+                            main_l.as_ref().map(|l| l.size.x).unwrap_or(10.0)
+                        };
+                        (sw + mw + 14.0).max(26.0)
+                    })
+                    .collect();
+                let total_w: f32 = cap_widths.iter().sum::<f32>()
+                    + (cap_widths.len().saturating_sub(1)) as f32 * 6.0;
                 let mut kx = body_r.center().x - total_w * 0.5;
                 let cap_h = 24.0;
-                for l in &cap_layouts {
-                    let cw = (l.size.x + 14.0).max(26.0);
-                    let kr = rect(kx, cy - cap_h * 0.5, cw, cap_h);
+                for ((side_l, main_l, is_win), cw) in cap_items.iter().zip(cap_widths.iter()) {
+                    let kr = rect(kx, cy - cap_h * 0.5, *cw, cap_h);
                     p.fill(kr, Corner::Radius(5.5), tokens.control_surface());
                     p.stroke(kr, Corner::Radius(5.5), 0.9, tokens.border());
-                    p.text_centered(kr, l, tokens.text_primary(), 1.0);
-                    kx += cw + 6.0;
+                    let sw = side_l.as_ref().map(|l| l.size.x + 3.0).unwrap_or(0.0);
+                    let mw = if *is_win {
+                        10.5
+                    } else {
+                        main_l.as_ref().map(|l| l.size.x).unwrap_or(0.0)
+                    };
+                    let mut ix = kr.center().x - (sw + mw) * 0.5;
+                    if let Some(sl) = side_l {
+                        p.text(
+                            vec2(ix, kr.max.y - sl.size.y - 3.5),
+                            sl,
+                            tokens.text_tertiary(),
+                        );
+                        ix += sl.size.x + 3.0;
+                    }
+                    if *is_win {
+                        // Crisp 4-pane Windows logo glyph
+                        let sq = 4.4;
+                        let g = 1.4;
+                        let wx = ix;
+                        let wy = kr.center().y - (sq + g * 0.5);
+                        let col = tokens.text_primary();
+                        p.fill(rect(wx, wy, sq, sq), Corner::Radius(0.8), col);
+                        p.fill(rect(wx + sq + g, wy, sq, sq), Corner::Radius(0.8), col);
+                        p.fill(rect(wx, wy + sq + g, sq, sq), Corner::Radius(0.8), col);
+                        p.fill(rect(wx + sq + g, wy + sq + g, sq, sq), Corner::Radius(0.8), col);
+                    } else if let Some(ml) = main_l {
+                        p.text(
+                            vec2(ix, kr.center().y - ml.size.y * 0.5),
+                            ml,
+                            tokens.text_primary(),
+                        );
+                    }
+                    kx += *cw + 6.0;
                 }
             }
             if let Some(sl) = &sub_l {
@@ -3971,6 +4498,284 @@ fn seq_timeout_label(secs: Option<u64>) -> &'static str {
         Some(_) => "5 Minutes",
         None => "Never",
     }
+}
+
+fn ensure_contributors_loaded(
+    state: &Arc<Mutex<ContributorsState>>,
+    data_dir: &Path,
+    waker_slot: &Arc<Mutex<Option<Waker>>>,
+) {
+    let should_spawn = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.fetched || st.loading {
+            false
+        } else {
+            st.loading = true;
+            // Seed from disk cache immediately so the UI isn't blank while refreshing live data
+            let cache_path = data_dir.join("contributors_cache.json");
+            if let Ok(raw) = std::fs::read_to_string(&cache_path)
+                && let Ok(mut cached) = serde_json::from_str::<Vec<ContributorInfo>>(&raw)
+            {
+                cached.sort_by(|a, b| b.contributions.cmp(&a.contributions).then_with(|| a.login.cmp(&b.login)));
+                st.entries = cached;
+            }
+            let av_dir = data_dir.join("avatars");
+            for c in &st.entries.clone() {
+                let p = av_dir.join(format!("{}.png", c.login));
+                if let Ok(bytes) = std::fs::read(&p)
+                    && let Ok(img) = image::load_from_memory(&bytes)
+                {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    st.avatar_pixels.insert(c.login.clone(), (w, h, rgba.into_raw()));
+                }
+            }
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+
+    let st_bg = Arc::clone(state);
+    let dir = data_dir.to_path_buf();
+    let waker_ref = Arc::clone(waker_slot);
+    std::thread::spawn(move || {
+        let url = "https://api.github.com/repos/JyotirmoyDas05/Atlas/contributors?per_page=25";
+        let mut fresh: Option<Vec<ContributorInfo>> = None;
+        if let Some(body) = crate::services::opengraph::fetch_http_json_text(url, 256 * 1024)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+            && let Some(arr) = val.as_array()
+        {
+            let mut list: Vec<ContributorInfo> = arr
+                .iter()
+                .filter_map(|item| {
+                    let login = item.get("login")?.as_str()?.to_string();
+                    let contributions = item.get("contributions")?.as_u64()? as u32;
+                    let avatar_url = item.get("avatar_url")?.as_str()?.to_string();
+                    let html_url = item.get("html_url")?.as_str()?.to_string();
+                    Some(ContributorInfo {
+                        login,
+                        contributions,
+                        avatar_url,
+                        html_url,
+                    })
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.contributions
+                    .cmp(&a.contributions)
+                    .then_with(|| a.login.to_ascii_lowercase().cmp(&b.login.to_ascii_lowercase()))
+            });
+            if !list.is_empty() {
+                if let Ok(json) = serde_json::to_string(&list) {
+                    let _ = std::fs::write(dir.join("contributors_cache.json"), json);
+                }
+                fresh = Some(list);
+            }
+        }
+
+        let entries_to_fetch = {
+            let mut st = st_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = fresh {
+                st.entries = list;
+            }
+            st.fetched = true;
+            st.loading = false;
+            st.entries.clone()
+        };
+        if let Some(w) = waker_ref.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            w.wake();
+        }
+
+        // Fetch latest profile pictures for every contributor and cache as 64×64 PNGs
+        let av_dir = dir.join("avatars");
+        let _ = std::fs::create_dir_all(&av_dir);
+        for c in entries_to_fetch {
+            let sep = if c.avatar_url.contains('?') { '&' } else { '?' };
+            let av_url = format!("{}{sep}s=96", c.avatar_url);
+            if let Some(bytes) = crate::services::opengraph::fetch_http_image_bytes(&av_url, 512 * 1024)
+                && let Ok(img) = image::load_from_memory(&bytes)
+            {
+                let resized = img
+                    .resize_to_fill(64, 64, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8();
+                let (w, h) = resized.dimensions();
+                let _ = resized.save(av_dir.join(format!("{}.png", c.login)));
+                st_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .avatar_pixels
+                    .insert(c.login.clone(), (w, h, resized.into_raw()));
+                if let Some(w) = waker_ref.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    w.wake();
+                }
+            }
+        }
+    });
+}
+
+fn commit_recorded_hotkey(
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    apps: &[AppEntry],
+    commands: &[BuiltinCommand],
+    target_key: &str,
+    spec: String,
+) -> SettingsAction {
+    if let Some(owner) =
+        settings.find_hotkey_conflict_resolved(&spec, Some(target_key), |key| {
+            resolve_hotkey_owner_label(key, apps, commands)
+        })
+    {
+        if let Some(r) = &mut ui_state.hotkey_recorder {
+            r.feedback = HotkeyFeedback::Conflict {
+                attempted: spec,
+                message: format!("Already used by {owner}"),
+            };
+        }
+        return SettingsAction::None;
+    }
+    if target_key == "__launcher__" {
+        settings.hotkey = spec.clone();
+    } else {
+        settings.set_hotkey(target_key, &spec);
+    }
+    if let Some(r) = &mut ui_state.hotkey_recorder {
+        r.feedback = HotkeyFeedback::Success(spec);
+    }
+    SettingsAction::Changed {
+        chrome_changed: false,
+        hotkey_changed: true,
+        launch_login_changed: false,
+        clipboard_changed: false,
+        indexer_changed: false,
+        apps_changed: false,
+    }
+}
+
+fn vk_to_modifier_key(vk: u32) -> Option<ModifierKey> {
+    match vk {
+        0xA2 => Some(ModifierKey::LCtrl),
+        0xA3 => Some(ModifierKey::RCtrl),
+        0xA4 => Some(ModifierKey::LAlt),
+        0xA5 => Some(ModifierKey::RAlt),
+        0xA0 => Some(ModifierKey::LShift),
+        0xA1 => Some(ModifierKey::RShift),
+        0x5B => Some(ModifierKey::LSuper),
+        0x5C => Some(ModifierKey::RSuper),
+        _ => None,
+    }
+}
+
+fn vk_to_key_label(vk: u32, is_extended: bool) -> Option<(String, bool)> {
+    let res = match vk {
+        0x20 => ("Space".into(), false),
+        0x09 => ("Tab".into(), false),
+        0x14 => ("CapsLock".into(), true),
+        0x13 => ("Pause".into(), true),
+        0x21 => ("PageUp".into(), false),
+        0x22 => ("PageDown".into(), false),
+        0x23 => ("End".into(), false),
+        0x24 => ("Home".into(), false),
+        0x25 => ("Left".into(), false),
+        0x26 => ("Up".into(), false),
+        0x27 => ("Right".into(), false),
+        0x28 => ("Down".into(), false),
+        0x2C => ("PrintScreen".into(), true),
+        0x2D => ("Insert".into(), true),
+        0x2E => ("Delete".into(), false),
+        0x91 => ("ScrollLock".into(), true),
+        0x60..=0x69 => (format!("Num{}", vk - 0x60), true),
+        0x6A => ("Num*".into(), true),
+        0x6B => ("Num+".into(), true),
+        0x6D => ("Num-".into(), true),
+        0x6E => ("Num.".into(), true),
+        0x6F => ("Num/".into(), true),
+        0x0D if is_extended => ("NumEnter".into(), true),
+        0x70..=0x87 => (format!("F{}", vk - 0x6F), true),
+        0x30..=0x39 => (char::from_u32(vk)?.to_string(), false),
+        0x41..=0x5A => (char::from_u32(vk)?.to_string(), false),
+        0xBA => (";".into(), false),
+        0xBB => ("=".into(), false),
+        0xBC => (",".into(), false),
+        0xBD => ("-".into(), false),
+        0xBE => (".".into(), false),
+        0xBF => ("/".into(), false),
+        0xC0 => ("`".into(), false),
+        0xDB => ("[".into(), false),
+        0xDC => ("\\".into(), false),
+        0xDD => ("]".into(), false),
+        0xDE => ("'".into(), false),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn resolve_hotkey_owner_label(
+    key: &str,
+    apps: &[AppEntry],
+    commands: &[BuiltinCommand],
+) -> Option<String> {
+    if let Some(app) = apps
+        .iter()
+        .find(|a| a.icon_key == key || format!("app:{}", a.launch_target) == key)
+    {
+        return Some(app.name.clone());
+    }
+    if let Some(cmd) = commands.iter().find(|c| format!("cmd:{:?}", c.id) == key) {
+        return Some(match cmd.id {
+            BuiltinCommandId::AtlasSettings => "Atlas Settings".into(),
+            BuiltinCommandId::WindowsSettings => "System Settings".into(),
+            _ => cmd.title.to_string(),
+        });
+    }
+    None
+}
+
+fn parse_keycap_visual(token: &str) -> (Option<&'static str>, &str, bool) {
+    match token {
+        "LWin" => (Some("L"), "Win", true),
+        "RWin" => (Some("R"), "Win", true),
+        "Win" | "Super" | "Meta" => (None, "Win", true),
+        "LCtrl" => (Some("L"), "Ctrl", false),
+        "RCtrl" => (Some("R"), "Ctrl", false),
+        "LAlt" => (Some("L"), "Alt", false),
+        "RAlt" => (Some("R"), "Alt", false),
+        "LShift" => (Some("L"), "Shift", false),
+        "RShift" => (Some("R"), "Shift", false),
+        other => (None, other, false),
+    }
+}
+
+fn layout_fitted_text(
+    ctx: &mut Context,
+    text: &str,
+    style: &TextStyle,
+    max_width: f32,
+) -> std::rc::Rc<rust_glass::text::TextLayout> {
+    let full = ctx.text.layout(text, style);
+    if full.size.x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = ctx.text.layout("…", style);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let cand = format!("{}…", chars[..mid].iter().collect::<String>().trim_end());
+        let laid = ctx.text.layout(&cand, style);
+        if laid.size.x <= max_width {
+            best = laid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
