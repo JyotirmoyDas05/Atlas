@@ -25,6 +25,10 @@ use crate::services::settings::{
     EmojiPrimaryAction, QuicklinkEntry, SearchSensitivity, SnippetEntry, ThemeStyle,
     export_backup_to_file, import_backup_from_file,
 };
+use crate::services::window_mgmt::{
+    CustomWindowCommand, ScreenRect, WindowAnchor, WindowCommandId, WindowCycling, WindowGap,
+    WindowLayout, WindowLayoutEntry, WindowPreset, WmCommandConfigKind, compute_custom_rect,
+};
 use crate::sync::MutexExt;
 use crate::theme::PaletteTokens;
 
@@ -47,12 +51,13 @@ pub enum SettingsTab {
     Commands,
     Quicklinks,
     Snippets,
+    WindowManagement,
     Backup,
     About,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Applications,
         Self::Calculator,
@@ -62,6 +67,7 @@ impl SettingsTab {
         Self::Commands,
         Self::Quicklinks,
         Self::Snippets,
+        Self::WindowManagement,
         Self::Backup,
         Self::About,
     ];
@@ -77,6 +83,7 @@ impl SettingsTab {
             Self::Commands => "Commands",
             Self::Quicklinks => "Quicklinks",
             Self::Snippets => "Snippets",
+            Self::WindowManagement => "Window Management",
             Self::Backup => "Backup",
             Self::About => "About",
         }
@@ -101,6 +108,7 @@ impl SettingsTab {
             Self::Commands => "set_icon:Commands",
             Self::Quicklinks => "set_icon:Quicklinks",
             Self::Snippets => "set_icon:Snippets",
+            Self::WindowManagement => "set_icon:WindowManagement",
             Self::Backup => "set_icon:Backup",
             Self::About => "set_icon:About",
         }
@@ -117,6 +125,7 @@ impl SettingsTab {
             Self::Commands => Icon::Keyboard,
             Self::Quicklinks => Icon::Link,
             Self::Snippets => Icon::Pencil,
+            Self::WindowManagement => Icon::Window,
             Self::Backup => Icon::Layers,
             Self::About => Icon::Info,
         }
@@ -156,6 +165,17 @@ pub enum SettingsFocus {
     NewSnippetName,
     NewSnippetKeyword,
     NewSnippetContent,
+    WmCmdName,
+    WmCmdWidth,
+    WmCmdHeight,
+    WmCmdOffsetX,
+    WmCmdOffsetY,
+    WmLayoutName,
+    WmLayoutAppSearch,
+    WmLayoutEntryW,
+    WmLayoutEntryH,
+    WmLayoutEntryOx,
+    WmLayoutEntryOy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +189,13 @@ pub enum SettingsDropdown {
     ClipboardPrimaryAction,
     ClipboardSeqTimeout,
     EmojiPrimaryAction,
+    WmWindowGap,
+    WmScreenGap,
+    WmCycling,
+    WmPreset,
+    WmAlmostMaximizePct,
+    WmResizeStepPct,
+    WmMoveStepPct,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +218,7 @@ const SEARCH_CATALOG: &[SearchCatalogEntry] = &[
     SearchCatalogEntry { tab: SettingsTab::FileSearch, title: "File Search", section: "File Search", anchor: "", keywords: "files folders ntfs index hidden ignore scopes stats", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Emoji & Symbols", section: "Emoji & Symbols", anchor: "", keywords: "emoji symbols skin tone columns grid smart search primary action", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::Snippets, title: "Snippets", section: "Snippets", anchor: "", keywords: "snippets templates text expansion keywords", is_pane: true },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Window Management", section: "Window Management", anchor: "", keywords: "window management snap tile halves quarters thirds layout gap cycling magnet rectangle spectacle", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::Backup, title: "Backup", section: "Backup", anchor: "", keywords: "backup export import settings json file reset", is_pane: true },
     SearchCatalogEntry { tab: SettingsTab::About, title: "About", section: "About", anchor: "", keywords: "about version github feedback license contributors credits", is_pane: true },
     // Individual rows
@@ -232,6 +260,12 @@ const SEARCH_CATALOG: &[SearchCatalogEntry] = &[
     SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Primary Action", section: "Emoji & Symbols", anchor: "emoji_primary", keywords: "paste copy emoji active app", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Emoji Skin Tone", section: "Emoji & Symbols", anchor: "emoji_skin", keywords: "skin tone light medium dark fitzpatrick", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::Emoji, title: "Save Smart Search custom keywords", section: "Emoji & Symbols", anchor: "emoji_smart", keywords: "ai smart semantic natural language keywords", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Window Gap", section: "Window Management", anchor: "wm_gap", keywords: "gap spacing between windows padding", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Screen Gap", section: "Window Management", anchor: "wm_screen_gap", keywords: "gap screen edge margin padding", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Cycling", section: "Window Management", anchor: "wm_cycling", keywords: "cycle halves thirds displays", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Presets", section: "Window Management", anchor: "wm_presets", keywords: "magnet rectangle spectacle hotkey preset", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Create Command", section: "Window Management", anchor: "wm_custom", keywords: "custom window command size offset position", is_pane: false },
+    SearchCatalogEntry { tab: SettingsTab::WindowManagement, title: "Create Layout", section: "Window Management", anchor: "wm_custom", keywords: "window layout multi app workspace", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::Backup, title: "Export Backup", section: "Export", anchor: "backup_export", keywords: "export save json archive", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::Backup, title: "Import Backup", section: "Import", anchor: "backup_import", keywords: "import restore load json", is_pane: false },
     SearchCatalogEntry { tab: SettingsTab::Backup, title: "Settings File", section: "Settings File", anchor: "settings_file", keywords: "settings.json explorer open reload factory reset", is_pane: false },
@@ -298,6 +332,94 @@ pub struct ContributorsState {
     pub loading: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct WmCommandDraft {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub width_text: String,
+    pub height_text: String,
+    pub offset_x_text: String,
+    pub offset_y_text: String,
+    pub anchor: WindowAnchor,
+    pub use_preferred_gaps: bool,
+}
+
+impl Default for WmCommandDraft {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            width_text: String::new(),
+            height_text: String::new(),
+            offset_x_text: "0".into(),
+            offset_y_text: "0".into(),
+            anchor: WindowAnchor::Center,
+            use_preferred_gaps: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WmLayoutDraft {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub use_preferred_gaps: bool,
+    pub entries: Vec<WindowLayoutEntry>,
+    pub selected_entry: usize,
+    pub app_picker_open: bool,
+    pub app_search: String,
+    pub width_text: String,
+    pub height_text: String,
+    pub offset_x_text: String,
+    pub offset_y_text: String,
+}
+
+impl Default for WmLayoutDraft {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            use_preferred_gaps: true,
+            entries: Vec::new(),
+            selected_entry: 0,
+            app_picker_open: false,
+            app_search: String::new(),
+            width_text: "50".into(),
+            height_text: "100".into(),
+            offset_x_text: "0".into(),
+            offset_y_text: "0".into(),
+        }
+    }
+}
+
+impl WmLayoutDraft {
+    fn load_selected_fields(&mut self) {
+        if let Some(e) = self.entries.get(self.selected_entry) {
+            self.width_text = e.width_pct.map(|v| format!("{}", v.round() as i32)).unwrap_or_default();
+            self.height_text = e.height_pct.map(|v| format!("{}", v.round() as i32)).unwrap_or_default();
+            self.offset_x_text = e.offset_x.to_string();
+            self.offset_y_text = e.offset_y.to_string();
+        }
+    }
+
+    fn sync_selected_fields(&mut self) {
+        if let Some(e) = self.entries.get_mut(self.selected_entry) {
+            e.width_pct = parse_opt_pct(&self.width_text);
+            e.height_pct = parse_opt_pct(&self.height_text);
+            e.offset_x = self.offset_x_text.trim().parse::<i32>().unwrap_or(0);
+            e.offset_y = self.offset_y_text.trim().parse::<i32>().unwrap_or(0);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum WmSubView {
+    #[default]
+    Main,
+    CreateCommand(WmCommandDraft),
+    CreateLayout(WmLayoutDraft),
+}
+
 pub struct SettingsUiState {
     pub tab: SettingsTab,
     pub back_stack: Vec<SettingsTab>,
@@ -317,6 +439,7 @@ pub struct SettingsUiState {
     pub new_sn_name: String,
     pub new_sn_kw: String,
     pub new_sn_content: String,
+    pub wm_subview: WmSubView,
     pub open_dropdown: Option<SettingsDropdown>,
     pub detail_scroll: f32,
     pub detail_scroll_target: f32,
@@ -358,6 +481,7 @@ impl Default for SettingsUiState {
             new_sn_name: String::new(),
             new_sn_kw: String::new(),
             new_sn_content: String::new(),
+            wm_subview: WmSubView::Main,
             open_dropdown: None,
             detail_scroll: 0.0,
             detail_scroll_target: 0.0,
@@ -414,6 +538,47 @@ impl SettingsUiState {
         crate::platform::os::set_hotkey_recording(false);
     }
 
+    pub fn open_wm_create_command(&mut self, existing: Option<&CustomWindowCommand>) {
+        self.select_tab(SettingsTab::WindowManagement, None);
+        let draft = if let Some(c) = existing {
+            WmCommandDraft {
+                editing_id: Some(c.id.clone()),
+                name: c.name.clone(),
+                width_text: c.width_pct.map(|v| format!("{}", v.round() as i32)).unwrap_or_default(),
+                height_text: c.height_pct.map(|v| format!("{}", v.round() as i32)).unwrap_or_default(),
+                offset_x_text: c.offset_x.to_string(),
+                offset_y_text: c.offset_y.to_string(),
+                anchor: c.anchor,
+                use_preferred_gaps: c.use_preferred_gaps,
+            }
+        } else {
+            WmCommandDraft::default()
+        };
+        self.wm_subview = WmSubView::CreateCommand(draft);
+        self.focus = SettingsFocus::WmCmdName;
+    }
+
+    pub fn open_wm_create_layout(&mut self, existing: Option<&WindowLayout>) {
+        self.select_tab(SettingsTab::WindowManagement, None);
+        let mut draft = if let Some(l) = existing {
+            WmLayoutDraft {
+                editing_id: Some(l.id.clone()),
+                name: l.name.clone(),
+                use_preferred_gaps: l.use_preferred_gaps,
+                entries: l.entries.clone(),
+                selected_entry: 0,
+                app_picker_open: false,
+                app_search: String::new(),
+                ..Default::default()
+            }
+        } else {
+            WmLayoutDraft::default()
+        };
+        draft.load_selected_fields();
+        self.wm_subview = WmSubView::CreateLayout(draft);
+        self.focus = SettingsFocus::WmLayoutName;
+    }
+
     pub fn select_tab(&mut self, next: SettingsTab, anchor: Option<&'static str>) {
         if next != self.tab {
             self.back_stack.push(self.tab);
@@ -423,6 +588,7 @@ impl SettingsUiState {
             self.detail_scroll_target = 0.0;
             self.list_filter.clear();
         }
+        self.wm_subview = WmSubView::Main;
         self.open_dropdown = None;
         self.focus = SettingsFocus::None;
         self.close_hotkey_recorder();
@@ -1023,6 +1189,94 @@ pub fn handle_settings_keyboard(
         SettingsFocus::NewSnippetContent => {
             edit_single_line(ctx, &mut ui_state.new_sn_content, caret_anchor);
         }
+        SettingsFocus::WmCmdName => {
+            if let WmSubView::CreateCommand(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.name, caret_anchor);
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmCmdWidth;
+                }
+            }
+        }
+        SettingsFocus::WmCmdWidth => {
+            if let WmSubView::CreateCommand(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.width_text, caret_anchor);
+                d.width_text.retain(|c| c.is_ascii_digit() || c == '.');
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmCmdHeight;
+                }
+            }
+        }
+        SettingsFocus::WmCmdHeight => {
+            if let WmSubView::CreateCommand(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.height_text, caret_anchor);
+                d.height_text.retain(|c| c.is_ascii_digit() || c == '.');
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmCmdOffsetX;
+                }
+            }
+        }
+        SettingsFocus::WmCmdOffsetX => {
+            if let WmSubView::CreateCommand(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.offset_x_text, caret_anchor);
+                d.offset_x_text.retain(|c| c.is_ascii_digit() || c == '-');
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmCmdOffsetY;
+                }
+            }
+        }
+        SettingsFocus::WmCmdOffsetY => {
+            if let WmSubView::CreateCommand(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.offset_y_text, caret_anchor);
+                d.offset_y_text.retain(|c| c.is_ascii_digit() || c == '-');
+            }
+        }
+        SettingsFocus::WmLayoutName => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.name, caret_anchor);
+            }
+        }
+        SettingsFocus::WmLayoutAppSearch => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.app_search, caret_anchor);
+            }
+        }
+        SettingsFocus::WmLayoutEntryW => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.width_text, caret_anchor);
+                d.width_text.retain(|c| c.is_ascii_digit() || c == '.');
+                d.sync_selected_fields();
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmLayoutEntryH;
+                }
+            }
+        }
+        SettingsFocus::WmLayoutEntryH => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.height_text, caret_anchor);
+                d.height_text.retain(|c| c.is_ascii_digit() || c == '.');
+                d.sync_selected_fields();
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmLayoutEntryOx;
+                }
+            }
+        }
+        SettingsFocus::WmLayoutEntryOx => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.offset_x_text, caret_anchor);
+                d.offset_x_text.retain(|c| c.is_ascii_digit() || c == '-');
+                d.sync_selected_fields();
+                if ctx.input.take_key(Key::Tab) {
+                    ui_state.focus = SettingsFocus::WmLayoutEntryOy;
+                }
+            }
+        }
+        SettingsFocus::WmLayoutEntryOy => {
+            if let WmSubView::CreateLayout(d) = &mut ui_state.wm_subview {
+                edit_single_line(ctx, &mut d.offset_y_text, caret_anchor);
+                d.offset_y_text.retain(|c| c.is_ascii_digit() || c == '-');
+                d.sync_selected_fields();
+            }
+        }
     }
 
     SettingsAction::None
@@ -1538,6 +1792,7 @@ pub fn draw_settings_window(
         SettingsTab::FileSearch => Some(("tb_en_fs", &mut settings.enabled_file_search, false)),
         SettingsTab::Emoji => Some(("tb_en_emoji", &mut settings.enabled_emoji, false)),
         SettingsTab::Snippets => Some(("tb_en_sn", &mut settings.enabled_snippets, false)),
+        SettingsTab::WindowManagement => Some(("tb_en_wm", &mut settings.enabled_window_mgmt, false)),
         _ => None,
     };
     if let Some((tid, flag, is_clip)) = master_toggle_target {
@@ -2831,6 +3086,30 @@ pub fn draw_settings_window(
             y += 24.0;
         }
 
+        // ==================== RAYCAST EXTENSION: WINDOW MANAGEMENT ====================
+        SettingsTab::WindowManagement => {
+            let wm_act = draw_window_management_pane(
+                ctx,
+                detail_layer,
+                body_rect,
+                content_x,
+                &mut y,
+                content_w,
+                &mut dropdown_anchor,
+                ui_state,
+                settings,
+                apps,
+                gpu_icons,
+                interactive,
+                blink,
+                tokens,
+                &mut mark_anchor,
+            );
+            if !matches!(wm_act, SettingsAction::None) {
+                action = wm_act;
+            }
+        }
+
         // ==================== BACKUP ====================
         SettingsTab::Backup => {
             y = draw_section_header(ctx, detail_layer, body_rect, content_x, y, "Export", tokens);
@@ -3289,6 +3568,40 @@ pub fn draw_settings_window(
                 .iter()
                 .map(|&a| (a.label(), settings.emoji_primary_action == a))
                 .collect(),
+            SettingsDropdown::WmWindowGap => WindowGap::ALL
+                .iter()
+                .map(|&g| (g.label(), settings.wm_window_gap == g))
+                .collect(),
+            SettingsDropdown::WmScreenGap => WindowGap::ALL
+                .iter()
+                .map(|&g| (g.label(), settings.wm_screen_gap == g))
+                .collect(),
+            SettingsDropdown::WmCycling => WindowCycling::ALL
+                .iter()
+                .map(|&c| (c.label(), settings.wm_cycling == c))
+                .collect(),
+            SettingsDropdown::WmPreset => WindowPreset::ALL
+                .iter()
+                .map(|&p| (p.label(), false))
+                .collect(),
+            SettingsDropdown::WmAlmostMaximizePct => vec![
+                ("60%", settings.wm_almost_maximize_pct == 60),
+                ("70%", settings.wm_almost_maximize_pct == 70),
+                ("80%", settings.wm_almost_maximize_pct == 80),
+                ("90%  (Default)", settings.wm_almost_maximize_pct == 90),
+            ],
+            SettingsDropdown::WmResizeStepPct => vec![
+                ("5%", settings.wm_resize_step_pct == 5),
+                ("10%  (Default)", settings.wm_resize_step_pct == 10),
+                ("15%", settings.wm_resize_step_pct == 15),
+                ("20%", settings.wm_resize_step_pct == 20),
+            ],
+            SettingsDropdown::WmMoveStepPct => vec![
+                ("5%", settings.wm_move_step_pct == 5),
+                ("10%  (Default)", settings.wm_move_step_pct == 10),
+                ("15%", settings.wm_move_step_pct == 15),
+                ("20%", settings.wm_move_step_pct == 20),
+            ],
         };
 
         let pop_layer = ctx.layer(Id::new("settings_dd_pop"), Order::Popup);
@@ -3320,7 +3633,14 @@ pub fn draw_settings_window(
                     picked = Some(i);
                 }
                 let tl = ctx.text.layout(lbl, &TextStyle::new(13.0).weight(Weight::Medium));
-                row_info.push((rr, tl, resp.hovered, *active));
+                let badge = match dd {
+                    SettingsDropdown::WmWindowGap | SettingsDropdown::WmScreenGap => {
+                        let b = WindowGap::ALL[i.min(5)].px_badge();
+                        (!b.is_empty()).then(|| ctx.text.layout(b, &TextStyle::new(11.5).weight(Weight::Medium)))
+                    }
+                    _ => None,
+                };
+                row_info.push((rr, tl, badge, resp.hovered, *active));
             }
             {
                 let mut p = ctx.painter(pop_layer, screen);
@@ -3337,13 +3657,18 @@ pub fn draw_settings_window(
                     },
                 );
                 p.stroke(pop_r, Corner::Radius(10.0), 1.0, tokens.border());
-                for (rr, tl, hov, act) in row_info {
+                for (rr, tl, badge, hov, act) in row_info {
                     if hov {
                         p.fill(rr, Corner::Radius(7.0), tokens.selection());
                     }
                     p.text(vec2(rr.min.x + 10.0, rr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+                    let mut right_edge = rr.max.x - 10.0;
                     if act {
                         p.icon(vec2(rr.max.x - 14.0, rr.center().y), 12.5, Icon::Check, Color::hex(0x0A84FF));
+                        right_edge -= 18.0;
+                    }
+                    if let Some(bl) = badge {
+                        p.text(vec2(right_edge - bl.size.x, rr.center().y - bl.size.y * 0.5), &bl, tokens.text_tertiary());
                     }
                 }
             }
@@ -3419,6 +3744,45 @@ pub fn draw_settings_window(
                     }
                     SettingsDropdown::EmojiPrimaryAction => {
                         settings.emoji_primary_action = EmojiPrimaryAction::ALL[i.min(1)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmWindowGap => {
+                        settings.wm_window_gap = WindowGap::ALL[i.min(5)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmScreenGap => {
+                        settings.wm_screen_gap = WindowGap::ALL[i.min(5)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmCycling => {
+                        settings.wm_cycling = WindowCycling::ALL[i.min(2)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmPreset => {
+                        let preset = WindowPreset::ALL[i.min(3)];
+                        settings.hotkeys.retain(|k, _| !k.starts_with("wm:"));
+                        for (k, spec) in preset.bindings() {
+                            settings.set_hotkey(k, spec);
+                        }
+                        action = SettingsAction::Changed {
+                            chrome_changed: false,
+                            hotkey_changed: true,
+                            launch_login_changed: false,
+                            clipboard_changed: false,
+                            indexer_changed: false,
+                            apps_changed: false,
+                        };
+                    }
+                    SettingsDropdown::WmAlmostMaximizePct => {
+                        settings.wm_almost_maximize_pct = [60, 70, 80, 90][i.min(3)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmResizeStepPct => {
+                        settings.wm_resize_step_pct = [5, 10, 15, 20][i.min(3)];
+                        action = SettingsAction::simple_changed();
+                    }
+                    SettingsDropdown::WmMoveStepPct => {
+                        settings.wm_move_step_pct = [5, 10, 15, 20][i.min(3)];
                         action = SettingsAction::simple_changed();
                     }
                 }
@@ -4730,6 +5094,17 @@ fn resolve_hotkey_owner_label(
             _ => cmd.title.to_string(),
         });
     }
+    if let Some(slug) = key.strip_prefix("wm:")
+        && let Some(wm) = WindowCommandId::from_slug(slug)
+    {
+        return Some(wm.title().to_string());
+    }
+    if let Some(rest) = key.strip_prefix("wm_custom:") {
+        return Some(format!("Custom Command ({rest})"));
+    }
+    if let Some(rest) = key.strip_prefix("wm_layout:") {
+        return Some(format!("Window Layout ({rest})"));
+    }
     None
 }
 
@@ -4807,4 +5182,1143 @@ fn format_num(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+fn parse_opt_pct(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        t.parse::<f32>().ok().map(|v| v.clamp(5.0, 100.0))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_window_management_pane(
+    ctx: &mut Context,
+    detail_layer: usize,
+    body_rect: Rect,
+    content_x: f32,
+    y: &mut f32,
+    content_w: f32,
+    dropdown_anchor: &mut Rect,
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    apps: &[AppEntry],
+    gpu_icons: &HashMap<String, ImageId>,
+    interactive: bool,
+    blink: bool,
+    tokens: PaletteTokens,
+    mark_anchor: &mut impl FnMut(&str, f32, &mut SettingsUiState) -> f32,
+) -> SettingsAction {
+    // Handle sub-views (Create Command / Create Layout) with live Monitor Preview
+    match ui_state.wm_subview.clone() {
+        WmSubView::CreateCommand(mut draft) => {
+            let act = draw_wm_create_command_view(
+                ctx,
+                detail_layer,
+                body_rect,
+                content_x,
+                y,
+                content_w,
+                &mut draft,
+                ui_state,
+                settings,
+                gpu_icons,
+                interactive,
+                blink,
+                tokens,
+            );
+            if matches!(ui_state.wm_subview, WmSubView::CreateCommand(_)) {
+                ui_state.wm_subview = WmSubView::CreateCommand(draft);
+            }
+            return act;
+        }
+        WmSubView::CreateLayout(mut draft) => {
+            let act = draw_wm_create_layout_view(
+                ctx,
+                detail_layer,
+                body_rect,
+                content_x,
+                y,
+                content_w,
+                &mut draft,
+                ui_state,
+                settings,
+                apps,
+                gpu_icons,
+                interactive,
+                blink,
+                tokens,
+            );
+            if matches!(ui_state.wm_subview, WmSubView::CreateLayout(_)) {
+                ui_state.wm_subview = WmSubView::CreateLayout(draft);
+            }
+            return act;
+        }
+        WmSubView::Main => {}
+    }
+
+    let mut action = SettingsAction::None;
+
+    *y = draw_extension_hero(
+        ctx,
+        detail_layer,
+        body_rect,
+        content_x,
+        *y,
+        content_w,
+        gpu_icons.get("set_icon:WindowManagement").copied(),
+        Icon::Window,
+        "Window Management",
+        "Move and resize your application windows.",
+        tokens,
+    );
+
+    // 1. General Window Management Options Card (Window Gap, Screen Gap, Cycling, Presets)
+    let cfg_h = 56.0 * 4.0;
+    let cfg_card = rect(content_x, *y, content_w, cfg_h);
+    draw_card_bg(ctx, detail_layer, body_rect, cfg_card, tokens);
+
+    // Row 1: Window Gap
+    let r1 = rect(content_x, *y, content_w, 56.0);
+    let fl1 = mark_anchor("wm_gap", *y, ui_state);
+    draw_row_title_sub(ctx, detail_layer, body_rect, r1, "Window Gap", Some("Gap between windows"), fl1, tokens);
+    let (a1, c1) = draw_dropdown_pill(
+        ctx, detail_layer, body_rect, r1, "wm_dd_gap",
+        settings.wm_window_gap.label(),
+        ui_state.open_dropdown == Some(SettingsDropdown::WmWindowGap),
+        interactive, tokens,
+    );
+    if ui_state.open_dropdown == Some(SettingsDropdown::WmWindowGap) {
+        *dropdown_anchor = a1;
+    }
+    if c1 {
+        ui_state.open_dropdown = if ui_state.open_dropdown == Some(SettingsDropdown::WmWindowGap) {
+            None
+        } else {
+            Some(SettingsDropdown::WmWindowGap)
+        };
+    }
+    *y += 56.0;
+
+    // Row 2: Screen Gap
+    draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+    let r2 = rect(content_x, *y, content_w, 56.0);
+    let fl2 = mark_anchor("wm_screen_gap", *y, ui_state);
+    draw_row_title_sub(ctx, detail_layer, body_rect, r2, "Screen Gap", Some("Gap from windows to the screen edge"), fl2, tokens);
+    let (a2, c2) = draw_dropdown_pill(
+        ctx, detail_layer, body_rect, r2, "wm_dd_sgap",
+        settings.wm_screen_gap.label(),
+        ui_state.open_dropdown == Some(SettingsDropdown::WmScreenGap),
+        interactive, tokens,
+    );
+    if ui_state.open_dropdown == Some(SettingsDropdown::WmScreenGap) {
+        *dropdown_anchor = a2;
+    }
+    if c2 {
+        ui_state.open_dropdown = if ui_state.open_dropdown == Some(SettingsDropdown::WmScreenGap) {
+            None
+        } else {
+            Some(SettingsDropdown::WmScreenGap)
+        };
+    }
+    *y += 56.0;
+
+    // Row 3: Cycling
+    draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+    let r3 = rect(content_x, *y, content_w, 56.0);
+    let fl3 = mark_anchor("wm_cycling", *y, ui_state);
+    draw_row_title_sub(ctx, detail_layer, body_rect, r3, "Cycling", Some("Cycle sizes when using half commands"), fl3, tokens);
+    let (a3, c3) = draw_dropdown_pill(
+        ctx, detail_layer, body_rect, r3, "wm_dd_cyc",
+        settings.wm_cycling.label(),
+        ui_state.open_dropdown == Some(SettingsDropdown::WmCycling),
+        interactive, tokens,
+    );
+    if ui_state.open_dropdown == Some(SettingsDropdown::WmCycling) {
+        *dropdown_anchor = a3;
+    }
+    if c3 {
+        ui_state.open_dropdown = if ui_state.open_dropdown == Some(SettingsDropdown::WmCycling) {
+            None
+        } else {
+            Some(SettingsDropdown::WmCycling)
+        };
+    }
+    *y += 56.0;
+
+    // Row 4: Presets
+    draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+    let r4 = rect(content_x, *y, content_w, 56.0);
+    let fl4 = mark_anchor("wm_presets", *y, ui_state);
+    draw_row_title_sub(ctx, detail_layer, body_rect, r4, "Presets", Some("Apply hotkeys from other window management apps"), fl4, tokens);
+    let (a4, c4) = draw_dropdown_pill(
+        ctx, detail_layer, body_rect, r4, "wm_dd_preset",
+        "Apply Preset",
+        ui_state.open_dropdown == Some(SettingsDropdown::WmPreset),
+        interactive, tokens,
+    );
+    if ui_state.open_dropdown == Some(SettingsDropdown::WmPreset) {
+        *dropdown_anchor = a4;
+    }
+    if c4 {
+        ui_state.open_dropdown = if ui_state.open_dropdown == Some(SettingsDropdown::WmPreset) {
+            None
+        } else {
+            Some(SettingsDropdown::WmPreset)
+        };
+    }
+    *y = cfg_card.max.y + 16.0;
+
+    // 2. Create Command & Create Layout Quick Action Card
+    let _fl_c = mark_anchor("wm_custom", *y, ui_state);
+    let create_card = rect(content_x, *y, content_w, ROW_H * 2.0);
+    draw_card_bg(ctx, detail_layer, body_rect, create_card, tokens);
+    let cc_r = rect(content_x, *y, content_w, ROW_H);
+    if draw_wm_action_row(
+        ctx, detail_layer, body_rect, cc_r, "wm_act_create_cmd",
+        "Create Command",
+        gpu_icons.get("wm_icon:create-command").copied(),
+        interactive, tokens,
+    ) {
+        ui_state.open_wm_create_command(None);
+        return SettingsAction::None;
+    }
+    *y += ROW_H;
+    draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+    let cl_r = rect(content_x, *y, content_w, ROW_H);
+    if draw_wm_action_row(
+        ctx, detail_layer, body_rect, cl_r, "wm_act_create_lay",
+        "Create Layout",
+        gpu_icons.get("wm_icon:create-layout").copied(),
+        interactive, tokens,
+    ) {
+        ui_state.open_wm_create_layout(None);
+        return SettingsAction::None;
+    }
+    *y = create_card.max.y + 16.0;
+
+    // 3. Saved Custom Commands & Layouts
+    if !settings.wm_custom_commands.is_empty() || !settings.wm_layouts.is_empty() {
+        *y = draw_section_header(ctx, detail_layer, body_rect, content_x, *y, "Custom Commands & Layouts", tokens);
+        let total_custom = settings.wm_custom_commands.len() + settings.wm_layouts.len();
+        let cust_card = rect(content_x, *y, content_w, total_custom as f32 * ROW_H);
+        draw_card_bg(ctx, detail_layer, body_rect, cust_card, tokens);
+
+        let mut edit_cmd: Option<CustomWindowCommand> = None;
+        let mut del_cmd_idx: Option<usize> = None;
+        let mut row_i = 0usize;
+        let cmds_clone = settings.wm_custom_commands.clone();
+        for (i, custom) in cmds_clone.iter().enumerate() {
+            let rr = rect(content_x, *y, content_w, ROW_H);
+            if row_i > 0 {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+            }
+            let key = custom.item_key();
+            let row_for_rc = rect(rr.min.x, rr.min.y, rr.width() - 56.0, rr.height());
+            let res = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, row_for_rc,
+                &key, &custom.name,
+                Some("wm_icon:custom"), gpu_icons.get("wm_icon:custom").copied(), Icon::Window,
+                None, settings, ui_state, interactive, blink, tokens, 600 + i,
+            );
+            if res.hotkey_changed {
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                };
+            } else if res.changed {
+                action = SettingsAction::simple_changed();
+            }
+            let edit_r = rect(rr.max.x - 54.0, rr.center().y - 11.0, 22.0, 22.0);
+            let del_r = rect(rr.max.x - 28.0, rr.center().y - 11.0, 22.0, 22.0);
+            let er = ctx.interact(Id::new(("wm_cc_ed", i)), edit_r, body_rect, detail_layer, Sense::Click);
+            let dr = ctx.interact(Id::new(("wm_cc_dl", i)), del_r, body_rect, detail_layer, Sense::Click);
+            if (er.hovered || dr.hovered) && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if er.clicked && interactive {
+                edit_cmd = Some(custom.clone());
+            }
+            if dr.clicked && interactive {
+                del_cmd_idx = Some(i);
+            }
+            let mut p = ctx.painter(detail_layer, body_rect);
+            if er.hovered && interactive {
+                p.fill(edit_r, Corner::Radius(6.0), tokens.row_hover());
+            }
+            p.icon(edit_r.center(), 13.0, Icon::Pencil, tokens.text_secondary());
+            if dr.hovered && interactive {
+                p.fill(del_r, Corner::Radius(6.0), tokens.row_hover());
+            }
+            p.icon(del_r.center(), 13.0, Icon::Trash, if dr.hovered { Color::hex(0xF87171) } else { tokens.text_secondary() });
+            *y += ROW_H;
+            row_i += 1;
+        }
+        if let Some(c) = edit_cmd {
+            ui_state.open_wm_create_command(Some(&c));
+            return SettingsAction::None;
+        }
+        if let Some(i) = del_cmd_idx {
+            let k = settings.wm_custom_commands[i].item_key();
+            settings.wm_custom_commands.remove(i);
+            settings.hotkeys.remove(&k);
+            settings.aliases.remove(&k);
+            action = SettingsAction::Changed {
+                chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                clipboard_changed: false, indexer_changed: false, apps_changed: false,
+            };
+        }
+
+        let mut edit_lay: Option<WindowLayout> = None;
+        let mut del_lay_idx: Option<usize> = None;
+        let lays_clone = settings.wm_layouts.clone();
+        for (i, layout) in lays_clone.iter().enumerate() {
+            let rr = rect(content_x, *y, content_w, ROW_H);
+            if row_i > 0 {
+                draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+            }
+            let key = layout.item_key();
+            let row_for_rc = rect(rr.min.x, rr.min.y, rr.width() - 56.0, rr.height());
+            let res = draw_raycast_command_row(
+                ctx, detail_layer, body_rect, row_for_rc,
+                &key, &layout.name,
+                Some("wm_icon:layout"), gpu_icons.get("wm_icon:layout").copied(), Icon::Grid,
+                None, settings, ui_state, interactive, blink, tokens, 700 + i,
+            );
+            if res.hotkey_changed {
+                action = SettingsAction::Changed {
+                    chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                    clipboard_changed: false, indexer_changed: false, apps_changed: false,
+                };
+            } else if res.changed {
+                action = SettingsAction::simple_changed();
+            }
+            let edit_r = rect(rr.max.x - 54.0, rr.center().y - 11.0, 22.0, 22.0);
+            let del_r = rect(rr.max.x - 28.0, rr.center().y - 11.0, 22.0, 22.0);
+            let er = ctx.interact(Id::new(("wm_ly_ed", i)), edit_r, body_rect, detail_layer, Sense::Click);
+            let dr = ctx.interact(Id::new(("wm_ly_dl", i)), del_r, body_rect, detail_layer, Sense::Click);
+            if (er.hovered || dr.hovered) && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if er.clicked && interactive {
+                edit_lay = Some(layout.clone());
+            }
+            if dr.clicked && interactive {
+                del_lay_idx = Some(i);
+            }
+            let mut p = ctx.painter(detail_layer, body_rect);
+            if er.hovered && interactive {
+                p.fill(edit_r, Corner::Radius(6.0), tokens.row_hover());
+            }
+            p.icon(edit_r.center(), 13.0, Icon::Pencil, tokens.text_secondary());
+            if dr.hovered && interactive {
+                p.fill(del_r, Corner::Radius(6.0), tokens.row_hover());
+            }
+            p.icon(del_r.center(), 13.0, Icon::Trash, if dr.hovered { Color::hex(0xF87171) } else { tokens.text_secondary() });
+            *y += ROW_H;
+            row_i += 1;
+        }
+        if let Some(l) = edit_lay {
+            ui_state.open_wm_create_layout(Some(&l));
+            return SettingsAction::None;
+        }
+        if let Some(i) = del_lay_idx {
+            let k = settings.wm_layouts[i].item_key();
+            settings.wm_layouts.remove(i);
+            settings.hotkeys.remove(&k);
+            settings.aliases.remove(&k);
+            action = SettingsAction::Changed {
+                chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                clipboard_changed: false, indexer_changed: false, apps_changed: false,
+            };
+        }
+        *y = cust_card.max.y + 18.0;
+    }
+
+    // 4. Built-in Commands List ("Commands" -> "Move & Resize")
+    *y = draw_section_header(ctx, detail_layer, body_rect, content_x, *y, "Commands · Move & Resize", tokens);
+    let flt_r = rect(content_x, *y, content_w, 32.0);
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, flt_r, "wm_cmd_filter",
+        "Filter window management commands...",
+        &ui_state.list_filter,
+        ui_state.focus == SettingsFocus::ListFilter,
+        blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::ListFilter,
+    );
+    *y += 42.0;
+
+    let q = ui_state.list_filter.trim();
+    let visible_cmds: Vec<WindowCommandId> = WindowCommandId::ALL
+        .iter()
+        .copied()
+        .filter(|c| {
+            q.is_empty()
+                || fuzzy_score(q, c.title()).is_some()
+                || fuzzy_score(q, c.keywords()).is_some()
+        })
+        .collect();
+
+    let mut card_h = 0.0_f32;
+    for &c in &visible_cmds {
+        card_h += ROW_H;
+        if c.configurable().is_some() && ui_state.expanded_commands.contains(&c.item_key()) {
+            card_h += 44.0;
+        }
+    }
+    let cmds_card = rect(content_x, *y, content_w, card_h.max(ROW_H));
+    draw_card_bg(ctx, detail_layer, body_rect, cmds_card, tokens);
+
+    let mut hover_tooltip: Option<(Rect, &'static str)> = None;
+    for (i, &cmd) in visible_cmds.iter().enumerate() {
+        let rr = rect(content_x, *y, content_w, ROW_H);
+        if i > 0 {
+            draw_card_sep(ctx, detail_layer, body_rect, content_x, *y, content_w, tokens);
+        }
+        let key = cmd.item_key();
+        let icon_key = cmd.icon_key();
+        let cfg_kind = cmd.configurable();
+        let exp = cfg_kind.map(|_| ui_state.expanded_commands.contains(&key));
+
+        let res = draw_raycast_command_row(
+            ctx, detail_layer, body_rect, rr,
+            &key, cmd.title(),
+            Some(&icon_key), gpu_icons.get(&icon_key).copied(), Icon::Window,
+            exp, settings, ui_state, interactive, blink, tokens, 800 + i,
+        );
+        if res.toggled_expand {
+            if ui_state.expanded_commands.contains(&key) {
+                ui_state.expanded_commands.remove(&key);
+            } else {
+                ui_state.expanded_commands.insert(key.clone());
+            }
+        }
+        if res.hotkey_changed {
+            action = SettingsAction::Changed {
+                chrome_changed: false, hotkey_changed: true, launch_login_changed: false,
+                clipboard_changed: false, indexer_changed: false, apps_changed: false,
+            };
+        } else if res.changed {
+            action = SettingsAction::simple_changed();
+        }
+
+        // Hover `i` info badge & tooltip (exact Raycast style!)
+        if interactive && ctx.input.pointer.is_some_and(|pt| rr.contains(pt) && body_rect.contains(pt)) {
+            let info_r = rect(rr.max.x - 278.0, rr.center().y - 9.0, 18.0, 18.0);
+            let i_resp = ctx.interact(Id::new(("wm_info", i)), info_r, body_rect, detail_layer, Sense::Hover);
+            ctx.painter(detail_layer, body_rect).icon(
+                info_r.center(),
+                13.5,
+                Icon::Info,
+                if i_resp.hovered { tokens.text_primary() } else { tokens.text_tertiary() },
+            );
+            if i_resp.hovered {
+                hover_tooltip = Some((info_r, cmd.description()));
+            }
+        }
+        *y += ROW_H;
+
+        // Expandable sub-row for Almost Maximize / Make Larger / Make Smaller / Move *
+        if let Some(kind) = cfg_kind
+            && ui_state.expanded_commands.contains(&key)
+        {
+            draw_card_sep(ctx, detail_layer, body_rect, content_x + 28.0, *y, content_w - 28.0, tokens);
+            let sub_r = rect(content_x + 18.0, *y, content_w - 18.0, 44.0);
+            let (lbl, val_str, dd_kind, dd_id) = match kind {
+                WmCommandConfigKind::AlmostMaximize => (
+                    "Percentage",
+                    format!("{}%", settings.wm_almost_maximize_pct),
+                    SettingsDropdown::WmAlmostMaximizePct,
+                    "wm_dd_am_pct",
+                ),
+                WmCommandConfigKind::ResizeStep => (
+                    "Resize Step",
+                    format!("{}%", settings.wm_resize_step_pct),
+                    SettingsDropdown::WmResizeStepPct,
+                    "wm_dd_rs_pct",
+                ),
+                WmCommandConfigKind::MoveStep => (
+                    "Move Step",
+                    format!("{}%", settings.wm_move_step_pct),
+                    SettingsDropdown::WmMoveStepPct,
+                    "wm_dd_mv_pct",
+                ),
+            };
+            draw_row_title_sub(ctx, detail_layer, body_rect, sub_r, lbl, None, 0.0, tokens);
+            let (da, dc) = draw_dropdown_pill(
+                ctx, detail_layer, body_rect, sub_r, dd_id,
+                &val_str,
+                ui_state.open_dropdown == Some(dd_kind),
+                interactive, tokens,
+            );
+            if ui_state.open_dropdown == Some(dd_kind) {
+                *dropdown_anchor = da;
+            }
+            if dc {
+                ui_state.open_dropdown = if ui_state.open_dropdown == Some(dd_kind) {
+                    None
+                } else {
+                    Some(dd_kind)
+                };
+            }
+            *y += 44.0;
+        }
+    }
+    *y = cmds_card.max.y + 24.0;
+
+    // Render floating `i` description tooltip on Popup layer
+    if let Some((anchor, desc)) = hover_tooltip {
+        let tip_layer = ctx.layer(Id::new("wm_info_tip"), Order::Popup);
+        let style = TextStyle::new(11.5).weight(Weight::Medium);
+        let tl = ctx.text.layout(desc, &style);
+        let tw = (tl.size.x + 18.0).min(340.0);
+        let th = tl.size.y + 12.0;
+        let tx = (anchor.center().x - tw * 0.5).clamp(SIDEBAR_WIDTH + 12.0, ctx.screen.max.x - tw - 12.0);
+        let ty = (anchor.min.y - th - 6.0).max(TOOLBAR_HEIGHT + 8.0);
+        let tr = rect(tx, ty, tw, th);
+        let mut p = ctx.painter(tip_layer, ctx.screen);
+        p.shadow(tr.translate(vec2(0.0, 3.0)), Corner::Radius(8.0), 10.0, Color::black(0.30));
+        p.fill(tr, Corner::Radius(8.0), Color::rgba(0.11, 0.12, 0.14, 0.96));
+        p.stroke(tr, Corner::Radius(8.0), 0.9, tokens.border());
+        p.text(vec2(tr.min.x + 9.0, tr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    }
+
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wm_action_row(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    r: Rect,
+    id: &str,
+    title: &str,
+    icon_img: Option<ImageId>,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let resp = ctx.interact(Id::new(id), r, clip, layer, Sense::Click);
+    if resp.hovered && interactive {
+        ctx.cursor = Cursor::Pointer;
+    }
+    let tl = ctx.text.layout(title, &TextStyle::new(13.0).weight(Weight::Medium));
+    let mut p = ctx.painter(layer, clip);
+    if resp.hovered && interactive {
+        p.fill(r, Corner::Radius(8.0), tokens.row_hover());
+    }
+    let ir = Rect::from_center_size(vec2(r.min.x + 24.0, r.center().y), vec2(22.0, 22.0));
+    draw_duotone_icon(&mut p, ir, icon_img, Icon::Plus, tokens);
+    p.text(vec2(r.min.x + 44.0, r.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    let plus_c = vec2(r.max.x - 22.0, r.center().y);
+    p.stroke(Rect::from_center_size(plus_c, vec2(17.0, 17.0)), Corner::Capsule, 1.1, tokens.text_tertiary());
+    p.line(vec2(plus_c.x - 3.6, plus_c.y), vec2(plus_c.x + 3.6, plus_c.y), 1.3, tokens.text_secondary());
+    p.line(vec2(plus_c.x, plus_c.y - 3.6), vec2(plus_c.x, plus_c.y + 3.6), 1.3, tokens.text_secondary());
+    resp.clicked && interactive
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_anchor_grid(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    x: f32,
+    y: f32,
+    w: f32,
+    id_salt: &str,
+    selected: &mut WindowAnchor,
+    interactive: bool,
+    tokens: PaletteTokens,
+) -> bool {
+    let mut changed = false;
+    let gap = 8.0;
+    let cell_w = ((w - gap * 2.0) / 3.0).min(86.0);
+    let cell_h = 34.0;
+    for (row_i, row) in WindowAnchor::GRID.iter().enumerate() {
+        for (col_i, &anc) in row.iter().enumerate() {
+            let cr = rect(
+                x + col_i as f32 * (cell_w + gap),
+                y + row_i as f32 * (cell_h + gap),
+                cell_w,
+                cell_h,
+            );
+            let resp = ctx.interact(Id::new((id_salt, row_i, col_i)), cr, clip, layer, Sense::Click);
+            if resp.hovered && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if resp.clicked && interactive {
+                *selected = anc;
+                changed = true;
+            }
+            let active = *selected == anc;
+            let mut p = ctx.painter(layer, clip);
+            p.fill(
+                cr,
+                Corner::Radius(7.0),
+                if active {
+                    Color::hex(0x0A84FF).fade(0.24)
+                } else if resp.hovered && interactive {
+                    tokens.row_hover()
+                } else {
+                    tokens.control_surface()
+                },
+            );
+            p.stroke(
+                cr,
+                Corner::Radius(7.0),
+                if active { 1.3 } else { 0.85 },
+                if active { Color::hex(0x3B82F6) } else { tokens.border() },
+            );
+            // Mini window indicator positioned inside the cell according to anchor
+            let mw = 14.0;
+            let mh = 10.0;
+            let inner = rect(cr.center().x - 15.0, cr.center().y - 9.5, 30.0, 19.0);
+            p.stroke(inner, Corner::Radius(3.0), 0.9, tokens.text_tertiary().fade(0.55));
+            let bx = match col_i {
+                0 => inner.min.x + 2.0,
+                1 => inner.center().x - mw * 0.5,
+                _ => inner.max.x - mw - 2.0,
+            };
+            let by = match row_i {
+                0 => inner.min.y + 2.0,
+                1 => inner.center().y - mh * 0.5,
+                _ => inner.max.y - mh - 2.0,
+            };
+            p.fill(
+                rect(bx, by, mw, mh),
+                Corner::Radius(2.0),
+                if active { Color::hex(0x60A5FA) } else { tokens.text_secondary() },
+            );
+        }
+    }
+    changed
+}
+
+fn draw_monitor_preview_box(
+    ctx: &mut Context,
+    layer: usize,
+    clip: Rect,
+    preview_r: Rect,
+    windows: &[(ScreenRect, String, Color)],
+    work: ScreenRect,
+    tokens: PaletteTokens,
+) {
+    let label_style = TextStyle::new(10.5).weight(Weight::Semibold);
+    let layouts: Vec<_> = windows
+        .iter()
+        .map(|(_, label, _)| {
+            if label.is_empty() {
+                None
+            } else {
+                Some(ctx.text.layout(&truncate_str(label, 14), &label_style))
+            }
+        })
+        .collect();
+    let mut p = ctx.painter(layer, clip);
+    p.gradient(
+        preview_r,
+        Corner::Radius(10.0),
+        Color::rgba(0.11, 0.12, 0.15, 0.96),
+        Color::rgba(0.05, 0.06, 0.08, 0.98),
+        vec2(0.3, 1.0),
+    );
+    p.stroke(preview_r, Corner::Radius(10.0), 1.0, tokens.border());
+    let sx = preview_r.width() / work.w.max(1) as f32;
+    let sy = preview_r.height() / work.h.max(1) as f32;
+    for ((wr, _, tint), tl_opt) in windows.iter().zip(layouts.iter()) {
+        let rx = preview_r.min.x + ((wr.x - work.x) as f32 * sx);
+        let ry = preview_r.min.y + ((wr.y - work.y) as f32 * sy);
+        let rw = (wr.w as f32 * sx).max(16.0);
+        let rh = (wr.h as f32 * sy).max(14.0);
+        let r = rect(rx, ry, rw, rh);
+        p.shadow(r.translate(vec2(0.0, 3.0)), Corner::Radius(6.0), 10.0, Color::black(0.35));
+        p.fill(r, Corner::Radius(6.0), tint.fade(0.84));
+        p.stroke(r, Corner::Radius(6.0), 1.0, Color::white(0.45));
+        if let Some(tl) = tl_opt
+            && rw > 36.0
+        {
+            p.text_centered(r, tl, Color::white(0.92), 1.0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wm_create_command_view(
+    ctx: &mut Context,
+    detail_layer: usize,
+    body_rect: Rect,
+    content_x: f32,
+    y: &mut f32,
+    content_w: f32,
+    draft: &mut WmCommandDraft,
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    gpu_icons: &HashMap<String, ImageId>,
+    interactive: bool,
+    blink: bool,
+    tokens: PaletteTokens,
+) -> SettingsAction {
+    // Header with Back + Title
+    let hdr_r = rect(content_x, *y, content_w, 34.0);
+    let title_str = if draft.editing_id.is_some() {
+        "Edit Command"
+    } else {
+        "Create Command"
+    };
+    {
+        let tl = ctx.text.layout(title_str, &TextStyle::new(16.0).weight(Weight::Semibold));
+        let mut p = ctx.painter(detail_layer, body_rect);
+        let ir = Rect::from_center_size(vec2(hdr_r.min.x + 12.0, hdr_r.center().y), vec2(22.0, 22.0));
+        draw_duotone_icon(&mut p, ir, gpu_icons.get("wm_icon:create-command").copied(), Icon::Plus, tokens);
+        p.text(vec2(ir.max.x + 10.0, hdr_r.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    }
+    *y += 46.0;
+
+    let left_w = 276.0;
+    let right_x = content_x + left_w + 22.0;
+    let right_w = (content_w - left_w - 22.0).max(260.0);
+
+    // Left: Live Monitor Preview
+    let (dw, dh) = crate::platform::os::active_display_work_size();
+    let work = ScreenRect { x: 0, y: 0, w: dw, h: dh };
+    let cur = ScreenRect {
+        x: dw / 4,
+        y: dh / 4,
+        w: dw / 2,
+        h: dh / 2,
+    };
+    let preview_rect = compute_custom_rect(
+        work,
+        cur,
+        parse_opt_pct(&draft.width_text),
+        parse_opt_pct(&draft.height_text),
+        draft.offset_x_text.trim().parse::<i32>().unwrap_or(0),
+        draft.offset_y_text.trim().parse::<i32>().unwrap_or(0),
+        draft.anchor,
+        draft.use_preferred_gaps,
+        &settings.wm_config(),
+    );
+    let mon_h = (left_w * (dh as f32 / dw.max(1) as f32)).clamp(150.0, 210.0);
+    let mon_r = rect(content_x, *y + 18.0, left_w, mon_h);
+    draw_monitor_preview_box(
+        ctx,
+        detail_layer,
+        body_rect,
+        mon_r,
+        &[(preview_rect, draft.name.clone(), Color::rgba(0.76, 0.80, 0.86, 1.0))],
+        work,
+        tokens,
+    );
+    let cap_l = ctx.text.layout(
+        &format!("Display · {dw} × {dh}"),
+        &TextStyle::new(11.0).weight(Weight::Medium),
+    );
+    ctx.painter(detail_layer, body_rect).text(
+        vec2(mon_r.min.x + 2.0, mon_r.max.y + 10.0),
+        &cap_l,
+        tokens.text_tertiary(),
+    );
+
+    // Right: Form Fields
+    let mut ry = *y;
+    let lbl_style = TextStyle::new(12.0).weight(Weight::Medium);
+    let nl = ctx.text.layout("Name", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &nl, tokens.text_secondary());
+    ry += 20.0;
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x, ry, right_w, 30.0),
+        "wm_cc_name", "e.g. Balanced Center", &draft.name,
+        ui_state.focus == SettingsFocus::WmCmdName, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmCmdName,
+    );
+    ry += 42.0;
+
+    let sl = ctx.text.layout("Size (% — blank = Auto)", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &sl, tokens.text_secondary());
+    ry += 20.0;
+    let half_w = (right_w - 10.0) * 0.5;
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x, ry, half_w, 30.0),
+        "wm_cc_w", "W Auto %", &draft.width_text,
+        ui_state.focus == SettingsFocus::WmCmdWidth, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmCmdWidth,
+    );
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x + half_w + 10.0, ry, half_w, 30.0),
+        "wm_cc_h", "H Auto %", &draft.height_text,
+        ui_state.focus == SettingsFocus::WmCmdHeight, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmCmdHeight,
+    );
+    ry += 42.0;
+
+    let ol = ctx.text.layout("Offset (pt)", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &ol, tokens.text_secondary());
+    ry += 20.0;
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x, ry, half_w, 30.0),
+        "wm_cc_ox", "X 0", &draft.offset_x_text,
+        ui_state.focus == SettingsFocus::WmCmdOffsetX, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmCmdOffsetX,
+    );
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x + half_w + 10.0, ry, half_w, 30.0),
+        "wm_cc_oy", "Y 0", &draft.offset_y_text,
+        ui_state.focus == SettingsFocus::WmCmdOffsetY, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmCmdOffsetY,
+    );
+    ry += 40.0;
+
+    // Use preferred gap settings toggle
+    let gap_row = rect(right_x, ry, right_w, 34.0);
+    let gl = ctx.text.layout("Use preferred gap settings", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, gap_row.center().y - gl.size.y * 0.5), &gl, tokens.text_secondary());
+    draw_glass_toggle(ctx, detail_layer, body_rect, gap_row, "wm_cc_gaps", &mut draft.use_preferred_gaps, interactive);
+    ry += 42.0;
+
+    let pl = ctx.text.layout("Position", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &pl, tokens.text_secondary());
+    ry += 22.0;
+    draw_anchor_grid(ctx, detail_layer, body_rect, right_x, ry, right_w, "wm_cc_anc", &mut draft.anchor, interactive, tokens);
+    ry += 34.0 * 3.0 + 16.0 + 18.0;
+
+    // Footer buttons: Cancel | Create / Save
+    let btn_y = ry.max(mon_r.max.y + 44.0);
+    let save_r = rect(content_x + content_w - 92.0, btn_y, 92.0, 32.0);
+    let cancel_r = rect(save_r.min.x - 90.0, btn_y, 80.0, 32.0);
+    if draw_pill_button(ctx, detail_layer, body_rect, cancel_r, "wm_cc_cancel", "Cancel", false, true, interactive, tokens) {
+        ui_state.wm_subview = WmSubView::Main;
+        ui_state.focus = SettingsFocus::None;
+        return SettingsAction::None;
+    }
+    let can_save = !draft.name.trim().is_empty();
+    let save_lbl = if draft.editing_id.is_some() { "Save" } else { "Create" };
+    if draw_pill_button(ctx, detail_layer, body_rect, save_r, "wm_cc_save", save_lbl, false, can_save, interactive, tokens) {
+        let id = draft.editing_id.clone().unwrap_or_else(|| {
+            format!(
+                "cmd_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+        });
+        let entry = CustomWindowCommand {
+            id: id.clone(),
+            name: draft.name.trim().to_string(),
+            width_pct: parse_opt_pct(&draft.width_text),
+            height_pct: parse_opt_pct(&draft.height_text),
+            offset_x: draft.offset_x_text.trim().parse::<i32>().unwrap_or(0),
+            offset_y: draft.offset_y_text.trim().parse::<i32>().unwrap_or(0),
+            anchor: draft.anchor,
+            use_preferred_gaps: draft.use_preferred_gaps,
+        };
+        if let Some(slot) = settings.wm_custom_commands.iter_mut().find(|c| c.id == id) {
+            *slot = entry;
+        } else {
+            settings.wm_custom_commands.push(entry);
+        }
+        ui_state.wm_subview = WmSubView::Main;
+        ui_state.focus = SettingsFocus::None;
+        return SettingsAction::simple_changed();
+    }
+
+    *y = btn_y + 52.0;
+    SettingsAction::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wm_create_layout_view(
+    ctx: &mut Context,
+    detail_layer: usize,
+    body_rect: Rect,
+    content_x: f32,
+    y: &mut f32,
+    content_w: f32,
+    draft: &mut WmLayoutDraft,
+    ui_state: &mut SettingsUiState,
+    settings: &mut AtlasSettings,
+    apps: &[AppEntry],
+    gpu_icons: &HashMap<String, ImageId>,
+    interactive: bool,
+    blink: bool,
+    tokens: PaletteTokens,
+) -> SettingsAction {
+    let hdr_r = rect(content_x, *y, content_w, 34.0);
+    let title_str = if draft.editing_id.is_some() {
+        "Edit Window Layout"
+    } else {
+        "Create Window Layout"
+    };
+    {
+        let tl = ctx.text.layout(title_str, &TextStyle::new(16.0).weight(Weight::Semibold));
+        let mut p = ctx.painter(detail_layer, body_rect);
+        let ir = Rect::from_center_size(vec2(hdr_r.min.x + 12.0, hdr_r.center().y), vec2(22.0, 22.0));
+        draw_duotone_icon(&mut p, ir, gpu_icons.get("wm_icon:create-layout").copied(), Icon::Grid, tokens);
+        p.text(vec2(ir.max.x + 10.0, hdr_r.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+    }
+    *y += 46.0;
+
+    let left_w = 276.0;
+    let right_x = content_x + left_w + 22.0;
+    let right_w = (content_w - left_w - 22.0).max(260.0);
+
+    let (dw, dh) = crate::platform::os::active_display_work_size();
+    let work = ScreenRect { x: 0, y: 0, w: dw, h: dh };
+    let cfg = settings.wm_config();
+    let palette_colors = [
+        Color::hex(0x60A5FA),
+        Color::hex(0x34D399),
+        Color::hex(0xFBBF24),
+        Color::hex(0xC084FC),
+        Color::hex(0xF472B6),
+    ];
+    let preview_wins: Vec<(ScreenRect, String, Color)> = draft
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let cur = ScreenRect { x: 0, y: 0, w: dw / 2, h: dh };
+            let r = compute_custom_rect(
+                work, cur, e.width_pct, e.height_pct, e.offset_x, e.offset_y,
+                e.anchor, draft.use_preferred_gaps, &cfg,
+            );
+            (r, e.app_name.clone(), palette_colors[i % palette_colors.len()])
+        })
+        .collect();
+    let mon_h = (left_w * (dh as f32 / dw.max(1) as f32)).clamp(150.0, 210.0);
+    let mon_r = rect(content_x, *y + 18.0, left_w, mon_h);
+    draw_monitor_preview_box(ctx, detail_layer, body_rect, mon_r, &preview_wins, work, tokens);
+    let cap_l = ctx.text.layout(
+        &format!("Display · {dw} × {dh}"),
+        &TextStyle::new(11.0).weight(Weight::Medium),
+    );
+    ctx.painter(detail_layer, body_rect).text(
+        vec2(mon_r.min.x + 2.0, mon_r.max.y + 10.0),
+        &cap_l,
+        tokens.text_tertiary(),
+    );
+
+    let mut ry = *y;
+    let lbl_style = TextStyle::new(12.0).weight(Weight::Medium);
+    let nl = ctx.text.layout("Name", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &nl, tokens.text_secondary());
+    ry += 20.0;
+    draw_text_input_box(
+        ctx, detail_layer, body_rect, rect(right_x, ry, right_w, 30.0),
+        "wm_ly_name", "e.g. Coding Workspace", &draft.name,
+        ui_state.focus == SettingsFocus::WmLayoutName, blink, interactive, tokens,
+        || ui_state.focus = SettingsFocus::WmLayoutName,
+    );
+    ry += 38.0;
+
+    let gap_row = rect(right_x, ry, right_w, 32.0);
+    let gl = ctx.text.layout("Use preferred gap settings", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, gap_row.center().y - gl.size.y * 0.5), &gl, tokens.text_secondary());
+    draw_glass_toggle(ctx, detail_layer, body_rect, gap_row, "wm_ly_gaps", &mut draft.use_preferred_gaps, interactive);
+    ry += 38.0;
+
+    // Applications Header + "+ Add" button
+    let ll = ctx.text.layout("Layout Applications", &lbl_style);
+    ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry + 5.0), &ll, tokens.text_secondary());
+    if draw_pill_button(
+        ctx, detail_layer, body_rect, rect(right_x + right_w - 76.0, ry, 76.0, 26.0),
+        "wm_ly_add_btn", if draft.app_picker_open { "Done" } else { "+ Add" },
+        false, true, interactive, tokens,
+    ) {
+        draft.app_picker_open = !draft.app_picker_open;
+        if draft.app_picker_open {
+            draft.app_search.clear();
+            ui_state.focus = SettingsFocus::WmLayoutAppSearch;
+        }
+    }
+    ry += 34.0;
+
+    // Searchable installed app picker
+    if draft.app_picker_open {
+        draw_text_input_box(
+            ctx, detail_layer, body_rect, rect(right_x, ry, right_w, 28.0),
+            "wm_ly_app_q", "Search installed applications...", &draft.app_search,
+            ui_state.focus == SettingsFocus::WmLayoutAppSearch, blink, interactive, tokens,
+            || ui_state.focus = SettingsFocus::WmLayoutAppSearch,
+        );
+        ry += 34.0;
+        let q = draft.app_search.trim();
+        let picks: Vec<&AppEntry> = apps
+            .iter()
+            .filter(|a| q.is_empty() || fuzzy_score(q, &a.name).is_some())
+            .take(5)
+            .collect();
+        let box_r = rect(right_x, ry, right_w, (picks.len().max(1) as f32) * 30.0);
+        draw_card_bg(ctx, detail_layer, body_rect, box_r, tokens);
+        for (i, app) in picks.iter().enumerate() {
+            let pr = rect(right_x, ry + i as f32 * 30.0, right_w, 30.0);
+            let resp = ctx.interact(Id::new(("wm_ly_pick", i)), pr, body_rect, detail_layer, Sense::Click);
+            if resp.hovered && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if resp.clicked && interactive {
+                let default_anchor = if draft.entries.is_empty() {
+                    WindowAnchor::MiddleLeft
+                } else {
+                    WindowAnchor::MiddleRight
+                };
+                draft.entries.push(WindowLayoutEntry {
+                    app_name: app.name.clone(),
+                    launch_target: app.launch_target.clone(),
+                    exe_hint: app.file_path.clone().unwrap_or_default(),
+                    width_pct: Some(50.0),
+                    height_pct: Some(100.0),
+                    offset_x: 0,
+                    offset_y: 0,
+                    anchor: default_anchor,
+                });
+                draft.selected_entry = draft.entries.len() - 1;
+                draft.load_selected_fields();
+                draft.app_picker_open = false;
+                ui_state.focus = SettingsFocus::None;
+            }
+            let al = ctx.text.layout(&truncate_str(&app.name, 28), &TextStyle::new(12.5).weight(Weight::Medium));
+            let mut p = ctx.painter(detail_layer, body_rect);
+            if resp.hovered && interactive {
+                p.fill(pr, Corner::Radius(6.0), tokens.selection());
+            }
+            p.text(vec2(pr.min.x + 10.0, pr.center().y - al.size.y * 0.5), &al, tokens.text_primary());
+        }
+        ry = box_r.max.y + 10.0;
+    }
+
+    // Selected App Chips
+    if !draft.entries.is_empty() {
+        let mut cx = right_x;
+        let mut rm_entry = None;
+        for i in 0..draft.entries.len() {
+            let name = truncate_str(&draft.entries[i].app_name, 14);
+            let tl = ctx.text.layout(&name, &TextStyle::new(11.5).weight(Weight::Medium));
+            let cw = (tl.size.x + 34.0).min(right_w);
+            if cx + cw > right_x + right_w + 1.0 && cx > right_x {
+                cx = right_x;
+                ry += 30.0;
+            }
+            let cr = rect(cx, ry, cw, 26.0);
+            let del_r = rect(cr.max.x - 20.0, cr.center().y - 8.0, 16.0, 16.0);
+            let dr = ctx.interact(Id::new(("wm_ly_rm", i)), del_r, body_rect, detail_layer, Sense::Click);
+            let resp = ctx.interact(Id::new(("wm_ly_sel", i)), cr, body_rect, detail_layer, Sense::Click);
+            if (resp.hovered || dr.hovered) && interactive {
+                ctx.cursor = Cursor::Pointer;
+            }
+            if dr.clicked && interactive {
+                rm_entry = Some(i);
+            } else if resp.clicked && interactive {
+                draft.sync_selected_fields();
+                draft.selected_entry = i;
+                draft.load_selected_fields();
+            }
+            let sel = draft.selected_entry == i;
+            let mut p = ctx.painter(detail_layer, body_rect);
+            p.fill(cr, Corner::Radius(7.0), if sel { Color::hex(0x0A84FF).fade(0.26) } else { tokens.control_surface() });
+            p.stroke(cr, Corner::Radius(7.0), 0.9, if sel { Color::hex(0x3B82F6) } else { tokens.border() });
+            p.text(vec2(cr.min.x + 8.0, cr.center().y - tl.size.y * 0.5), &tl, tokens.text_primary());
+            p.icon(del_r.center(), 10.5, Icon::Close, if dr.hovered { Color::hex(0xF87171) } else { tokens.text_tertiary() });
+            cx += cw + 6.0;
+        }
+        if let Some(rm) = rm_entry {
+            draft.entries.remove(rm);
+            draft.selected_entry = draft.selected_entry.min(draft.entries.len().saturating_sub(1));
+            draft.load_selected_fields();
+        }
+        ry += 36.0;
+    }
+
+    // Per-entry geometry controls for the active app
+    if draft.selected_entry < draft.entries.len() {
+        let half_w = (right_w - 10.0) * 0.5;
+        let sl = ctx.text.layout("Size (% — blank = Auto)", &lbl_style);
+        ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &sl, tokens.text_secondary());
+        ry += 18.0;
+        draw_text_input_box(
+            ctx, detail_layer, body_rect, rect(right_x, ry, half_w, 28.0),
+            "wm_ly_ew", "W %", &draft.width_text,
+            ui_state.focus == SettingsFocus::WmLayoutEntryW, blink, interactive, tokens,
+            || ui_state.focus = SettingsFocus::WmLayoutEntryW,
+        );
+        draw_text_input_box(
+            ctx, detail_layer, body_rect, rect(right_x + half_w + 10.0, ry, half_w, 28.0),
+            "wm_ly_eh", "H %", &draft.height_text,
+            ui_state.focus == SettingsFocus::WmLayoutEntryH, blink, interactive, tokens,
+            || ui_state.focus = SettingsFocus::WmLayoutEntryH,
+        );
+        ry += 36.0;
+
+        let ol = ctx.text.layout("Offset (pt)", &lbl_style);
+        ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &ol, tokens.text_secondary());
+        ry += 18.0;
+        draw_text_input_box(
+            ctx, detail_layer, body_rect, rect(right_x, ry, half_w, 28.0),
+            "wm_ly_eox", "X 0", &draft.offset_x_text,
+            ui_state.focus == SettingsFocus::WmLayoutEntryOx, blink, interactive, tokens,
+            || ui_state.focus = SettingsFocus::WmLayoutEntryOx,
+        );
+        draw_text_input_box(
+            ctx, detail_layer, body_rect, rect(right_x + half_w + 10.0, ry, half_w, 28.0),
+            "wm_ly_eoy", "Y 0", &draft.offset_y_text,
+            ui_state.focus == SettingsFocus::WmLayoutEntryOy, blink, interactive, tokens,
+            || ui_state.focus = SettingsFocus::WmLayoutEntryOy,
+        );
+        ry += 36.0;
+
+        let pl = ctx.text.layout("Position", &lbl_style);
+        ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry), &pl, tokens.text_secondary());
+        ry += 20.0;
+        let mut anc = draft.entries[draft.selected_entry].anchor;
+        if draw_anchor_grid(ctx, detail_layer, body_rect, right_x, ry, right_w, "wm_ly_anc", &mut anc, interactive, tokens) {
+            draft.entries[draft.selected_entry].anchor = anc;
+        }
+        ry += 34.0 * 3.0 + 16.0 + 14.0;
+    } else {
+        let hint_l = ctx.text.layout("Add an application to get started", &TextStyle::new(12.5).weight(Weight::Medium));
+        ctx.painter(detail_layer, body_rect).text(vec2(right_x, ry + 8.0), &hint_l, tokens.text_tertiary());
+        ry += 44.0;
+    }
+
+    let btn_y = ry.max(mon_r.max.y + 44.0);
+    let save_r = rect(content_x + content_w - 92.0, btn_y, 92.0, 32.0);
+    let cancel_r = rect(save_r.min.x - 90.0, btn_y, 80.0, 32.0);
+    if draw_pill_button(ctx, detail_layer, body_rect, cancel_r, "wm_ly_cancel", "Cancel", false, true, interactive, tokens) {
+        ui_state.wm_subview = WmSubView::Main;
+        ui_state.focus = SettingsFocus::None;
+        return SettingsAction::None;
+    }
+    let can_save = !draft.name.trim().is_empty() && !draft.entries.is_empty();
+    let save_lbl = if draft.editing_id.is_some() { "Save" } else { "Create" };
+    if draw_pill_button(ctx, detail_layer, body_rect, save_r, "wm_ly_save", save_lbl, false, can_save, interactive, tokens) {
+        draft.sync_selected_fields();
+        let id = draft.editing_id.clone().unwrap_or_else(|| {
+            format!(
+                "layout_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+        });
+        let layout = WindowLayout {
+            id: id.clone(),
+            name: draft.name.trim().to_string(),
+            use_preferred_gaps: draft.use_preferred_gaps,
+            entries: draft.entries.clone(),
+        };
+        if let Some(slot) = settings.wm_layouts.iter_mut().find(|l| l.id == id) {
+            *slot = layout;
+        } else {
+            settings.wm_layouts.push(layout);
+        }
+        ui_state.wm_subview = WmSubView::Main;
+        ui_state.focus = SettingsFocus::None;
+        return SettingsAction::simple_changed();
+    }
+
+    *y = btn_y + 52.0;
+    SettingsAction::None
 }

@@ -43,6 +43,9 @@ use crate::services::settings::{
     AppHotkeyAction, AtlasSettings, ClipboardDefaultAction, CornerStyle, EmojiPrimaryAction,
     QuicklinkEntry, SnippetEntry, ThemeStyle,
 };
+use crate::services::window_mgmt::{
+    CustomWindowCommand, WindowCommandId, WindowLayout, WmIconGlyph,
+};
 use crate::sync::MutexExt;
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CLIPBOARD_LIST_WIDTH, COMPACT_HEIGHT, HEADER_HEIGHT, LINUX_ROUNDED_RADIUS,
@@ -81,6 +84,9 @@ enum PaletteItemKind {
     CalcHistory(CalcHistoryEntry),
     App(AppEntry),
     Command(BuiltinCommand),
+    WindowMgmt(WindowCommandId),
+    CustomWindowCommand(CustomWindowCommand),
+    WindowLayout(WindowLayout),
     Quicklink(QuicklinkEntry),
     Snippet(SnippetEntry),
     File(SearchHit),
@@ -200,6 +206,7 @@ enum ClipboardModal {
 struct ToastHud {
     message: String,
     accent: Color,
+    icon_key: Option<String>,
     until: f64,
 }
 
@@ -509,20 +516,23 @@ impl AtlasApp {
     }
 
     fn open_settings_window(&mut self, tab: Option<SettingsTab>, ctx: &mut Context) {
-        if let Some(t) = tab {
-            let _ = std::fs::write(
-                self.data_dir.join("settings_tab.txt"),
-                crate::ui::settings_window::settings_tab_slug(t),
-            );
+        self.open_settings_window_slug(
+            tab.map(crate::ui::settings_window::settings_tab_slug),
+            ctx,
+        );
+    }
+
+    fn open_settings_window_slug(&mut self, tab_slug: Option<&str>, ctx: &mut Context) {
+        if let Some(slug) = tab_slug {
+            let _ = std::fs::write(self.data_dir.join("settings_tab.txt"), slug);
         }
         if !crate::platform::os::focus_existing_settings_window()
             && let Ok(exe) = std::env::current_exe()
         {
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--settings");
-            if let Some(t) = tab {
-                cmd.arg("--tab")
-                    .arg(crate::ui::settings_window::settings_tab_slug(t));
+            if let Some(slug) = tab_slug {
+                cmd.arg("--tab").arg(slug);
             }
             let _ = cmd.spawn();
         }
@@ -590,6 +600,7 @@ impl AtlasApp {
         self.toast = Some(ToastHud {
             message: msg.into(),
             accent: Color::hex(0x34D399),
+            icon_key: None,
             until: now + 2.2,
         });
     }
@@ -598,7 +609,17 @@ impl AtlasApp {
         self.toast = Some(ToastHud {
             message: msg.into(),
             accent: Color::hex(0xF87171),
+            icon_key: None,
             until: now + 2.2,
+        });
+    }
+
+    fn show_wm_error_toast(&mut self, msg: impl Into<String>, icon_key: Option<String>, now: f64) {
+        self.toast = Some(ToastHud {
+            message: msg.into(),
+            accent: Color::hex(0xF87171),
+            icon_key,
+            until: now + 2.6,
         });
     }
 
@@ -751,6 +772,26 @@ impl AtlasApp {
             },
             PaletteItemKind::Command(cmd) => {
                 let (w, h, rgba) = nucleo_icons::render_command_icon(cmd.id);
+                let id = ctx.add_image(w, h, rgba);
+                self.gpu_icons.insert(key.clone(), id);
+                return Some(id);
+            }
+            PaletteItemKind::WindowMgmt(cmd) => {
+                let (w, h, rgba) = nucleo_icons::render_wm_command_icon(cmd.icon_glyph());
+                let id = ctx.add_image(w, h, rgba);
+                self.gpu_icons.insert(key.clone(), id);
+                return Some(id);
+            }
+            PaletteItemKind::CustomWindowCommand(_) => {
+                let (w, h, rgba) =
+                    nucleo_icons::render_wm_command_icon(WmIconGlyph::Box(0.16, 0.16, 0.68, 0.68));
+                let id = ctx.add_image(w, h, rgba);
+                self.gpu_icons.insert(key.clone(), id);
+                return Some(id);
+            }
+            PaletteItemKind::WindowLayout(_) => {
+                let (w, h, rgba) =
+                    nucleo_icons::render_wm_command_icon(WmIconGlyph::CreateLayout);
                 let id = ctx.add_image(w, h, rgba);
                 self.gpu_icons.insert(key.clone(), id);
                 return Some(id);
@@ -1005,7 +1046,7 @@ impl AtlasApp {
                 };
 
                 if !q.is_empty() {
-                    // Unified Raycast-style "Results" ranking across Apps & Commands
+                    // Unified Raycast-style "Results" ranking across Apps, Commands & Window Management
                     let mut combined: Vec<(i32, PaletteItem)> = Vec::new();
                     for (score, app) in matched_apps.into_iter().take(14) {
                         combined.push((score, make_app_item(&self.settings, app)));
@@ -1013,13 +1054,134 @@ impl AtlasApp {
                     for (score, cmd) in matched_cmds {
                         combined.push((score, make_cmd_item(&self.settings, cmd)));
                     }
+                    if self.settings.enabled_window_mgmt {
+                        let q_low = q.to_ascii_lowercase();
+                        for &wm_cmd in WindowCommandId::ALL {
+                            let key = wm_cmd.item_key();
+                            if !self.settings.is_item_enabled(&key) {
+                                continue;
+                            }
+                            let al = self.settings.alias_for(&key);
+                            let alias_score = if !al.is_empty() {
+                                if al.eq_ignore_ascii_case(q) {
+                                    Some(2500)
+                                } else if al.to_ascii_lowercase().starts_with(&q_low) {
+                                    Some(1800)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let s1 = fuzzy_score(q, wm_cmd.title()).filter(|&s| s >= min_score);
+                            let s2 = fuzzy_score(q, wm_cmd.keywords())
+                                .map(|s| s - 90)
+                                .filter(|&s| s >= min_score);
+                            let Some(base) = alias_score.max(s1.max(s2)) else {
+                                continue;
+                            };
+                            let frec = self.frecency.bonus(&key);
+                            let hk = self.settings.hotkey_for(&key);
+                            combined.push((
+                                base + frec / 2,
+                                PaletteItem {
+                                    id: key,
+                                    title: wm_cmd.title().into(),
+                                    subtitle: "Window Management".into(),
+                                    alias: (!al.is_empty()).then(|| al.to_string()),
+                                    hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                                    kind_label: "Command".into(),
+                                    fallback_icon: Icon::Window,
+                                    tint_index: 4,
+                                    native_icon_key: Some(wm_cmd.icon_key()),
+                                    kind: PaletteItemKind::WindowMgmt(wm_cmd),
+                                },
+                            ));
+                        }
+                        for custom in &self.settings.wm_custom_commands {
+                            let key = custom.item_key();
+                            if !self.settings.is_item_enabled(&key) {
+                                continue;
+                            }
+                            let al = self.settings.alias_for(&key);
+                            let alias_score = if !al.is_empty() && al.eq_ignore_ascii_case(q) {
+                                Some(2500)
+                            } else if !al.is_empty() && al.to_ascii_lowercase().starts_with(&q_low) {
+                                Some(1800)
+                            } else {
+                                None
+                            };
+                            let s1 = fuzzy_score(q, &custom.name).filter(|&s| s >= min_score);
+                            let s2 = fuzzy_score(q, "window management custom command")
+                                .map(|s| s - 100)
+                                .filter(|&s| s >= min_score);
+                            let Some(base) = alias_score.max(s1.max(s2)) else {
+                                continue;
+                            };
+                            let frec = self.frecency.bonus(&key);
+                            let hk = self.settings.hotkey_for(&key);
+                            combined.push((
+                                base + frec / 2,
+                                PaletteItem {
+                                    id: key,
+                                    title: custom.name.clone(),
+                                    subtitle: "Window Management".into(),
+                                    alias: (!al.is_empty()).then(|| al.to_string()),
+                                    hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                                    kind_label: "Command".into(),
+                                    fallback_icon: Icon::Window,
+                                    tint_index: 4,
+                                    native_icon_key: Some("wm_icon:custom".into()),
+                                    kind: PaletteItemKind::CustomWindowCommand(custom.clone()),
+                                },
+                            ));
+                        }
+                        for layout in &self.settings.wm_layouts {
+                            let key = layout.item_key();
+                            if !self.settings.is_item_enabled(&key) {
+                                continue;
+                            }
+                            let al = self.settings.alias_for(&key);
+                            let alias_score = if !al.is_empty() && al.eq_ignore_ascii_case(q) {
+                                Some(2500)
+                            } else if !al.is_empty() && al.to_ascii_lowercase().starts_with(&q_low) {
+                                Some(1800)
+                            } else {
+                                None
+                            };
+                            let s1 = fuzzy_score(q, &layout.name).filter(|&s| s >= min_score);
+                            let s2 = fuzzy_score(q, "window management layout")
+                                .map(|s| s - 100)
+                                .filter(|&s| s >= min_score);
+                            let Some(base) = alias_score.max(s1.max(s2)) else {
+                                continue;
+                            };
+                            let frec = self.frecency.bonus(&key);
+                            let hk = self.settings.hotkey_for(&key);
+                            combined.push((
+                                base + frec / 2,
+                                PaletteItem {
+                                    id: key,
+                                    title: layout.name.clone(),
+                                    subtitle: "Window Management".into(),
+                                    alias: (!al.is_empty()).then(|| al.to_string()),
+                                    hotkey: (!hk.is_empty()).then(|| hk.to_string()),
+                                    kind_label: "Layout".into(),
+                                    fallback_icon: Icon::Grid,
+                                    tint_index: 4,
+                                    native_icon_key: Some("wm_icon:layout".into()),
+                                    kind: PaletteItemKind::WindowLayout(layout.clone()),
+                                },
+                            ));
+                        }
+                    }
                     combined.sort_by(|a, b| {
                         b.0.cmp(&a.0)
                             .then_with(|| a.1.title.to_ascii_lowercase().cmp(&b.1.title.to_ascii_lowercase()))
                     });
                     if !combined.is_empty() {
                         self.rows.push(RowEntry::Section("Results".into()));
-                        for (_, item) in combined {
+                        for (_, item) in combined.into_iter().take(48) {
                             let idx = self.items.len();
                             self.items.push(item);
                             self.rows.push(RowEntry::Item(idx));
@@ -1370,7 +1532,10 @@ impl AtlasApp {
             }
             PaletteItemKind::CalcHistory(_) => Cow::Borrowed("Copy Answer"),
             PaletteItemKind::App(_) => Cow::Borrowed("Open Application"),
-            PaletteItemKind::Command(_) => Cow::Borrowed("Open Command"),
+            PaletteItemKind::Command(_)
+            | PaletteItemKind::WindowMgmt(_)
+            | PaletteItemKind::CustomWindowCommand(_) => Cow::Borrowed("Open Command"),
+            PaletteItemKind::WindowLayout(_) => Cow::Borrowed("Apply Layout"),
             PaletteItemKind::Quicklink(_) => Cow::Borrowed("Open Quicklink"),
             PaletteItemKind::Snippet(_) => {
                 if let Some(app) = crate::platform::os::previous_foreground_app_name()
@@ -2560,6 +2725,18 @@ impl AtlasApp {
                 }
             }
             PaletteItemKind::Command(_) => {}
+            PaletteItemKind::WindowMgmt(_)
+            | PaletteItemKind::CustomWindowCommand(_)
+            | PaletteItemKind::WindowLayout(_) => {
+                actions.push(ContextAction {
+                    title: "Configure Window Management".into(),
+                    shortcut: "Ctrl Alt ,",
+                    icon: Icon::Sliders,
+                    destructive: false,
+                    starts_section: true,
+                    effect: ActionEffect::OpenSettingsTab(SettingsTab::WindowManagement),
+                });
+            }
         }
         actions
     }
@@ -2663,6 +2840,45 @@ impl AtlasApp {
                 ctx.copy_text(&sn.content);
                 self.hide(ctx);
                 crate::platform::os::paste_into_previous_window();
+            }
+            PaletteItemKind::WindowMgmt(wm_cmd) => {
+                self.frecency.record(&wm_cmd.item_key());
+                self.run_window_command(wm_cmd, true, ctx);
+            }
+            PaletteItemKind::CustomWindowCommand(custom) => {
+                self.frecency.record(&custom.item_key());
+                let cfg = self.settings.wm_config();
+                match crate::platform::os::execute_custom_window_command(&custom, &cfg, true) {
+                    Ok(Some(msg)) => {
+                        self.hide(ctx);
+                        self.show_toast(msg, Icon::Check, ctx.time);
+                    }
+                    Ok(None) => self.hide(ctx),
+                    Err(err) => {
+                        self.show_wm_error_toast(
+                            err.message(),
+                            Some("wm_icon:custom".into()),
+                            ctx.time,
+                        );
+                    }
+                }
+            }
+            PaletteItemKind::WindowLayout(layout) => {
+                self.frecency.record(&layout.item_key());
+                let cfg = self.settings.wm_config();
+                match crate::platform::os::execute_window_layout(&layout, &cfg) {
+                    Ok(msg) => {
+                        self.hide(ctx);
+                        self.show_toast(msg, Icon::Check, ctx.time);
+                    }
+                    Err(err) => {
+                        self.show_wm_error_toast(
+                            err.message(),
+                            Some("wm_icon:layout".into()),
+                            ctx.time,
+                        );
+                    }
+                }
             }
             PaletteItemKind::Command(cmd) => {
                 self.frecency.record(&format!("cmd:{:?}", cmd.id));
@@ -3216,6 +3432,7 @@ impl AtlasApp {
     }
 
     fn show(&mut self, ctx: &mut Context) {
+        crate::platform::os::capture_foreground_window();
         self.visible = true;
         ctx.set_popup(Id::new(MENU_POPUP_KEY), false);
         ctx.set_popup(Id::new(ACTIONS_POPUP_KEY), false);
@@ -3416,6 +3633,17 @@ impl AtlasApp {
                     PaletteMode::CalculatorHistory => SettingsTab::Calculator,
                     PaletteMode::FileSearch => SettingsTab::FileSearch,
                     PaletteMode::EmojiPicker => SettingsTab::Emoji,
+                    PaletteMode::Root => match self.items.get(self.selected).map(|i| &i.kind) {
+                        Some(
+                            PaletteItemKind::WindowMgmt(_)
+                            | PaletteItemKind::CustomWindowCommand(_)
+                            | PaletteItemKind::WindowLayout(_),
+                        ) => SettingsTab::WindowManagement,
+                        Some(PaletteItemKind::Calculator(_) | PaletteItemKind::CalcHistory(_)) => {
+                            SettingsTab::Calculator
+                        }
+                        _ => SettingsTab::General,
+                    },
                     _ => SettingsTab::General,
                 };
                 self.open_settings_tab(tab, ctx);
@@ -4563,9 +4791,117 @@ impl AtlasApp {
         }
     }
 
+    fn run_window_command(
+        &mut self,
+        cmd: WindowCommandId,
+        from_launcher: bool,
+        ctx: &mut Context,
+    ) {
+        match cmd {
+            WindowCommandId::CreateCommand => {
+                self.open_settings_window_slug(Some("window-management:create-command"), ctx);
+                return;
+            }
+            WindowCommandId::CreateLayout => {
+                self.open_settings_window_slug(Some("window-management:create-layout"), ctx);
+                return;
+            }
+            WindowCommandId::SaveCurrentLayout => {
+                let name = format!("Layout {}", self.settings.wm_layouts.len() + 1);
+                match crate::platform::os::capture_active_display_layout(name) {
+                    Ok(layout) => {
+                        let count = layout.entries.len();
+                        let lname = layout.name.clone();
+                        self.settings.wm_layouts.push(layout);
+                        self.save_settings();
+                        self.last_query_key.push('!');
+                        self.show_toast(
+                            format!("Saved \"{lname}\" ({count} windows)"),
+                            Icon::Check,
+                            ctx.time,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_wm_error_toast(err.message(), Some(cmd.icon_key()), ctx.time);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let cfg = self.settings.wm_config();
+        match crate::platform::os::execute_window_command(cmd, &cfg, from_launcher) {
+            Ok(Some(msg)) => {
+                if from_launcher {
+                    self.hide(ctx);
+                }
+                self.show_toast(msg, Icon::Check, ctx.time);
+            }
+            Ok(None) => {
+                if from_launcher {
+                    self.hide(ctx);
+                }
+            }
+            Err(err) => {
+                self.show_wm_error_toast(err.message(), Some(cmd.icon_key()), ctx.time);
+            }
+        }
+    }
+
     /// Handles global launcher toggle OR direct per-command / per-app global hotkeys.
     fn handle_global_hotkey_trigger(&mut self, ctx: &mut Context) {
         if let Some(target) = crate::platform::os::take_pending_hotkey_target() {
+            if let Some(slug) = target.strip_prefix("wm:") {
+                if self.settings.enabled_window_mgmt
+                    && let Some(wm_cmd) = WindowCommandId::from_slug(slug)
+                {
+                    self.run_window_command(wm_cmd, false, ctx);
+                }
+                return;
+            }
+            if let Some(cid) = target.strip_prefix("wm_custom:") {
+                if self.settings.enabled_window_mgmt
+                    && let Some(custom) = self
+                        .settings
+                        .wm_custom_commands
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .cloned()
+                {
+                    let cfg = self.settings.wm_config();
+                    if let Err(err) =
+                        crate::platform::os::execute_custom_window_command(&custom, &cfg, false)
+                    {
+                        self.show_wm_error_toast(
+                            err.message(),
+                            Some("wm_icon:custom".into()),
+                            ctx.time,
+                        );
+                    }
+                }
+                return;
+            }
+            if let Some(lid) = target.strip_prefix("wm_layout:") {
+                if self.settings.enabled_window_mgmt
+                    && let Some(layout) = self
+                        .settings
+                        .wm_layouts
+                        .iter()
+                        .find(|l| l.id == lid)
+                        .cloned()
+                {
+                    let cfg = self.settings.wm_config();
+                    if let Err(err) = crate::platform::os::execute_window_layout(&layout, &cfg) {
+                        self.show_wm_error_toast(
+                            err.message(),
+                            Some("wm_icon:layout".into()),
+                            ctx.time,
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(cmd_name) = target.strip_prefix("cmd:") {
                 match cmd_name {
                     "ClipboardHistory" => {
@@ -7831,23 +8167,47 @@ impl AtlasApp {
                         }
                     }
                 }
-                let pill_w = (lbl.size.x + 42.0).min(screen.width() - 24.0);
-                let pill_h = 34.0;
+                let toast_img = hud
+                    .icon_key
+                    .as_ref()
+                    .and_then(|k| self.gpu_icons.get(k).copied());
+                let leading_w = if toast_img.is_some() { 34.0 } else { 30.0 };
+                let pill_w = (lbl.size.x + leading_w + 16.0).min(screen.width() - 24.0);
+                let pill_h = if toast_img.is_some() { 38.0 } else { 34.0 };
                 let pill_r =
                     Rect::from_center_size(vec2(screen.center().x, center_y), vec2(pill_w, pill_h));
-                let mut g = Glass::new(pill_r, tokens.capsule_corner(), tokens.floating_glass());
+                let corner = if toast_img.is_some() {
+                    Corner::Radius(10.0)
+                } else {
+                    tokens.capsule_corner()
+                };
+                let mut g = Glass::new(pill_r, corner, tokens.floating_glass());
                 g.darkness = if self.settings.dark { 1.0 } else { 0.0 };
                 ctx.prepare_glass(Id::new("glass_toast"), &mut g, false);
                 let mut p = ctx.painter(toast_layer, screen);
-                tokens.draw_glass_surface(&mut p, &g, pill_r, tokens.capsule_corner());
-                // Subtle accent wash + glowing Raycast-style status dot
-                p.fill(pill_r, tokens.capsule_corner(), hud.accent.fade(0.14));
-                p.stroke(pill_r, tokens.capsule_corner(), 0.85, hud.accent.fade(0.32));
-                let dot_c = vec2(pill_r.min.x + 17.0, pill_r.center().y);
-                p.fill(Rect::from_center_size(dot_c, vec2(12.0, 12.0)), Corner::Capsule, hud.accent.fade(0.28));
-                p.fill(Rect::from_center_size(dot_c, vec2(6.5, 6.5)), Corner::Capsule, hud.accent);
+                tokens.draw_glass_surface(&mut p, &g, pill_r, corner);
+                // Subtle accent wash + Raycast-style status icon or glowing dot
+                p.fill(pill_r, corner, hud.accent.fade(if toast_img.is_some() { 0.20 } else { 0.14 }));
+                p.stroke(pill_r, corner, 0.9, hud.accent.fade(0.38));
+                if let Some(img_id) = toast_img {
+                    let ir = Rect::from_center_size(
+                        vec2(pill_r.min.x + 19.0, pill_r.center().y),
+                        vec2(18.0, 18.0),
+                    );
+                    p.image(
+                        ir,
+                        Corner::Radius(4.0),
+                        img_id,
+                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                        Color::WHITE,
+                    );
+                } else {
+                    let dot_c = vec2(pill_r.min.x + 17.0, pill_r.center().y);
+                    p.fill(Rect::from_center_size(dot_c, vec2(12.0, 12.0)), Corner::Capsule, hud.accent.fade(0.28));
+                    p.fill(Rect::from_center_size(dot_c, vec2(6.5, 6.5)), Corner::Capsule, hud.accent);
+                }
                 p.text(
-                    vec2(pill_r.min.x + 30.0, pill_r.center().y - lbl.size.y * 0.5),
+                    vec2(pill_r.min.x + leading_w, pill_r.center().y - lbl.size.y * 0.5),
                     &lbl,
                     tokens.text_primary(),
                 );

@@ -55,12 +55,12 @@ fn main() -> Result<(), String> {
 
     // Standalone Settings taskbar window (`atlas --settings [--tab <tab>]`)
     if args.iter().any(|a| a == "--settings") {
-        let initial_tab = args
+        let initial_tab_slug = args
             .iter()
             .position(|a| a == "--tab")
             .and_then(|i| args.get(i + 1))
-            .and_then(|s| ui::settings_window::parse_settings_tab_arg(s));
-        return ui::settings_window::run_settings_window(dir, initial_tab);
+            .cloned();
+        return ui::settings_window::run_settings_window(dir, initial_tab_slug);
     }
 
     // Unix IPC CLI flags (`--toggle`, `--cmd <id>`) and single-instance parity
@@ -77,7 +77,12 @@ fn main() -> Result<(), String> {
             let Some(cmd_id) = args.get(idx + 1) else {
                 return Err("Missing command id after --cmd".into());
             };
-            let payload = if cmd_id.starts_with("cmd:") || cmd_id.starts_with("app:") {
+            let payload = if cmd_id.starts_with("cmd:")
+                || cmd_id.starts_with("app:")
+                || cmd_id.starts_with("wm:")
+                || cmd_id.starts_with("wm_custom:")
+                || cmd_id.starts_with("wm_layout:")
+            {
                 cmd_id.clone()
             } else {
                 format!("cmd:{cmd_id}")

@@ -2809,6 +2809,483 @@ pub fn ensure_linux_desktop_icon(rgba: &[u8], w: u32, h: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Window Management (Hyprland / Sway / X11 EWMH)
+// ---------------------------------------------------------------------------
+
+use crate::services::window_mgmt::{
+    CustomWindowCommand, ScreenRect, WindowAnchor, WindowCommandId, WindowCycling, WindowLayout,
+    WindowLayoutEntry, WindowManageError, WindowMgmtConfig, compute_custom_rect,
+    compute_proportional_display_rect, compute_target_rect, next_cycle_step, rects_nearly_equal,
+};
+
+#[derive(Clone, Copy)]
+struct LinuxSavedWindowState {
+    rect: ScreenRect,
+    was_floating: bool,
+}
+
+fn linux_wm_undo() -> &'static Mutex<HashMap<String, Vec<LinuxSavedWindowState>>> {
+    static HIST: OnceLock<Mutex<HashMap<String, Vec<LinuxSavedWindowState>>>> = OnceLock::new();
+    HIST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hash_win_id(id: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hypr_monitors_work_areas() -> Vec<(i64, ScreenRect)> {
+    let Some(out) = run_stdout("hyprctl", &["monitors", "-j"]) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut res = Vec::new();
+    for m in arr {
+        let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.5);
+        let x = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let y = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let pw = m.get("width").and_then(|v| v.as_f64()).unwrap_or(1920.0);
+        let ph = m.get("height").and_then(|v| v.as_f64()).unwrap_or(1080.0);
+        let lw = (pw / scale).round() as i32;
+        let lh = (ph / scale).round() as i32;
+        let reserved = m
+            .get("reserved")
+            .and_then(|v| v.as_array())
+            .map(|r| {
+                (
+                    r.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    r.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    r.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    r.get(3).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+        res.push((
+            id,
+            ScreenRect {
+                x: x + reserved.0,
+                y: y + reserved.1,
+                w: (lw - reserved.0 - reserved.2).max(160),
+                h: (lh - reserved.1 - reserved.3).max(120),
+            },
+        ));
+    }
+    res.sort_by_key(|(_, r)| (r.x, r.y));
+    res
+}
+
+fn hypr_target_client(use_previous_window: bool) -> Option<serde_json::Value> {
+    if use_previous_window
+        && let Ok(g) = prev_hypr_address().lock()
+        && let Some(addr) = g.as_ref()
+        && let Some(out) = run_stdout("hyprctl", &["clients", "-j"])
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&out)
+        && let Some(c) = arr
+            .into_iter()
+            .find(|c| c.get("address").and_then(|v| v.as_str()) == Some(addr.as_str()))
+    {
+        return Some(c);
+    }
+    let out = run_stdout("hyprctl", &["activewindow", "-j"])?;
+    let val = serde_json::from_str::<serde_json::Value>(&out).ok()?;
+    let addr = val.get("address").and_then(|v| v.as_str()).unwrap_or("");
+    if addr.is_empty() || addr == "0x0" {
+        return None;
+    }
+    let cls = val
+        .get("class")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if cls.contains("atlas") {
+        return None;
+    }
+    Some(val)
+}
+
+fn hypr_client_rect(c: &serde_json::Value) -> ScreenRect {
+    let at = c.get("at").and_then(|v| v.as_array());
+    let sz = c.get("size").and_then(|v| v.as_array());
+    ScreenRect {
+        x: at.and_then(|a| a.first()).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        y: at.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        w: sz.and_then(|a| a.first()).and_then(|v| v.as_i64()).unwrap_or(800) as i32,
+        h: sz.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(600) as i32,
+    }
+}
+
+fn hypr_apply_rect(addr: &str, target: ScreenRect, ensure_floating: bool) {
+    let sel = format!("address:{addr}");
+    if ensure_floating {
+        let _ = run_stdout("hyprctl", &["dispatch", "setfloating", &sel]);
+    }
+    let sz = format!("exact {} {},{sel}", target.w.max(120), target.h.max(80));
+    let mv = format!("exact {} {},{sel}", target.x, target.y);
+    let _ = run_stdout("hyprctl", &["dispatch", "resizewindowpixel", &sz]);
+    let _ = run_stdout("hyprctl", &["dispatch", "movewindowpixel", &mv]);
+    let _ = run_stdout("hyprctl", &["dispatch", "focuswindow", &sel]);
+}
+
+pub fn active_display_work_size() -> (i32, i32) {
+    if is_hyprland() {
+        let mons = hypr_monitors_work_areas();
+        if let Some((_, r)) = mons.first() {
+            return (r.w, r.h);
+        }
+    }
+    (1920, 1040)
+}
+
+/// Captures the currently focused external window before Atlas opens (Hyprland).
+pub fn capture_foreground_window() {
+    if !is_hyprland() {
+        return;
+    }
+    if let Some(out) = run_stdout("hyprctl", &["activewindow", "-j"])
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&out)
+    {
+        let cls = val
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if cls.contains("atlas") {
+            return;
+        }
+        let addr = val.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        if let Ok(mut g) = prev_hypr_address().lock() {
+            *g = (!addr.is_empty() && addr != "0x0").then(|| addr.to_string());
+        }
+    }
+}
+
+/// Executes a built-in Window Management command on Hyprland, Sway, or X11.
+pub fn execute_window_command(
+    cmd: WindowCommandId,
+    cfg: &WindowMgmtConfig,
+    use_previous_window: bool,
+) -> Result<Option<String>, WindowManageError> {
+    if is_hyprland() {
+        let client = hypr_target_client(use_previous_window)
+            .ok_or(WindowManageError::NoFocusedWindow)?;
+        let addr = client
+            .get("address")
+            .and_then(|v| v.as_str())
+            .ok_or(WindowManageError::NoFocusedWindow)?
+            .to_string();
+        let sel = format!("address:{addr}");
+        let cur = hypr_client_rect(&client);
+        let was_floating = client.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pinned = client.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        match cmd {
+            WindowCommandId::Minimize => {
+                let _ = run_stdout("hyprctl", &["dispatch", "movetoworkspacesilent", &format!("special:minimized,{sel}")]);
+                return Ok(None);
+            }
+            WindowCommandId::MinimizeOnThisDisplay => {
+                let _ = run_stdout("hyprctl", &["dispatch", "movetoworkspacesilent", &format!("special:minimized,{sel}")]);
+                return Ok(Some("Minimized window to special workspace".into()));
+            }
+            WindowCommandId::ToggleAlwaysOnTop => {
+                if !was_floating {
+                    let _ = run_stdout("hyprctl", &["dispatch", "setfloating", &sel]);
+                }
+                let _ = run_stdout("hyprctl", &["dispatch", "pin", &sel]);
+                return Ok(Some(if pinned {
+                    "Unpinned window".into()
+                } else {
+                    "Pinned window on top".into()
+                }));
+            }
+            WindowCommandId::Restore => {
+                let saved = linux_wm_undo()
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.get_mut(&addr).and_then(Vec::pop))
+                    .ok_or(WindowManageError::NoPreviousState)?;
+                if !saved.was_floating {
+                    let _ = run_stdout("hyprctl", &["dispatch", "settiled", &sel]);
+                } else {
+                    hypr_apply_rect(&addr, saved.rect, true);
+                }
+                return Ok(None);
+            }
+            WindowCommandId::MoveToNextDisplay | WindowCommandId::MoveToPreviousDisplay => {
+                let mons = hypr_monitors_work_areas();
+                if mons.len() <= 1 {
+                    return Err(WindowManageError::SingleDisplay);
+                }
+                let cur_mon = client.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0);
+                let cur_idx = mons.iter().position(|(id, _)| *id == cur_mon).unwrap_or(0);
+                let dst_idx = if cmd == WindowCommandId::MoveToNextDisplay {
+                    (cur_idx + 1) % mons.len()
+                } else {
+                    (cur_idx + mons.len() - 1) % mons.len()
+                };
+                if let Ok(mut hist) = linux_wm_undo().lock() {
+                    hist.entry(addr.clone()).or_default().push(LinuxSavedWindowState {
+                        rect: cur,
+                        was_floating,
+                    });
+                }
+                let dst = compute_proportional_display_rect(mons[cur_idx].1, mons[dst_idx].1, cur);
+                hypr_apply_rect(&addr, dst, true);
+                return Ok(None);
+            }
+            WindowCommandId::FocusNextAppWindow | WindowCommandId::FocusPreviousAppWindow => {
+                let cls = client.get("class").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(out) = run_stdout("hyprctl", &["clients", "-j"])
+                    && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&out)
+                {
+                    let same: Vec<String> = arr
+                        .iter()
+                        .filter(|c| c.get("class").and_then(|v| v.as_str()) == Some(cls))
+                        .filter_map(|c| c.get("address").and_then(|v| v.as_str()).map(String::from))
+                        .collect();
+                    if same.len() > 1 {
+                        let idx = same.iter().position(|a| a == &addr).unwrap_or(0);
+                        let next = if cmd == WindowCommandId::FocusNextAppWindow {
+                            (idx + 1) % same.len()
+                        } else {
+                            (idx + same.len() - 1) % same.len()
+                        };
+                        let _ = run_stdout("hyprctl", &["dispatch", "focuswindow", &format!("address:{}", same[next])]);
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some("No other window for this app".into()));
+            }
+            _ => {}
+        }
+
+        let mons = hypr_monitors_work_areas();
+        let cur_mon = client.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cur_idx = mons.iter().position(|(id, _)| *id == cur_mon).unwrap_or(0);
+        let mut work = mons
+            .get(cur_idx)
+            .map(|(_, r)| *r)
+            .unwrap_or(ScreenRect { x: 0, y: 0, w: 1920, h: 1040 });
+
+        let step = if cfg.cycling == WindowCycling::CycleDisplays && cmd.is_half_command() {
+            if let Some(cand) = compute_target_rect(work, cur, cmd, cfg, 0)
+                && rects_nearly_equal(cur, cand, 16)
+                && mons.len() > 1
+            {
+                work = mons[(cur_idx + 1) % mons.len()].1;
+            }
+            0
+        } else {
+            next_cycle_step(hash_win_id(&addr), cmd, cfg.cycling)
+        };
+
+        let target = compute_target_rect(work, cur, cmd, cfg, step)
+            .ok_or(WindowManageError::NoFocusedWindow)?;
+        if let Ok(mut hist) = linux_wm_undo().lock() {
+            hist.entry(addr.clone()).or_default().push(LinuxSavedWindowState {
+                rect: cur,
+                was_floating,
+            });
+        }
+        hypr_apply_rect(&addr, target, true);
+        return Ok(None);
+    }
+
+    // X11 fallback via xdotool / wmctrl
+    if command_exists("xdotool") && command_exists("wmctrl") {
+        let wid = run_stdout("xdotool", &["getactivewindow"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or(WindowManageError::NoFocusedWindow)?;
+        let work = ScreenRect { x: 0, y: 0, w: 1920, h: 1040 };
+        let cur = ScreenRect { x: 100, y: 100, w: 900, h: 640 };
+        if cmd == WindowCommandId::ToggleAlwaysOnTop {
+            let _ = run_stdout("wmctrl", &["-i", "-r", &wid, "-b", "toggle,above"]);
+            return Ok(Some("Toggled always on top".into()));
+        }
+        if cmd == WindowCommandId::Minimize {
+            let _ = run_stdout("xdotool", &["windowminimize", &wid]);
+            return Ok(None);
+        }
+        if let Some(target) = compute_target_rect(work, cur, cmd, cfg, 0) {
+            let mvarg = format!("0,{},{},{},{}", target.x, target.y, target.w, target.h);
+            let _ = run_stdout("wmctrl", &["-i", "-r", &wid, "-b", "remove,maximized_vert,maximized_horz"]);
+            let _ = run_stdout("wmctrl", &["-i", "-r", &wid, "-e", &mvarg]);
+            return Ok(None);
+        }
+    }
+
+    Err(WindowManageError::Unsupported(
+        "Window management requires Hyprland or X11 (wmctrl/xdotool)".into(),
+    ))
+}
+
+pub fn execute_custom_window_command(
+    custom: &CustomWindowCommand,
+    cfg: &WindowMgmtConfig,
+    use_previous_window: bool,
+) -> Result<Option<String>, WindowManageError> {
+    if is_hyprland() {
+        let client = hypr_target_client(use_previous_window)
+            .ok_or(WindowManageError::NoFocusedWindow)?;
+        let addr = client
+            .get("address")
+            .and_then(|v| v.as_str())
+            .ok_or(WindowManageError::NoFocusedWindow)?
+            .to_string();
+        let cur = hypr_client_rect(&client);
+        let was_floating = client.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mons = hypr_monitors_work_areas();
+        let cur_mon = client.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0);
+        let work = mons
+            .iter()
+            .find(|(id, _)| *id == cur_mon)
+            .map(|(_, r)| *r)
+            .unwrap_or(ScreenRect { x: 0, y: 0, w: 1920, h: 1040 });
+        let target = compute_custom_rect(
+            work,
+            cur,
+            custom.width_pct,
+            custom.height_pct,
+            custom.offset_x,
+            custom.offset_y,
+            custom.anchor,
+            custom.use_preferred_gaps,
+            cfg,
+        );
+        if let Ok(mut hist) = linux_wm_undo().lock() {
+            hist.entry(addr.clone()).or_default().push(LinuxSavedWindowState {
+                rect: cur,
+                was_floating,
+            });
+        }
+        hypr_apply_rect(&addr, target, true);
+        return Ok(None);
+    }
+    Err(WindowManageError::Unsupported(
+        "Custom window commands require Hyprland".into(),
+    ))
+}
+
+pub fn capture_active_display_layout(name: String) -> Result<WindowLayout, WindowManageError> {
+    if !is_hyprland() {
+        return Err(WindowManageError::Unsupported(
+            "Save Current Layout requires Hyprland on Linux".into(),
+        ));
+    }
+    let mons = hypr_monitors_work_areas();
+    let work = mons
+        .first()
+        .map(|(_, r)| *r)
+        .unwrap_or(ScreenRect { x: 0, y: 0, w: 1920, h: 1040 });
+    let out = run_stdout("hyprctl", &["clients", "-j"]).ok_or(WindowManageError::NoFocusedWindow)?;
+    let arr = serde_json::from_str::<serde_json::Value>(&out)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut entries = Vec::new();
+    for c in arr {
+        let cls = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        if cls.is_empty() || cls.to_ascii_lowercase().contains("atlas") {
+            continue;
+        }
+        let r = hypr_client_rect(&c);
+        if r.w < 120 || r.h < 100 {
+            continue;
+        }
+        entries.push(WindowLayoutEntry {
+            app_name: cls.to_string(),
+            launch_target: cls.to_string(),
+            exe_hint: cls.to_string(),
+            width_pct: Some(((r.w as f32 / work.w as f32) * 100.0).clamp(10.0, 100.0).round()),
+            height_pct: Some(((r.h as f32 / work.h as f32) * 100.0).clamp(10.0, 100.0).round()),
+            offset_x: (r.x - work.x).clamp(0, work.w),
+            offset_y: (r.y - work.y).clamp(0, work.h),
+            anchor: WindowAnchor::TopLeft,
+        });
+        if entries.len() >= 8 {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return Err(WindowManageError::NoFocusedWindow);
+    }
+    let id = format!(
+        "layout_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    Ok(WindowLayout {
+        id,
+        name,
+        use_preferred_gaps: false,
+        entries,
+    })
+}
+
+pub fn execute_window_layout(
+    layout: &WindowLayout,
+    cfg: &WindowMgmtConfig,
+) -> Result<String, WindowManageError> {
+    if !is_hyprland() {
+        return Err(WindowManageError::Unsupported(
+            "Window Layouts require Hyprland on Linux".into(),
+        ));
+    }
+    let mons = hypr_monitors_work_areas();
+    let work = mons
+        .first()
+        .map(|(_, r)| *r)
+        .unwrap_or(ScreenRect { x: 0, y: 0, w: 1920, h: 1040 });
+    let out = run_stdout("hyprctl", &["clients", "-j"]).unwrap_or_default();
+    let clients = serde_json::from_str::<serde_json::Value>(&out)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut positioned = 0usize;
+    for entry in &layout.entries {
+        if let Some(c) = clients.iter().find(|c| {
+            c.get("class")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cl| cl.eq_ignore_ascii_case(&entry.app_name) || cl.eq_ignore_ascii_case(&entry.exe_hint))
+        }) && let Some(addr) = c.get("address").and_then(|v| v.as_str())
+        {
+            let cur = hypr_client_rect(c);
+            let target = compute_custom_rect(
+                work,
+                cur,
+                entry.width_pct,
+                entry.height_pct,
+                entry.offset_x,
+                entry.offset_y,
+                entry.anchor,
+                layout.use_preferred_gaps,
+                cfg,
+            );
+            hypr_apply_rect(addr, target, true);
+            positioned += 1;
+        }
+    }
+    if positioned == 0 {
+        Err(WindowManageError::NoFocusedWindow)
+    } else {
+        Ok(format!("Applied layout \"{}\"", layout.name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

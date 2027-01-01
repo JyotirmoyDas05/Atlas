@@ -18,6 +18,7 @@ use crate::services::commands::{BuiltinCommand, BuiltinCommandId, builtin_comman
 use crate::services::emoji::EmojiStore;
 use crate::services::frecency::FrecencyStore;
 use crate::services::settings::{AtlasSettings, CornerStyle, ThemeStyle};
+use crate::services::window_mgmt::{WindowCommandId, WmIconGlyph};
 use crate::sync::MutexExt;
 use crate::theme::{
     LINUX_ROUNDED_RADIUS, PaletteTokens, SF_PRO_BOLD, SF_PRO_MEDIUM, SF_PRO_REGULAR,
@@ -25,6 +26,7 @@ use crate::theme::{
 };
 use crate::ui::nucleo_icons::{
     BrandAsset, SettingsIconKind, render_brand_asset, render_command_icon, render_settings_icon,
+    render_wm_command_icon,
 };
 use crate::ui::settings_view::{
     SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsAction, SettingsTab, SettingsUiState,
@@ -42,6 +44,9 @@ pub fn parse_settings_tab_arg(s: &str) -> Option<SettingsTab> {
         "commands" => Some(SettingsTab::Commands),
         "quicklinks" => Some(SettingsTab::Quicklinks),
         "snippets" => Some(SettingsTab::Snippets),
+        "window-management" | "window-management:create-command" | "window-management:create-layout" | "wm" => {
+            Some(SettingsTab::WindowManagement)
+        }
         "backup" => Some(SettingsTab::Backup),
         "about" => Some(SettingsTab::About),
         _ => None,
@@ -59,6 +64,7 @@ pub fn settings_tab_slug(tab: SettingsTab) -> &'static str {
         SettingsTab::Commands => "commands",
         SettingsTab::Quicklinks => "quicklinks",
         SettingsTab::Snippets => "snippets",
+        SettingsTab::WindowManagement => "window-management",
         SettingsTab::Backup => "backup",
         SettingsTab::About => "about",
     }
@@ -66,7 +72,7 @@ pub fn settings_tab_slug(tab: SettingsTab) -> &'static str {
 
 pub fn run_settings_window(
     data_dir: PathBuf,
-    initial_tab: Option<SettingsTab>,
+    initial_tab_slug: Option<String>,
 ) -> Result<(), String> {
     let settings = AtlasSettings::load(&data_dir);
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -125,8 +131,14 @@ pub fn run_settings_window(
     };
 
     let mut ui_state = SettingsUiState::default();
-    if let Some(tab) = initial_tab {
-        ui_state.select_tab(tab, None);
+    if let Some(slug) = initial_tab_slug.as_deref() {
+        if slug.eq_ignore_ascii_case("window-management:create-command") {
+            ui_state.open_wm_create_command(None);
+        } else if slug.eq_ignore_ascii_case("window-management:create-layout") {
+            ui_state.open_wm_create_layout(None);
+        } else if let Some(tab) = parse_settings_tab_arg(slug) {
+            ui_state.select_tab(tab, None);
+        }
     }
 
     let app = SettingsWindowApp {
@@ -289,7 +301,12 @@ impl SettingsWindowApp {
         let tab_file = self.data_dir.join("settings_tab.txt");
         if let Ok(raw) = std::fs::read_to_string(&tab_file) {
             let _ = std::fs::remove_file(&tab_file);
-            if let Some(tab) = parse_settings_tab_arg(&raw) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("window-management:create-command") {
+                self.ui_state.open_wm_create_command(None);
+            } else if trimmed.eq_ignore_ascii_case("window-management:create-layout") {
+                self.ui_state.open_wm_create_layout(None);
+            } else if let Some(tab) = parse_settings_tab_arg(trimmed) {
                 self.ui_state.select_tab(tab, None);
             }
         }
@@ -302,12 +319,27 @@ impl SettingsWindowApp {
             SettingsIconKind::Commands,
             SettingsIconKind::Quicklinks,
             SettingsIconKind::Snippets,
+            SettingsIconKind::WindowManagement,
             SettingsIconKind::Backup,
             SettingsIconKind::About,
         ] {
             let (w, h, rgba) = render_settings_icon(kind);
             let id = ctx.add_image(w, h, rgba);
             self.gpu_icons.insert(format!("set_icon:{kind:?}"), id);
+        }
+        for &wm_cmd in WindowCommandId::ALL {
+            let (w, h, rgba) = render_wm_command_icon(wm_cmd.icon_glyph());
+            let id = ctx.add_image(w, h, rgba);
+            self.gpu_icons.insert(wm_cmd.icon_key(), id);
+        }
+        {
+            let (w, h, rgba) =
+                render_wm_command_icon(WmIconGlyph::Box(0.16, 0.16, 0.68, 0.68));
+            let id = ctx.add_image(w, h, rgba);
+            self.gpu_icons.insert("wm_icon:custom".into(), id);
+            let (w, h, rgba) = render_wm_command_icon(WmIconGlyph::CreateLayout);
+            let id = ctx.add_image(w, h, rgba);
+            self.gpu_icons.insert("wm_icon:layout".into(), id);
         }
         for cmd_id in [
             BuiltinCommandId::ClipboardHistory,

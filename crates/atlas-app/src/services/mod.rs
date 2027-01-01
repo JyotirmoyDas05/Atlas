@@ -8,3 +8,4 @@ pub mod frecency;
 pub mod opengraph;
 pub mod settings;
 pub mod syntax;
+pub mod window_mgmt;

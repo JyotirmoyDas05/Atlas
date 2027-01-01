@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::services::window_mgmt::{
+    CustomWindowCommand, WindowCycling, WindowGap, WindowLayout, WindowMgmtConfig,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CornerStyle {
     #[default]
@@ -144,6 +148,14 @@ fn default_clipboard_retention() -> Option<u32> {
     Some(30)
 }
 
+fn default_wm_almost_max_pct() -> u8 {
+    90
+}
+
+fn default_wm_step_pct() -> u8 {
+    10
+}
+
 fn default_clipboard_excluded() -> Vec<String> {
     vec![
         "1Password".into(),
@@ -197,6 +209,23 @@ pub struct AtlasSettings {
     pub enabled_emoji: bool,
     #[serde(default = "default_true")]
     pub enabled_snippets: bool,
+    #[serde(default = "default_true")]
+    pub enabled_window_mgmt: bool,
+
+    // Window Management
+    pub wm_window_gap: WindowGap,
+    pub wm_screen_gap: WindowGap,
+    pub wm_cycling: WindowCycling,
+    #[serde(default = "default_wm_almost_max_pct")]
+    pub wm_almost_maximize_pct: u8,
+    #[serde(default = "default_wm_step_pct")]
+    pub wm_resize_step_pct: u8,
+    #[serde(default = "default_wm_step_pct")]
+    pub wm_move_step_pct: u8,
+    #[serde(default)]
+    pub wm_custom_commands: Vec<CustomWindowCommand>,
+    #[serde(default)]
+    pub wm_layouts: Vec<WindowLayout>,
 
     // Applications
     pub app_hotkey_action: AppHotkeyAction,
@@ -288,6 +317,15 @@ impl Default for AtlasSettings {
             enabled_file_search: true,
             enabled_emoji: true,
             enabled_snippets: true,
+            enabled_window_mgmt: true,
+            wm_window_gap: WindowGap::None,
+            wm_screen_gap: WindowGap::None,
+            wm_cycling: WindowCycling::None,
+            wm_almost_maximize_pct: default_wm_almost_max_pct(),
+            wm_resize_step_pct: default_wm_step_pct(),
+            wm_move_step_pct: default_wm_step_pct(),
+            wm_custom_commands: Vec::new(),
+            wm_layouts: Vec::new(),
             app_hotkey_action: AppHotkeyAction::ToggleVisibility,
             app_search_scopes: Vec::new(),
             calc_syntax_highlighting: true,
@@ -408,6 +446,17 @@ impl AtlasSettings {
             }
         }
         None
+    }
+
+    pub fn wm_config(&self) -> WindowMgmtConfig {
+        WindowMgmtConfig {
+            window_gap: self.wm_window_gap,
+            screen_gap: self.wm_screen_gap,
+            cycling: self.wm_cycling,
+            almost_maximize_pct: self.wm_almost_maximize_pct,
+            resize_step_pct: self.wm_resize_step_pct,
+            move_step_pct: self.wm_move_step_pct,
+        }
     }
 
     pub fn alias_for(&self, key: &str) -> &str {

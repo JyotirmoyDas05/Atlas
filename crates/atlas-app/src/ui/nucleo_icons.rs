@@ -5,6 +5,7 @@
 use rust_glass::zeno::{Cap, Fill, Join, Mask, Stroke, Transform};
 
 use crate::services::commands::BuiltinCommandId;
+use crate::services::window_mgmt::WmIconGlyph;
 
 const SIZE: u32 = 64;
 
@@ -150,6 +151,7 @@ pub enum SettingsIconKind {
     Commands,
     Quicklinks,
     Snippets,
+    WindowManagement,
     Backup,
     About,
 }
@@ -225,6 +227,27 @@ pub fn render_settings_icon(kind: SettingsIconKind) -> (u32, u32, Vec<u8>) {
             c.glass_layer(front, hex3(0xFBBF24));
             c.stroke_grad("M10.2 11.8 L17.6 11.8 M10.2 15.0 L17.6 15.0 M10.2 18.2 L14.8 18.2", 1.5, [1.0, 1.0, 1.0, 0.95], [1.0, 1.0, 1.0, 0.78]);
         }
+        SettingsIconKind::WindowManagement => {
+            // Vibrant blue Raycast Window Management squircle with 3 top toolbar dots + frosted split panes
+            let bg = "M5.8 2.0 C3.7 2.0 2.0 3.7 2.0 5.8 L2.0 18.2 C2.0 20.3 3.7 22.0 5.8 22.0 L18.2 22.0 C20.3 22.0 22.0 20.3 22.0 18.2 L22.0 5.8 C22.0 3.7 20.3 2.0 18.2 2.0 Z";
+            c.fill_grad(bg, hex(0x52A9FF, 1.0), hex(0x1D63ED, 1.0));
+            c.stroke_grad(bg, 0.85, [1.0, 1.0, 1.0, 0.50], [1.0, 1.0, 1.0, 0.10]);
+            // Top 3 window dots
+            for cx in [6.0f32, 8.8, 11.6] {
+                let dot = format!(
+                    "M{} 5.3 A0.9 0.9 0 1 1 {} 5.3 A0.9 0.9 0 1 1 {} 5.3 Z",
+                    cx + 0.9,
+                    cx - 0.9,
+                    cx + 0.9
+                );
+                c.fill_grad(&dot, [1.0, 1.0, 1.0, 0.92], [1.0, 1.0, 1.0, 0.78]);
+            }
+            // Left frosted pane + right bright glass pane
+            let left_pane = "M5.2 8.2 L10.8 8.2 C11.5 8.2 12.0 8.7 12.0 9.4 L12.0 18.2 C12.0 18.9 11.5 19.4 10.8 19.4 L5.2 19.4 C4.5 19.4 4.0 18.9 4.0 18.2 L4.0 9.4 C4.0 8.7 4.5 8.2 5.2 8.2 Z";
+            c.fill_grad(left_pane, [1.0, 1.0, 1.0, 0.28], [1.0, 1.0, 1.0, 0.14]);
+            let right_pane = "M14.4 8.2 L18.8 8.2 C19.5 8.2 20.0 8.7 20.0 9.4 L20.0 18.2 C20.0 18.9 19.5 19.4 18.8 19.4 L14.4 19.4 C13.7 19.4 13.2 18.9 13.2 18.2 L13.2 9.4 C13.2 8.7 13.7 8.2 14.4 8.2 Z";
+            c.glass_layer(right_pane, hex3(0x93C5FD));
+        }
         SettingsIconKind::Backup => {
             // Rich teal/emerald lower archive vault + overlapping frosted-glass upper layer plate
             let lower = "M5.5 11.2 L18.5 11.2 C20.1 11.2 21.3 12.4 21.3 14.0 L21.3 18.4 C21.3 20.0 20.1 21.2 18.5 21.2 L5.5 21.2 C3.9 21.2 2.7 20.0 2.7 18.4 L2.7 14.0 C2.7 12.4 3.9 11.2 5.5 11.2 Z";
@@ -242,6 +265,133 @@ pub fn render_settings_icon(kind: SettingsIconKind) -> (u32, u32, Vec<u8>) {
             let dot = "M13.1 8.5 A1.1 1.1 0 1 1 10.9 8.5 A1.1 1.1 0 1 1 13.1 8.5 Z";
             c.fill_grad(dot, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.90]);
             c.stroke_grad("M12.0 11.5 L12.0 16.0", 1.9, [1.0, 1.0, 1.0, 0.98], [1.0, 1.0, 1.0, 0.84]);
+        }
+    }
+    c.into_rgba()
+}
+
+/// Renders a high-DPI 64x64 Raycast-style blue schematic icon for any Window Management command.
+pub fn render_wm_command_icon(glyph: WmIconGlyph) -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new();
+    let bg = "M5.8 2.0 C3.7 2.0 2.0 3.7 2.0 5.8 L2.0 18.2 C2.0 20.3 3.7 22.0 5.8 22.0 L18.2 22.0 C20.3 22.0 22.0 20.3 22.0 18.2 L22.0 5.8 C22.0 3.7 20.3 2.0 18.2 2.0 Z";
+    c.fill_grad(bg, hex(0x52A9FF, 1.0), hex(0x1D63ED, 1.0));
+    c.stroke_grad(bg, 0.75, [1.0, 1.0, 1.0, 0.45], [1.0, 1.0, 1.0, 0.08]);
+
+    let rounded_rect_path = |x: f32, y: f32, w: f32, h: f32, r: f32| -> String {
+        let rr = r.min(w * 0.45).min(h * 0.45);
+        format!(
+            "M{:.2} {:.2} L{:.2} {:.2} C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} L{:.2} {:.2} C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} L{:.2} {:.2} C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} L{:.2} {:.2} C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} Z",
+            x + rr, y,
+            x + w - rr, y,
+            x + w - rr * 0.45, y, x + w, y + rr * 0.45, x + w, y + rr,
+            x + w, y + h - rr,
+            x + w, y + h - rr * 0.45, x + w - rr * 0.45, y + h, x + w - rr, y + h,
+            x + rr, y + h,
+            x + rr * 0.45, y + h, x, y + h - rr * 0.45, x, y + h - rr,
+            x, y + rr,
+            x, y + rr * 0.45, x + rr * 0.45, y, x + rr, y,
+        )
+    };
+
+    let white_top = [1.0, 1.0, 1.0, 0.98];
+    let white_bot = [0.92, 0.96, 1.0, 0.90];
+
+    match glyph {
+        WmIconGlyph::Box(fx, fy, fw, fh) => {
+            let pad = 4.6;
+            let span = 24.0 - pad * 2.0;
+            let x = pad + fx * span;
+            let y = pad + fy * span;
+            let w = (fw * span).max(2.6);
+            let h = (fh * span).max(2.6);
+            let p = rounded_rect_path(x, y, w, h, 1.8);
+            c.fill_grad(&p, white_top, white_bot);
+        }
+        WmIconGlyph::Maximize => {
+            c.stroke_grad("M14.2 6.8 L17.2 6.8 L17.2 9.8 M17.0 7.0 L13.4 10.6", 1.7, white_top, white_bot);
+            c.stroke_grad("M9.8 17.2 L6.8 17.2 L6.8 14.2 M7.0 17.0 L10.6 13.4", 1.7, white_top, white_bot);
+        }
+        WmIconGlyph::AlmostMaximize => {
+            let frame = rounded_rect_path(5.6, 5.6, 12.8, 12.8, 2.2);
+            c.fill_grad(&frame, [1.0, 1.0, 1.0, 0.28], [1.0, 1.0, 1.0, 0.16]);
+            c.stroke_grad(&frame, 1.4, white_top, white_bot);
+            c.stroke_grad("M13.2 8.4 L15.6 8.4 L15.6 10.8 M10.8 15.6 L8.4 15.6 L8.4 13.2", 1.45, white_top, white_bot);
+        }
+        WmIconGlyph::MaximizeHeight => {
+            c.stroke_grad("M12.0 6.2 L12.0 17.8 M9.2 8.8 L12.0 6.0 L14.8 8.8 M9.2 15.2 L12.0 18.0 L14.8 15.2", 1.7, white_top, white_bot);
+        }
+        WmIconGlyph::MaximizeWidth => {
+            c.stroke_grad("M6.2 12.0 L17.8 12.0 M8.8 9.2 L6.0 12.0 L8.8 14.8 M15.2 9.2 L18.0 12.0 L15.2 14.8", 1.7, white_top, white_bot);
+        }
+        WmIconGlyph::MakeLarger => {
+            c.stroke_grad("M12.0 7.2 L12.0 16.8 M7.2 12.0 L16.8 12.0", 2.0, white_top, white_bot);
+        }
+        WmIconGlyph::MakeSmaller => {
+            c.stroke_grad("M7.2 12.0 L16.8 12.0", 2.0, white_top, white_bot);
+        }
+        WmIconGlyph::MoveLeft => {
+            c.stroke_grad("M16.8 12.0 L7.4 12.0 M11.0 8.2 L7.2 12.0 L11.0 15.8", 1.85, white_top, white_bot);
+        }
+        WmIconGlyph::MoveRight => {
+            c.stroke_grad("M7.2 12.0 L16.6 12.0 M13.0 8.2 L16.8 12.0 L13.0 15.8", 1.85, white_top, white_bot);
+        }
+        WmIconGlyph::MoveTop => {
+            c.stroke_grad("M12.0 16.8 L12.0 7.4 M8.2 11.0 L12.0 7.2 L15.8 11.0", 1.85, white_top, white_bot);
+        }
+        WmIconGlyph::MoveBottom => {
+            c.stroke_grad("M12.0 7.2 L12.0 16.6 M8.2 13.0 L12.0 16.8 L15.8 13.0", 1.85, white_top, white_bot);
+        }
+        WmIconGlyph::Minimize => {
+            c.stroke_grad("M7.2 16.2 L16.8 16.2 M12.0 7.2 L12.0 13.0 M9.4 10.6 L12.0 13.2 L14.6 10.6", 1.75, white_top, white_bot);
+        }
+        WmIconGlyph::MinimizeDisplay => {
+            let mon = rounded_rect_path(5.6, 6.2, 12.8, 9.2, 1.8);
+            c.stroke_grad(&mon, 1.4, white_top, white_bot);
+            c.stroke_grad("M9.2 18.0 L14.8 18.0 M9.4 11.2 L14.6 11.2", 1.6, white_top, white_bot);
+        }
+        WmIconGlyph::Restore => {
+            c.stroke_grad("M8.4 9.6 L6.2 9.6 L6.2 7.4 M6.6 9.6 C8.0 7.2 10.8 6.2 13.6 7.0 C16.6 7.8 18.2 10.8 17.4 13.8 C16.6 16.6 13.6 18.2 10.6 17.4 C8.8 16.9 7.5 15.6 6.9 14.0", 1.75, white_top, white_bot);
+        }
+        WmIconGlyph::ToggleAlwaysOnTop => {
+            let back = rounded_rect_path(5.4, 9.0, 9.4, 9.4, 1.8);
+            c.fill_grad(&back, [1.0, 1.0, 1.0, 0.34], [1.0, 1.0, 1.0, 0.22]);
+            let front = rounded_rect_path(9.2, 5.4, 9.4, 9.4, 1.8);
+            c.fill_grad(&front, white_top, white_bot);
+        }
+        WmIconGlyph::NextDisplay => {
+            let mon = rounded_rect_path(5.2, 6.4, 13.6, 9.2, 1.8);
+            c.stroke_grad(&mon, 1.4, white_top, white_bot);
+            c.stroke_grad("M9.2 18.0 L14.8 18.0 M9.4 11.0 L14.6 11.0 M12.4 8.8 L14.6 11.0 L12.4 13.2", 1.5, white_top, white_bot);
+        }
+        WmIconGlyph::PrevDisplay => {
+            let mon = rounded_rect_path(5.2, 6.4, 13.6, 9.2, 1.8);
+            c.stroke_grad(&mon, 1.4, white_top, white_bot);
+            c.stroke_grad("M9.2 18.0 L14.8 18.0 M14.6 11.0 L9.4 11.0 M11.6 8.8 L9.4 11.0 L11.6 13.2", 1.5, white_top, white_bot);
+        }
+        WmIconGlyph::FocusNextApp => {
+            c.stroke_grad("M7.0 12.0 L16.2 12.0 M12.4 8.4 L16.2 12.0 L12.4 15.6 M17.4 8.2 L17.4 15.8", 1.7, white_top, white_bot);
+        }
+        WmIconGlyph::FocusPrevApp => {
+            c.stroke_grad("M17.0 12.0 L7.8 12.0 M11.6 8.4 L7.8 12.0 L11.6 15.6 M6.6 8.2 L6.6 15.8", 1.7, white_top, white_bot);
+        }
+        WmIconGlyph::CreateCommand => {
+            let frame = rounded_rect_path(5.4, 5.4, 13.2, 13.2, 2.2);
+            c.stroke_grad(&frame, 1.4, white_top, white_bot);
+            c.stroke_grad("M12.0 8.6 L12.0 15.4 M8.6 12.0 L15.4 12.0", 1.75, white_top, white_bot);
+        }
+        WmIconGlyph::CreateLayout => {
+            let left = rounded_rect_path(5.2, 5.6, 5.8, 12.8, 1.6);
+            let right = rounded_rect_path(13.0, 5.6, 5.8, 12.8, 1.6);
+            c.fill_grad(&left, white_top, white_bot);
+            c.fill_grad(&right, [1.0, 1.0, 1.0, 0.45], [1.0, 1.0, 1.0, 0.30]);
+        }
+        WmIconGlyph::SaveLayout => {
+            let left = rounded_rect_path(5.2, 5.6, 6.2, 12.8, 1.6);
+            let tr = rounded_rect_path(13.0, 5.6, 5.8, 5.6, 1.5);
+            let br = rounded_rect_path(13.0, 12.8, 5.8, 5.6, 1.5);
+            c.fill_grad(&left, white_top, white_bot);
+            c.fill_grad(&tr, white_top, white_bot);
+            c.fill_grad(&br, [1.0, 1.0, 1.0, 0.55], [1.0, 1.0, 1.0, 0.40]);
         }
     }
     c.into_rgba()

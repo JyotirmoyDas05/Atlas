@@ -551,3 +551,17 @@ A chronological, cross-platform log of bugs encountered, root causes, dead-end p
   - Always unhook via `Drop` as well as on popover close so a crash or window close can never leave a hook active.
 - **Verified Fix:** Updated both `record_hook_proc` and `keyboard_hook_proc` in `win32.rs` to always pass through `WM_KEYUP`/`WM_SYSKEYUP`, pass through `Ctrl`/`Alt`/`Shift` key-downs and `Alt+Tab`, only swallow `LWin`/`RWin` and non-modifier key-downs while recording, and added a `Drop` unhook guard on `SettingsWindowApp`.
 - **Key Files:** `crates/atlas-app/src/platform/win32.rs`, `crates/atlas-app/src/ui/settings_window.rs`, `crates/atlas-app/src/ui/settings_view.rs`, `crates/rust-glass/src/input.rs`
+
+### BUG-046 — Window Management moving a stale background window instead of the active foreground app (and missing `WM_GETMINMAXINFO` check)
+- **Date:** 2027-01-01
+- **Area:** Window Management / Foreground Window Tracking / Win32
+- **Platform Status:**
+  - [x] **Windows** (`2027-01-01`) — Fixed via `EVENT_SYSTEM_FOREGROUND` (`SetWinEventHook`) + pre-show `capture_foreground_window()` + `WM_GETMINMAXINFO` size-constraint check
+  - [x] **Linux** (`2027-01-01`) — Added pre-show `capture_foreground_window()` in `linux.rs`
+- **Symptom:** Running a Window Management command while focused on one app (e.g. T3 Code) moved a stale background window (e.g. Brave Browser) instead, and windows whose minimum track size prevented fitting a quarter/sixth did not fail with `"Focused window is not resizable"`.
+- **Root Cause:**
+  1. `HostCommand::Show` in `rust-glass/src/app.rs` called `window.set_visible(true)` and `window.focus_window()` **before** invoking `window_shown`, so `GetForegroundWindow()` inside `force_foreground_focus_hwnd` already returned Atlas's own HWND (`fg == hwnd`), leaving `PREV_FOREGROUND_HWND` frozen on the first window ever seen at launch.
+  2. `is_window_resizable` only checked `WS_THICKFRAME` and did not query `WM_GETMINMAXINFO` (`ptMinTrackSize` / `ptMaxTrackSize`) before resizing.
+- **Pitfall to Avoid:** Never rely solely on `window_shown` to capture the previous foreground window — by then `winit` has already focused Atlas. Track foreground switches continuously via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` and capture before `ctx.show_window()`.
+- **Verified Fix:** Installed `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)` on the hotkey message-loop thread, added `capture_foreground_window()` before `ctx.show_window()` and inside `keyboard_hook_proc` / `WM_HOTKEY`, cleared `PREV_FOREGROUND_HWND` when the desktop/taskbar is focused, and added `check_can_resize_to` querying `SendMessageTimeoutW(WM_GETMINMAXINFO)` before un-maximizing or moving windows.
+- **Key Files:** `crates/atlas-app/src/platform/win32.rs`, `crates/atlas-app/src/platform/linux.rs`, `crates/atlas-app/src/ui/palette.rs`

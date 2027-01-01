@@ -35,14 +35,16 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
@@ -83,16 +85,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, FindWindowW, GWL_EXSTYLE,
-    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HC_ACTION, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, MSG, PostThreadMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    BringWindowToTop, CallNextHookEx, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowW,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HTCAPTION,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KBDLLHOOKSTRUCT,
+    LLKHF_ALTDOWN, MINMAXINFO, MSG, PostThreadMessageW, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_QUIT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result as WinResult, implement};
 
@@ -675,6 +679,54 @@ pub fn position_on_cursor_monitor(window: &Window, anchor_height_logical: f32) {
     }
 }
 
+/// Captures the currently focused external window BEFORE Atlas becomes visible/focused.
+pub fn capture_foreground_window() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let main_raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+        if fg.is_invalid() || (main_raw != 0 && fg.0 as isize == main_raw) {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() {
+            return;
+        }
+        if is_manageable_window(fg) {
+            PREV_FOREGROUND_HWND.store(fg.0 as isize, Ordering::Release);
+            let app_name = process_name_for_hwnd(fg).map(|(n, _)| n);
+            if let Ok(mut g) = prev_app_slot().lock() {
+                *g = app_name;
+            }
+        } else {
+            // Focused on Desktop / Taskbar: clear stale previous window so we never move a buried background app
+            PREV_FOREGROUND_HWND.store(0, Ordering::Release);
+            if let Ok(mut g) = prev_app_slot().lock() {
+                *g = None;
+            }
+        }
+    }
+}
+
+/// Fast non-blocking foreground capture safe for `WH_KEYBOARD_LL` (<10µs, no `OpenProcess`).
+unsafe fn capture_foreground_hwnd_fast() {
+    let fg = unsafe { GetForegroundWindow() };
+    let main_raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+    if fg.is_invalid() || (main_raw != 0 && fg.0 as isize == main_raw) {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return;
+    }
+    if unsafe { is_manageable_window(fg) } {
+        PREV_FOREGROUND_HWND.store(fg.0 as isize, Ordering::Release);
+    } else {
+        PREV_FOREGROUND_HWND.store(0, Ordering::Release);
+    }
+}
+
 /// Reliably brings the palette to foreground focus even when triggered from another app.
 pub fn force_foreground_focus(window: &Window) {
     let Some(hwnd) = hwnd_from_window(window) else {
@@ -1073,6 +1125,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         };
 
         if launcher_matched {
+            unsafe { capture_foreground_hwnd_fast() };
             if let Some(cb) = HOTKEY_CALLBACK.get() {
                 log::info!("Global launcher hotkey fired (vk={want_vk:#X}, mods={want_mods})");
                 cb();
@@ -1089,6 +1142,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
             })
         {
+            unsafe { capture_foreground_hwnd_fast() };
             if let Ok(mut slot) = pending_hotkey_slot().try_lock() {
                 *slot = Some(target.clone());
             }
@@ -1101,7 +1155,68 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Starts a background thread listening for Alt+Space (low-level hook + RegisterHotKey fallback).
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: *mut core::ffi::c_void,
+        pfn_win_event_proc: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            u32,
+            HWND,
+            i32,
+            i32,
+            u32,
+            u32,
+        ),
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> *mut core::ffi::c_void;
+    fn UnhookWinEvent(h_win_event_hook: *mut core::ffi::c_void) -> BOOL;
+}
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: *mut core::ffi::c_void,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
+        return;
+    }
+    let main_raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+    if main_raw != 0 && hwnd.0 as isize == main_raw {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return;
+    }
+    if unsafe { is_manageable_window(hwnd) } {
+        PREV_FOREGROUND_HWND.store(hwnd.0 as isize, Ordering::Release);
+        let app_name = unsafe { process_name_for_hwnd(hwnd) }.map(|(n, _)| n);
+        if let Ok(mut g) = prev_app_slot().lock() {
+            *g = app_name;
+        }
+    } else {
+        PREV_FOREGROUND_HWND.store(0, Ordering::Release);
+        if let Ok(mut g) = prev_app_slot().lock() {
+            *g = None;
+        }
+    }
+}
+
+/// Starts a background thread listening for Alt+Space (low-level hook + RegisterHotKey fallback)
+/// and tracking external foreground window transitions via `EVENT_SYSTEM_FOREGROUND`.
 pub fn start_global_hotkey(on_toggle: Arc<dyn Fn() + Send + Sync>) {
     if HOTKEY_CALLBACK.set(on_toggle).is_err() {
         return;
@@ -1112,16 +1227,27 @@ pub fn start_global_hotkey(on_toggle: Arc<dyn Fn() + Send + Sync>) {
             .map(Into::into)
             .unwrap_or_default();
         let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hinst, 0).ok();
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            core::ptr::null_mut(),
+            foreground_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         let fallback = RegisterHotKey(None, FALLBACK_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok();
         log::info!(
-            "Global hotkey Alt+Space active (hook={}, fallback={})",
+            "Global hotkey Alt+Space active (hook={}, fallback={}, fg_hook={})",
             hook.is_some(),
-            fallback
+            fallback,
+            !fg_hook.is_null()
         );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY && msg.wParam.0 == FALLBACK_ID as usize {
+                capture_foreground_hwnd_fast();
                 if let Some(cb) = HOTKEY_CALLBACK.get() {
                     cb();
                 }
@@ -1133,6 +1259,9 @@ pub fn start_global_hotkey(on_toggle: Arc<dyn Fn() + Send + Sync>) {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if !fg_hook.is_null() {
+            let _ = UnhookWinEvent(fg_hook);
         }
         if fallback {
             let _ = UnregisterHotKey(None, FALLBACK_ID);
@@ -1782,5 +1911,727 @@ pub fn focus_existing_settings_window() -> bool {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
         true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window Management (Win32 + DWM invisible border compensation)
+// ---------------------------------------------------------------------------
+
+use crate::services::window_mgmt::{
+    CustomWindowCommand, ScreenRect, WindowAnchor, WindowCommandId, WindowCycling, WindowLayout,
+    WindowLayoutEntry, WindowManageError, WindowMgmtConfig, compute_custom_rect,
+    compute_proportional_display_rect, compute_target_rect, next_cycle_step, rects_nearly_equal,
+};
+
+#[derive(Clone, Copy)]
+struct SavedWindowState {
+    rect: ScreenRect,
+    was_maximized: bool,
+}
+
+fn wm_undo_history() -> &'static Mutex<HashMap<isize, Vec<SavedWindowState>>> {
+    static HIST: OnceLock<Mutex<HashMap<isize, Vec<SavedWindowState>>>> = OnceLock::new();
+    HIST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn hwnd_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..len])
+}
+
+unsafe fn is_manageable_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+        return false;
+    }
+    let main_raw = ATLAS_MAIN_HWND.load(Ordering::Acquire);
+    if main_raw != 0 && hwnd.0 as isize == main_raw {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return false;
+    }
+    let cls = unsafe { hwnd_class_name(hwnd) };
+    !matches!(
+        cls.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
+    )
+}
+
+unsafe fn resolve_target_hwnd(use_previous_window: bool) -> Result<HWND, WindowManageError> {
+    if !use_previous_window {
+        let fg = unsafe { GetForegroundWindow() };
+        if unsafe { is_manageable_window(fg) } {
+            return Ok(fg);
+        }
+        return Err(WindowManageError::NoFocusedWindow);
+    }
+    let prev = PREV_FOREGROUND_HWND.load(Ordering::Acquire);
+    if prev != 0 {
+        let h = HWND(prev as *mut core::ffi::c_void);
+        if unsafe {
+            is_manageable_window(h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+        } {
+            return Ok(h);
+        }
+    }
+    Err(WindowManageError::NoFocusedWindow)
+}
+
+unsafe fn get_visible_rect_and_insets(hwnd: HWND) -> Option<(ScreenRect, (i32, i32, i32, i32))> {
+    let mut raw = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut raw) }.ok()?;
+    let mut ext = raw;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    let insets = (
+        (ext.left - raw.left).clamp(0, 32),
+        (ext.top - raw.top).clamp(0, 32),
+        (raw.right - ext.right).clamp(0, 32),
+        (raw.bottom - ext.bottom).clamp(0, 32),
+    );
+    let vis = ScreenRect {
+        x: ext.left,
+        y: ext.top,
+        w: (ext.right - ext.left).max(1),
+        h: (ext.bottom - ext.top).max(1),
+    };
+    Some((vis, insets))
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, ScreenRect)>) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        let rc = mi.rcWork;
+        list.push((
+            hmon,
+            ScreenRect {
+                x: rc.left,
+                y: rc.top,
+                w: (rc.right - rc.left).max(1),
+                h: (rc.bottom - rc.top).max(1),
+            },
+        ));
+    }
+    BOOL(1)
+}
+
+unsafe fn enumerate_monitors_sorted() -> Vec<(HMONITOR, ScreenRect)> {
+    let mut list: Vec<(HMONITOR, ScreenRect)> = Vec::new();
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitors_proc),
+            LPARAM((&mut list as *mut Vec<(HMONITOR, ScreenRect)>) as isize),
+        )
+    };
+    list.sort_by_key(|(_, r)| (r.x, r.y));
+    list
+}
+
+unsafe fn monitor_work_area(hwnd: HWND) -> ScreenRect {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        let rc = mi.rcWork;
+        ScreenRect {
+            x: rc.left,
+            y: rc.top,
+            w: (rc.right - rc.left).max(1),
+            h: (rc.bottom - rc.top).max(1),
+        }
+    } else {
+        ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        }
+    }
+}
+
+unsafe fn push_undo_state(hwnd: HWND, rect: ScreenRect, was_maximized: bool) {
+    if let Ok(mut hist) = wm_undo_history().lock() {
+        let stack = hist.entry(hwnd.0 as isize).or_default();
+        if let Some(last) = stack.last()
+            && last.was_maximized == was_maximized
+            && rects_nearly_equal(last.rect, rect, 4)
+        {
+            return;
+        }
+        stack.push(SavedWindowState {
+            rect,
+            was_maximized,
+        });
+        if stack.len() > 24 {
+            stack.remove(0);
+        }
+    }
+}
+
+unsafe fn apply_window_rect(hwnd: HWND, target: ScreenRect) -> Result<(), WindowManageError> {
+    if unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    let (_, (il, it, ir, ib)) =
+        unsafe { get_visible_rect_and_insets(hwnd) }.unwrap_or((target, (0, 0, 0, 0)));
+    let raw_x = target.x - il;
+    let raw_y = target.y - it;
+    let raw_w = (target.w + il + ir).max(120);
+    let raw_h = (target.h + it + ib).max(80);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND::default(),
+            raw_x,
+            raw_y,
+            raw_w,
+            raw_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|_| WindowManageError::NotResizable)?;
+    Ok(())
+}
+
+unsafe fn is_window_resizable(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    (style & WS_THICKFRAME.0) != 0
+}
+
+/// Checks `WS_THICKFRAME` and the window's `WM_GETMINMAXINFO` track limits so windows that cannot
+/// fit the requested size (e.g. Electron apps with minHeight > quarter height) reject cleanly
+/// BEFORE un-maximizing or moving them.
+unsafe fn check_can_resize_to(hwnd: HWND, target: ScreenRect) -> Result<(), WindowManageError> {
+    if !unsafe { is_window_resizable(hwnd) } {
+        return Err(WindowManageError::NotResizable);
+    }
+    let (_, (il, it, ir, ib)) =
+        unsafe { get_visible_rect_and_insets(hwnd) }.unwrap_or((target, (0, 0, 0, 0)));
+    let raw_w = (target.w + il + ir).max(120);
+    let raw_h = (target.h + it + ib).max(80);
+    let mut mmi = MINMAXINFO::default();
+    let mut res = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM((&mut mmi as *mut MINMAXINFO) as isize),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut res),
+        )
+    };
+    if ok.0 != 0 {
+        let min_w = mmi.ptMinTrackSize.x;
+        let min_h = mmi.ptMinTrackSize.y;
+        let max_w = mmi.ptMaxTrackSize.x;
+        let max_h = mmi.ptMaxTrackSize.y;
+        if (min_w > 0 && raw_w + 2 < min_w) || (min_h > 0 && raw_h + 2 < min_h) {
+            return Err(WindowManageError::NotResizable);
+        }
+        if (max_w > 0 && max_w < 100_000 && raw_w > max_w + 2)
+            || (max_h > 0 && max_h < 100_000 && raw_h > max_h + 2)
+        {
+            return Err(WindowManageError::NotResizable);
+        }
+    }
+    Ok(())
+}
+
+pub fn active_display_work_size() -> (i32, i32) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (
+                (mi.rcWork.right - mi.rcWork.left).max(1),
+                (mi.rcWork.bottom - mi.rcWork.top).max(1),
+            )
+        } else {
+            (1920, 1040)
+        }
+    }
+}
+
+/// Executes a built-in Window Management command on the active/previous window.
+pub fn execute_window_command(
+    cmd: WindowCommandId,
+    cfg: &WindowMgmtConfig,
+    use_previous_window: bool,
+) -> Result<Option<String>, WindowManageError> {
+    unsafe {
+        let hwnd = resolve_target_hwnd(use_previous_window)?;
+
+        match cmd {
+            WindowCommandId::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                return Ok(None);
+            }
+            WindowCommandId::MinimizeOnThisDisplay => {
+                let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut hwnds: Vec<HWND> = Vec::new();
+                unsafe extern "system" fn collect_on_mon(h: HWND, lparam: LPARAM) -> BOOL {
+                    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+                    if unsafe { is_manageable_window(h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+                        let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+                        if (ex & WS_EX_TOOLWINDOW.0) == 0 {
+                            out.push(h);
+                        }
+                    }
+                    BOOL(1)
+                }
+                let _ = EnumWindows(
+                    Some(collect_on_mon),
+                    LPARAM((&mut hwnds as *mut Vec<HWND>) as isize),
+                );
+                for h in hwnds {
+                    if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == target_mon {
+                        let _ = ShowWindow(h, SW_MINIMIZE);
+                    }
+                }
+                return Ok(Some("Minimized windows on display".into()));
+            }
+            WindowCommandId::ToggleAlwaysOnTop => {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let is_top = (ex & WS_EX_TOPMOST.0) != 0;
+                let z = if is_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
+                SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    .map_err(|_| WindowManageError::NotResizable)?;
+                let _ = SetForegroundWindow(hwnd);
+                return Ok(Some(if is_top {
+                    "Unpinned window".into()
+                } else {
+                    "Pinned window on top".into()
+                }));
+            }
+            WindowCommandId::Restore => {
+                let saved = wm_undo_history()
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.get_mut(&(hwnd.0 as isize)).and_then(Vec::pop))
+                    .ok_or(WindowManageError::NoPreviousState)?;
+                if saved.was_maximized {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                } else {
+                    apply_window_rect(hwnd, saved.rect)?;
+                }
+                let _ = SetForegroundWindow(hwnd);
+                return Ok(None);
+            }
+            WindowCommandId::FocusNextAppWindow | WindowCommandId::FocusPreviousAppWindow => {
+                let mut target_pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+                let mut ctx = (target_pid, Vec::<HWND>::new());
+                unsafe extern "system" fn collect_same_pid(h: HWND, lparam: LPARAM) -> BOOL {
+                    let (want_pid, out) = unsafe { &mut *(lparam.0 as *mut (u32, Vec<HWND>)) };
+                    if unsafe { IsWindowVisible(h).as_bool() } {
+                        let mut p = 0u32;
+                        unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
+                        if p == *want_pid {
+                            let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+                            if (ex & WS_EX_TOOLWINDOW.0) == 0 {
+                                out.push(h);
+                            }
+                        }
+                    }
+                    BOOL(1)
+                }
+                let _ = EnumWindows(
+                    Some(collect_same_pid),
+                    LPARAM((&mut ctx as *mut (u32, Vec<HWND>)) as isize),
+                );
+                let wins = ctx.1;
+                if wins.len() <= 1 {
+                    return Ok(Some("No other window for this app".into()));
+                }
+                let cur_idx = wins.iter().position(|&h| h == hwnd).unwrap_or(0);
+                let next_idx = if cmd == WindowCommandId::FocusNextAppWindow {
+                    (cur_idx + 1) % wins.len()
+                } else {
+                    (cur_idx + wins.len() - 1) % wins.len()
+                };
+                let next_h = wins[next_idx];
+                if IsIconic(next_h).as_bool() {
+                    let _ = ShowWindow(next_h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(next_h);
+                return Ok(None);
+            }
+            WindowCommandId::MoveToNextDisplay | WindowCommandId::MoveToPreviousDisplay => {
+                let monitors = enumerate_monitors_sorted();
+                if monitors.len() <= 1 {
+                    return Err(WindowManageError::SingleDisplay);
+                }
+                let cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let cur_idx = monitors
+                    .iter()
+                    .position(|(m, _)| *m == cur_mon)
+                    .unwrap_or(0);
+                let dst_idx = if cmd == WindowCommandId::MoveToNextDisplay {
+                    (cur_idx + 1) % monitors.len()
+                } else {
+                    (cur_idx + monitors.len() - 1) % monitors.len()
+                };
+                let (cur_rect, _) =
+                    get_visible_rect_and_insets(hwnd).ok_or(WindowManageError::NoFocusedWindow)?;
+                let was_max = IsZoomed(hwnd).as_bool();
+                push_undo_state(hwnd, cur_rect, was_max);
+                let dst_rect = compute_proportional_display_rect(
+                    monitors[cur_idx].1,
+                    monitors[dst_idx].1,
+                    cur_rect,
+                );
+                apply_window_rect(hwnd, dst_rect)?;
+                if was_max {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                return Ok(None);
+            }
+            _ => {}
+        }
+
+        if cmd.requires_resizable() && !is_window_resizable(hwnd) {
+            return Err(WindowManageError::NotResizable);
+        }
+
+        let (cur_rect, _) =
+            get_visible_rect_and_insets(hwnd).ok_or(WindowManageError::NoFocusedWindow)?;
+        let was_max = IsZoomed(hwnd).as_bool();
+        let mut work = monitor_work_area(hwnd);
+
+        // Cycle Displays when half command already matches current half
+        let cycle_step = if cfg.cycling == WindowCycling::CycleDisplays && cmd.is_half_command() {
+            let candidate = compute_target_rect(work, cur_rect, cmd, cfg, 0);
+            if let Some(c) = candidate
+                && rects_nearly_equal(cur_rect, c, 12)
+            {
+                let monitors = enumerate_monitors_sorted();
+                if monitors.len() > 1 {
+                    let cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let cur_idx = monitors
+                        .iter()
+                        .position(|(m, _)| *m == cur_mon)
+                        .unwrap_or(0);
+                    work = monitors[(cur_idx + 1) % monitors.len()].1;
+                }
+            }
+            0
+        } else {
+            next_cycle_step(hwnd.0 as u64, cmd, cfg.cycling)
+        };
+
+        let target = compute_target_rect(work, cur_rect, cmd, cfg, cycle_step)
+            .ok_or(WindowManageError::NoFocusedWindow)?;
+        if cmd.requires_resizable() && cmd != WindowCommandId::Maximize {
+            check_can_resize_to(hwnd, target)?;
+        }
+        push_undo_state(hwnd, cur_rect, was_max);
+
+        if cmd == WindowCommandId::Maximize
+            && cfg.screen_gap.pixels() == 0
+            && cfg.window_gap.pixels() == 0
+        {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        } else {
+            apply_window_rect(hwnd, target)?;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        Ok(None)
+    }
+}
+
+/// Executes a user-defined Custom Window Command on the active/previous window.
+pub fn execute_custom_window_command(
+    custom: &CustomWindowCommand,
+    cfg: &WindowMgmtConfig,
+    use_previous_window: bool,
+) -> Result<Option<String>, WindowManageError> {
+    unsafe {
+        let hwnd = resolve_target_hwnd(use_previous_window)?;
+        let resizes = custom.width_pct.is_some() || custom.height_pct.is_some();
+        if resizes && !is_window_resizable(hwnd) {
+            return Err(WindowManageError::NotResizable);
+        }
+        let (cur_rect, _) =
+            get_visible_rect_and_insets(hwnd).ok_or(WindowManageError::NoFocusedWindow)?;
+        let was_max = IsZoomed(hwnd).as_bool();
+        let work = monitor_work_area(hwnd);
+        let target = compute_custom_rect(
+            work,
+            cur_rect,
+            custom.width_pct,
+            custom.height_pct,
+            custom.offset_x,
+            custom.offset_y,
+            custom.anchor,
+            custom.use_preferred_gaps,
+            cfg,
+        );
+        if resizes {
+            check_can_resize_to(hwnd, target)?;
+        }
+        push_undo_state(hwnd, cur_rect, was_max);
+        apply_window_rect(hwnd, target)?;
+        let _ = SetForegroundWindow(hwnd);
+        Ok(None)
+    }
+}
+
+/// Captures all visible normal windows on the active display as a reusable `WindowLayout`.
+pub fn capture_active_display_layout(name: String) -> Result<WindowLayout, WindowManageError> {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let active_mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(active_mon, &mut mi).as_bool() {
+            ScreenRect {
+                x: mi.rcWork.left,
+                y: mi.rcWork.top,
+                w: (mi.rcWork.right - mi.rcWork.left).max(1),
+                h: (mi.rcWork.bottom - mi.rcWork.top).max(1),
+            }
+        } else {
+            ScreenRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            }
+        };
+
+        let mut hwnds: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn collect_layout_wins(h: HWND, lparam: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+            if unsafe {
+                is_manageable_window(h)
+                    && IsWindowVisible(h).as_bool()
+                    && !IsIconic(h).as_bool()
+                    && is_window_resizable(h)
+            } {
+                let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+                if (ex & WS_EX_TOOLWINDOW.0) == 0 {
+                    out.push(h);
+                }
+            }
+            BOOL(1)
+        }
+        let _ = EnumWindows(
+            Some(collect_layout_wins),
+            LPARAM((&mut hwnds as *mut Vec<HWND>) as isize),
+        );
+
+        let mut entries = Vec::new();
+        for h in hwnds {
+            if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != active_mon {
+                continue;
+            }
+            let Some((app_name, exe_path)) = process_name_for_hwnd(h) else {
+                continue;
+            };
+            let Some((r, _)) = get_visible_rect_and_insets(h) else {
+                continue;
+            };
+            if r.w < 120 || r.h < 100 {
+                continue;
+            }
+            let wp = ((r.w as f32 / work.w as f32) * 100.0).clamp(10.0, 100.0).round();
+            let hp = ((r.h as f32 / work.h as f32) * 100.0).clamp(10.0, 100.0).round();
+            let ox = (r.x - work.x).clamp(0, work.w);
+            let oy = (r.y - work.y).clamp(0, work.h);
+            let exe = exe_path.unwrap_or_default();
+            entries.push(WindowLayoutEntry {
+                app_name,
+                launch_target: exe.clone(),
+                exe_hint: exe,
+                width_pct: Some(wp),
+                height_pct: Some(hp),
+                offset_x: ox,
+                offset_y: oy,
+                anchor: WindowAnchor::TopLeft,
+            });
+            if entries.len() >= 8 {
+                break;
+            }
+        }
+        if entries.is_empty() {
+            return Err(WindowManageError::NoFocusedWindow);
+        }
+        let id = format!(
+            "layout_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        Ok(WindowLayout {
+            id,
+            name,
+            use_preferred_gaps: false,
+            entries,
+        })
+    }
+}
+
+/// Applies a saved multi-app `WindowLayout` (finds running windows or launches apps, then snaps them).
+pub fn execute_window_layout(
+    layout: &WindowLayout,
+    cfg: &WindowMgmtConfig,
+) -> Result<String, WindowManageError> {
+    if layout.entries.is_empty() {
+        return Err(WindowManageError::Unsupported("Layout has no applications".into()));
+    }
+    let work = {
+        let (w, h) = active_display_work_size();
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                ScreenRect {
+                    x: mi.rcWork.left,
+                    y: mi.rcWork.top,
+                    w: (mi.rcWork.right - mi.rcWork.left).max(1),
+                    h: (mi.rcWork.bottom - mi.rcWork.top).max(1),
+                }
+            } else {
+                ScreenRect { x: 0, y: 0, w, h }
+            }
+        }
+    };
+
+    let find_app_hwnd = |entry: &WindowLayoutEntry, used: &[isize]| -> Option<HWND> {
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn collect_all(h: HWND, lparam: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+            if unsafe { is_manageable_window(h) && IsWindowVisible(h).as_bool() } {
+                let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+                if (ex & WS_EX_TOOLWINDOW.0) == 0 {
+                    out.push(h);
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_all),
+                LPARAM((&mut all as *mut Vec<HWND>) as isize),
+            );
+        }
+        let hint_file = Path::new(&entry.exe_hint)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name_low = entry.app_name.to_ascii_lowercase();
+        for h in all {
+            if used.contains(&(h.0 as isize)) {
+                continue;
+            }
+            if let Some((pname, pexe)) = unsafe { process_name_for_hwnd(h) } {
+                let exe_match = !hint_file.is_empty()
+                    && pexe.as_deref().is_some_and(|p| {
+                        Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|f| f.eq_ignore_ascii_case(&hint_file))
+                    });
+                let name_match = pname.eq_ignore_ascii_case(&name_low)
+                    || pname.to_ascii_lowercase().contains(&name_low);
+                if exe_match || name_match {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    };
+
+    let mut used = Vec::new();
+    let mut positioned = 0usize;
+    for entry in &layout.entries {
+        let mut hwnd = find_app_hwnd(entry, &used);
+        if hwnd.is_none() && !entry.launch_target.is_empty() {
+            open_path_or_app(&entry.launch_target);
+            for _ in 0..16 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                hwnd = find_app_hwnd(entry, &used);
+                if hwnd.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(h) = hwnd {
+            used.push(h.0 as isize);
+            let cur = unsafe { get_visible_rect_and_insets(h) }
+                .map(|(r, _)| r)
+                .unwrap_or(ScreenRect {
+                    x: work.x,
+                    y: work.y,
+                    w: work.w / 2,
+                    h: work.h,
+                });
+            let target = compute_custom_rect(
+                work,
+                cur,
+                entry.width_pct,
+                entry.height_pct,
+                entry.offset_x,
+                entry.offset_y,
+                entry.anchor,
+                layout.use_preferred_gaps,
+                cfg,
+            );
+            unsafe {
+                let was_max = IsZoomed(h).as_bool();
+                push_undo_state(h, cur, was_max);
+                if apply_window_rect(h, target).is_ok() {
+                    let _ = SetForegroundWindow(h);
+                    positioned += 1;
+                }
+            }
+        }
+    }
+
+    if positioned == 0 {
+        Err(WindowManageError::NoFocusedWindow)
+    } else {
+        Ok(format!("Applied layout \"{}\"", layout.name))
     }
 }
