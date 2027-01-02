@@ -18,7 +18,7 @@ const RETRY_COOLDOWN_SECS: u64 = 10;
 const FIAT_URL_PRIMARY: &str = "https://open.er-api.com/v6/latest/USD";
 const FIAT_URL_FALLBACK_1: &str = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json";
 const FIAT_URL_FALLBACK_2: &str = "https://api.frankfurter.app/latest?from=USD";
-const CRYPTO_URL_PRIMARY: &str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin,ripple,cardano,dogecoin,polkadot,avalanche-2,polygon-ecosystem-token,chainlink,litecoin,uniswap,the-open-network,tron,tether,usd-coin,monero,stellar,cosmos,near,aptos,sui,shiba-inu&vs_currencies=usd";
+const CRYPTO_URL_PRIMARY: &str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin,ripple,cardano,dogecoin,polkadot,avalanche-2,polygon-ecosystem-token,chainlink,litecoin,uniswap,the-open-network,tron,tether,usd-coin,monero,stellar,cosmos,near,aptos,sui,shiba-inu,nano&vs_currencies=usd";
 const CRYPTO_URL_FALLBACK: &str = "https://api.coinbase.com/v2/exchange-rates?currency=USD";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -603,6 +603,7 @@ pub fn resolve_currency_token(raw: &str) -> Option<&'static str> {
         "stellar" | "xlm" => "XLM",
         "cosmos" | "atom" => "ATOM",
         "shib" | "shiba" => "SHIB",
+        "nano" | "xno" => "XNO",
         _ => "",
     };
     if !alias.is_empty() {
@@ -1653,4 +1654,33 @@ const CRYPTO_TABLE: &[(&str, &str, &str, f64)] = &[
     ("APT", "Aptos", "aptos", 11.0),
     ("SUI", "Sui", "sui", 4.0),
     ("SHIB", "Shiba Inu", "shiba-inu", 0.000025),
+    ("XNO", "Nano", "nano", 0.20),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_table_ids_are_all_requested() {
+        let ids = CRYPTO_URL_PRIMARY
+            .split_once("ids=")
+            .and_then(|(_, rest)| rest.split_once('&'))
+            .map(|(ids, _)| ids.split(',').collect::<Vec<_>>())
+            .unwrap_or_default();
+        for &(code, _, gecko_id, _) in CRYPTO_TABLE {
+            assert!(
+                ids.contains(&gecko_id),
+                "{code} ({gecko_id}) missing from CRYPTO_URL_PRIMARY"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_nano_by_ticker_and_name() {
+        assert_eq!(resolve_currency_token("xno"), Some("XNO"));
+        assert_eq!(resolve_currency_token("XNO"), Some("XNO"));
+        assert_eq!(resolve_currency_token("nano"), Some("XNO"));
+        assert_eq!(resolve_currency_token("xmr"), Some("XMR"));
+    }
+}
